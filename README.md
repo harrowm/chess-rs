@@ -18,10 +18,12 @@ BanksiaGUI, Nibbler, or a Lichess bot.
 
 ## Playing in En Croissant
 
-1. **Build the optimized release binary** (and optionally fetch a free Polyglot opening book):
+1. **Install from crates.io, download a [GitHub Release](https://github.com/harrowm/chess-rs/releases), or build from source:**
    ```sh
+   cargo install chess-rs-uci   # installs the `chess-rs` binary
+   # — or from a clone —
    cargo build --release
-   ./scripts/fetch_book.sh   # downloads testdata/gm2001.bin (optional)
+   ./scripts/fetch_book.sh      # downloads testdata/gm2001.bin (optional)
    ```
 2. **Install and open [En Croissant](https://encroissant.org/)** (macOS / Linux / Windows).
 3. Go to **Engines → Add New → Local** and select the compiled binary:

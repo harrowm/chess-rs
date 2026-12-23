@@ -1,13 +1,13 @@
 [package]
-name = "chess-rs"
+name = "chess-rs-uci"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.96"
-description = "A highly efficient, clean-room UCI chess engine in pure Rust"
+description = "A highly efficient, clean-room UCI chess engine in pure Rust (~3080 Elo 4-CPU, embedded NNUE)"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/harrowm/chess-rs"
 readme = "README.md"
-keywords = ["chess", "uci", "engine", "bitboard", "search"]
+keywords = ["chess", "uci", "engine", "nnue", "bitboard"]
 categories = ["games", "algorithms"]
 exclude = [
     ".github",
@@ -17,6 +17,7 @@ exclude = [
     "scripts",
     "coverage-floors.txt",
     "plan.md",
+    "AGENTS.md",
     "CLAUDE.md",
     "rustfmt.toml",
 ]
@@ -42,6 +43,10 @@ opt-level = 3
 
 [profile.dev]
 opt-level = 1
+
+[lib]
+name = "chess_rs"
+path = "src/lib.rs"
 
 [[bin]]
 name = "chess-rs"
