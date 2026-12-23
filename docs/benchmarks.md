@@ -20,3 +20,4 @@ All single-threaded `bench` numbers are measured with `Threads = 1` in `--releas
 | M5 | Adaptive `TimeManager` + 50-move mate precedence + 2/3-fold repetition (d8) | 337,733 | 1.74M | Zero flags across ultrabullet clock stress suite; <25ms `stop` |
 | M6 | Full Tapered HCE (`PawnTable` + mobility + king safety + outposts + OCB scaling) + Texel tuner (d8) | 375,321 | 1.72M | 100% symmetric; beats PeSTO in equal-node match |
 | M7 | Lazy SMP multi-threaded search (`Threads = 1..64`, lockless shared TT) | Kiwipete d12 (1T, 151ms) -> d13 (4T, 75ms) | ~4.0M+ (1T) | Verified 4T scaling & concurrency safety |
+| M8 | Quantized `(768->64)x2->1` SCReLU NNUE + `EndgameTablebase` WDL + `OpeningBook` | Bit-for-bit incremental accumulator parity | 99.2% NNUE cov | Verified symmetry, `CNUE` round-trip, UCI `UseNNUE`/`EvalFile`/`SyzygyPath` |

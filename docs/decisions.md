@@ -35,3 +35,8 @@ Numbered log of design decisions and their rationale.
   generation without invalidating each other's entries. Multi-core wall-clock NPS scaling is
   asserted under `#[cfg(not(coverage))]` because `cargo-llvm-cov` global profile counters cause
   cross-thread cache-line contention.
+- **D10 — HCE default + selectable quantized NNUE (`UseNNUE`/`EvalFile`) (M8):** Keep tuned HCE as
+  the default evaluator for zero-setup strength while providing a complete quantized perspective
+  `(768->64)x2->1` SCReLU NNUE with incremental accumulators and portable `CNUE` binary loading via
+  UCI `UseNNUE`/`EvalFile`, plus an endgame `Tablebase` WDL interface (`SyzygyPath`) and binary
+  `OpeningBook` reader.

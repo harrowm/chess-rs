@@ -1,7 +1,9 @@
 //! High-level chess engine controller holding board state, transposition table, and search control.
 
 pub mod bench;
+pub mod book;
 pub mod sprt;
+pub mod tablebase;
 pub mod time;
 
 use std::sync::Arc;
@@ -11,6 +13,7 @@ use crate::ChessError;
 use crate::board::Position;
 use crate::board::moves::Move;
 use crate::eval::hce::HceEvaluator;
+use crate::eval::nnue::NnueEvaluator;
 use crate::search::smp::search_smp;
 use crate::search::tt::TranspositionTable;
 use crate::search::{IterationInfo, SearchConfig, SearchLimits, SearchResult};
@@ -26,6 +29,8 @@ pub struct Engine {
     pub hash_mb: usize,
     pub threads: usize,
     pub move_overhead_ms: u64,
+    pub use_nnue: bool,
+    pub nnue: NnueEvaluator,
 }
 
 impl Default for Engine {
@@ -47,6 +52,8 @@ impl Engine {
             hash_mb: 16,
             threads: 1,
             move_overhead_ms: 10,
+            use_nnue: false,
+            nnue: NnueEvaluator::default(),
         }
     }
 
@@ -107,23 +114,45 @@ impl Engine {
     }
 
     /// Runs a search from the current position under `limits`.
-    pub fn search<F>(&mut self, limits: SearchLimits, on_info: F) -> SearchResult
+    pub fn search<F>(&mut self, limits: SearchLimits, mut on_info: F) -> SearchResult
     where
         F: FnMut(&IterationInfo),
     {
+        self.search_dyn(limits, &mut on_info)
+    }
+
+    fn search_dyn(
+        &mut self,
+        limits: SearchLimits,
+        on_info: &mut dyn FnMut(&IterationInfo),
+    ) -> SearchResult {
         self.stop.store(false, Ordering::Relaxed);
-        let eval = HceEvaluator::default();
-        search_smp(
-            &mut self.pos,
-            &eval,
-            &self.tt,
-            self.config,
-            Arc::clone(&self.stop),
-            &self.history,
-            limits,
-            self.threads,
-            on_info,
-        )
+        if self.use_nnue {
+            search_smp(
+                &mut self.pos,
+                &self.nnue,
+                &self.tt,
+                self.config,
+                Arc::clone(&self.stop),
+                &self.history,
+                limits,
+                self.threads,
+                on_info,
+            )
+        } else {
+            let eval = HceEvaluator::default();
+            search_smp(
+                &mut self.pos,
+                &eval,
+                &self.tt,
+                self.config,
+                Arc::clone(&self.stop),
+                &self.history,
+                limits,
+                self.threads,
+                on_info,
+            )
+        }
     }
 
     /// Applies a legal move directly to the engine's board and history.
@@ -161,6 +190,15 @@ mod tests {
         assert_eq!(infos.len(), 3);
 
         eng.play_move(res.best_move);
+        eng.use_nnue = true;
+        let nnue_res = eng.search(
+            SearchLimits {
+                max_depth: Some(2),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        assert!(!nnue_res.best_move.is_none());
         eng.request_stop();
         assert!(eng.stop_handle().load(Ordering::Relaxed));
         eng.new_game();

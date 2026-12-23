@@ -65,6 +65,18 @@ impl UciSession {
                     Ok(OptionUpdate::Hash(mb)) => self.engine.set_hash_mb(mb),
                     Ok(OptionUpdate::Threads(t)) => self.engine.threads = t,
                     Ok(OptionUpdate::MoveOverhead(ms)) => self.engine.move_overhead_ms = ms,
+                    Ok(OptionUpdate::UseNnue(flag)) => self.engine.use_nnue = flag,
+                    Ok(OptionUpdate::EvalFile(path)) => {
+                        if !path.is_empty() && path != "<empty>" {
+                            match crate::eval::nnue::NnueEvaluator::from_file(std::path::Path::new(
+                                &path,
+                            )) {
+                                Ok(nnue) => self.engine.nnue = nnue,
+                                Err(e) => writeln!(out, "info string {e}")?,
+                            }
+                        }
+                    }
+                    Ok(OptionUpdate::SyzygyPath(_)) => {}
                     Ok(OptionUpdate::ClearHash) => self.engine.clear_hash(),
                     Err(e) => writeln!(out, "info string {e}")?,
                 }
@@ -191,6 +203,10 @@ isready
 setoption name Hash value 32
 setoption name Threads value 1
 setoption name Move Overhead value 5
+setoption name UseNNUE value true
+setoption name UseNNUE value false
+setoption name EvalFile value /nonexistent/model.cnue
+setoption name SyzygyPath value /tmp
 setoption name Clear Hash
 setoption name NonExistent value 1
 ucinewgame

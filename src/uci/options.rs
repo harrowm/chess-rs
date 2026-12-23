@@ -1,4 +1,5 @@
-//! Typed UCI engine options (`Hash`, `Threads`, `Move Overhead`).
+//! Typed UCI engine options (`Hash`, `Threads`, `Move Overhead`, `UseNNUE`, `EvalFile`,
+//! `SyzygyPath`, `Clear Hash`).
 
 use crate::ChessError;
 
@@ -20,6 +21,9 @@ pub struct UciOptions {
     pub hash_mb: usize,
     pub threads: usize,
     pub move_overhead_ms: u64,
+    pub use_nnue: bool,
+    pub eval_file: String,
+    pub syzygy_path: String,
 }
 
 impl Default for UciOptions {
@@ -28,6 +32,9 @@ impl Default for UciOptions {
             hash_mb: DEFAULT_HASH_MB,
             threads: DEFAULT_THREADS,
             move_overhead_ms: DEFAULT_MOVE_OVERHEAD_MS,
+            use_nnue: false,
+            eval_file: String::new(),
+            syzygy_path: String::new(),
         }
     }
 }
@@ -46,6 +53,9 @@ impl UciOptions {
             format!(
                 "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min 0 max {MAX_MOVE_OVERHEAD_MS}"
             ),
+            "option name UseNNUE type check default false".to_string(),
+            "option name EvalFile type string default <empty>".to_string(),
+            "option name SyzygyPath type string default <empty>".to_string(),
             "option name Clear Hash type button".to_string(),
         ]
     }
@@ -95,6 +105,31 @@ impl UciOptions {
                 self.move_overhead_ms = parsed;
                 Ok(OptionUpdate::MoveOverhead(parsed))
             }
+            "usennue" => {
+                let raw =
+                    value.ok_or_else(|| ChessError::InvalidUci("missing UseNNUE value".into()))?;
+                let parsed = match raw.to_ascii_lowercase().as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(ChessError::InvalidUci(format!(
+                            "invalid UseNNUE '{raw}' (expected true/false)"
+                        )));
+                    }
+                };
+                self.use_nnue = parsed;
+                Ok(OptionUpdate::UseNnue(parsed))
+            }
+            "evalfile" => {
+                let path = value.unwrap_or("").to_string();
+                self.eval_file = path.clone();
+                Ok(OptionUpdate::EvalFile(path))
+            }
+            "syzygypath" => {
+                let path = value.unwrap_or("").to_string();
+                self.syzygy_path = path.clone();
+                Ok(OptionUpdate::SyzygyPath(path))
+            }
             "clear hash" => Ok(OptionUpdate::ClearHash),
             other => Err(ChessError::InvalidUci(format!("unknown option '{other}'"))),
         }
@@ -102,11 +137,14 @@ impl UciOptions {
 }
 
 /// Effect produced when a UCI option changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OptionUpdate {
     Hash(usize),
     Threads(usize),
     MoveOverhead(u64),
+    UseNnue(bool),
+    EvalFile(String),
+    SyzygyPath(String),
     ClearHash,
 }
 
@@ -117,7 +155,7 @@ mod tests {
     #[test]
     fn validates_and_applies_options() {
         let mut opts = UciOptions::default();
-        assert_eq!(UciOptions::uci_declarations().len(), 4);
+        assert_eq!(UciOptions::uci_declarations().len(), 7);
         assert_eq!(
             opts.set("Hash", Some("64")).unwrap(),
             OptionUpdate::Hash(64)
@@ -133,6 +171,22 @@ mod tests {
             OptionUpdate::MoveOverhead(25)
         );
         assert_eq!(
+            opts.set("UseNNUE", Some("true")).unwrap(),
+            OptionUpdate::UseNnue(true)
+        );
+        assert_eq!(
+            opts.set("UseNNUE", Some("false")).unwrap(),
+            OptionUpdate::UseNnue(false)
+        );
+        assert_eq!(
+            opts.set("EvalFile", Some("net.cnue")).unwrap(),
+            OptionUpdate::EvalFile("net.cnue".into())
+        );
+        assert_eq!(
+            opts.set("SyzygyPath", Some("/tmp")).unwrap(),
+            OptionUpdate::SyzygyPath("/tmp".into())
+        );
+        assert_eq!(
             opts.set("Clear Hash", None).unwrap(),
             OptionUpdate::ClearHash
         );
@@ -146,6 +200,8 @@ mod tests {
         assert!(opts.set("Move Overhead", Some("99999")).is_err());
         assert!(opts.set("Move Overhead", Some("abc")).is_err());
         assert!(opts.set("Move Overhead", None).is_err());
+        assert!(opts.set("UseNNUE", Some("maybe")).is_err());
+        assert!(opts.set("UseNNUE", None).is_err());
         assert!(opts.set("Unknown", Some("1")).is_err());
     }
 }
