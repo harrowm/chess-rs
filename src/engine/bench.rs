@@ -67,7 +67,7 @@ pub fn run_bench_with_config<E: Evaluator>(
 ) -> BenchResult {
     let start = Instant::now();
     let stop = Arc::new(AtomicBool::new(false));
-    let tt = TranspositionTable::with_mb(16);
+    let tt = TranspositionTable::with_mb(1);
     let mut total_nodes = 0u64;
 
     for &fen in BENCH_FENS {

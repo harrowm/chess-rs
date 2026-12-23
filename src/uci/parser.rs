@@ -52,6 +52,7 @@ pub fn parse_command(line: &str) -> Result<UciCommand, ChessError> {
         "isready" => Ok(UciCommand::IsReady),
         "ucinewgame" => Ok(UciCommand::UciNewGame),
         "stop" => Ok(UciCommand::Stop),
+        "ponderhit" => Ok(UciCommand::Empty),
         "quit" => Ok(UciCommand::Quit),
         "d" => Ok(UciCommand::Display),
         "bench" => {

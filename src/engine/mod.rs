@@ -2,6 +2,7 @@
 
 pub mod bench;
 pub mod sprt;
+pub mod time;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

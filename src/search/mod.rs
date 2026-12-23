@@ -217,6 +217,7 @@ pub struct Searcher<'a, E: Evaluator> {
     start_time: Instant,
     limits: SearchLimits,
     history_hashes: Vec<u64>,
+    game_history_len: usize,
     heuristics: HistoryTables,
     static_evals: [i32; MAX_PLY],
     pv: PvTable,
@@ -253,6 +254,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             start_time: Instant::now(),
             limits: SearchLimits::default(),
             history_hashes: game_history.to_vec(),
+            game_history_len: game_history.len(),
             heuristics: HistoryTables::new(),
             static_evals: [0; MAX_PLY],
             pv: PvTable::new(),
@@ -297,6 +299,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             .min((MAX_PLY - 1) as u8);
         let mut best_move = root_moves.as_slice()[0];
         let mut best_score = 0i32;
+        let mut prev_score = 0i32;
+        let mut stability = 0u8;
         let mut completed_depth = 0u8;
         let mut best_pv = vec![best_move];
 
@@ -317,9 +321,16 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             }
             let pv = self.pv.root_pv();
             if let Some(&first) = pv.first() {
+                if first == best_move && depth > 1 {
+                    stability = stability.saturating_add(1);
+                } else {
+                    stability = 0;
+                }
                 best_move = first;
                 best_pv = pv;
             }
+            let score_drop = if depth > 1 { prev_score - score } else { 0 };
+            prev_score = score;
             best_score = score;
             completed_depth = depth;
 
@@ -340,10 +351,17 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             if self.aborted {
                 break;
             }
-            if let Some(soft) = self.limits.soft_time_ms
-                && self.start_time.elapsed().as_millis() as u64 >= soft
-            {
-                break;
+            if let Some(soft) = self.limits.soft_time_ms {
+                let eff_soft = adjusted_soft_limit(
+                    soft,
+                    self.limits.hard_time_ms,
+                    depth,
+                    stability,
+                    score_drop,
+                );
+                if self.start_time.elapsed().as_millis() as u64 >= eff_soft {
+                    break;
+                }
             }
             if self.limits.max_depth.is_none() && best_score.abs() >= MATE_BOUND {
                 break;
@@ -411,15 +429,25 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         false
     }
 
+    /// Detects repetition draws: a single repeat inside the search tree counts as a draw (2-fold),
+    /// while positions strictly in pre-root game history require two prior occurrences (3-fold).
     #[inline]
     fn is_repetition(&self, pos: &Position) -> bool {
         let len = self.history_hashes.len();
         let lookback = (pos.halfmove_clock() as usize).min(len);
         let target = pos.hash();
+        let mut prior_game_hits = 0u8;
         let mut step = 2usize;
         while step <= lookback {
-            if self.history_hashes[len - step] == target {
-                return true;
+            let idx = len - step;
+            if self.history_hashes[idx] == target {
+                if idx >= self.game_history_len {
+                    return true;
+                }
+                prior_game_hits += 1;
+                if prior_game_hits >= 2 {
+                    return true;
+                }
             }
             step += 2;
         }
@@ -447,12 +475,21 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         let is_pv = beta - alpha > 1;
         let in_check = pos.in_check();
 
-        if !is_root
-            && (pos.is_fifty_move_draw()
-                || pos.is_insufficient_material()
-                || self.is_repetition(pos))
-        {
-            return 0;
+        if !is_root {
+            if pos.is_insufficient_material() || self.is_repetition(pos) {
+                return 0;
+            }
+            if pos.is_fifty_move_draw() {
+                // FIDE rule: checkmate on move 50 (halfmove_clock == 100) overrides the 50-move draw.
+                if in_check {
+                    let mut check_moves = MoveList::new();
+                    pos.generate_legal(&mut check_moves);
+                    if check_moves.is_empty() {
+                        return -MATE_SCORE + ply as i32;
+                    }
+                }
+                return 0;
+            }
         }
 
         // Mate-distance pruning.
@@ -834,6 +871,34 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
 
         best_score
     }
+}
+
+/// Dynamic soft time scaling based on best-move stability and iteration score drops.
+#[inline]
+fn adjusted_soft_limit(
+    base_soft_ms: u64,
+    hard_ms: Option<u64>,
+    depth: u8,
+    stability: u8,
+    score_drop_cp: i32,
+) -> u64 {
+    if depth < 4 {
+        return base_soft_ms;
+    }
+    let mut factor = match stability {
+        0 => 1.35,
+        1 => 1.15,
+        2..=3 => 1.00,
+        4..=5 => 0.85,
+        _ => 0.70,
+    };
+    if score_drop_cp >= 40 {
+        factor *= 1.30;
+    } else if score_drop_cp >= 20 {
+        factor *= 1.15;
+    }
+    let scaled = ((base_soft_ms as f64) * factor).round() as u64;
+    scaled.clamp(1, hard_ms.unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]

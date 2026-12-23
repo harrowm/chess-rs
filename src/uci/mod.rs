@@ -8,9 +8,10 @@ pub mod parser;
 
 use std::io::{self, BufRead, Write};
 
-use crate::board::types::Color;
+use crate::board::moves::MoveList;
 use crate::engine::Engine;
 use crate::engine::bench::{DEFAULT_BENCH_DEPTH, run_bench};
+use crate::engine::time::TimeManager;
 use crate::eval::pesto::PestoEvaluator;
 use crate::search::{SearchLimits, format_uci_score};
 use crate::uci::options::{OptionUpdate, UciOptions};
@@ -147,37 +148,20 @@ impl UciSession {
     }
 
     fn limits_from_go(&self, params: &GoParams) -> SearchLimits {
-        if let Some(mt) = params.movetime {
-            let budget = mt.saturating_sub(self.engine.move_overhead_ms).max(1);
-            return SearchLimits {
-                max_depth: params.depth,
-                max_nodes: params.nodes,
-                soft_time_ms: Some(budget),
-                hard_time_ms: Some(budget),
-            };
-        }
-
-        let (our_time, our_inc) = match self.engine.position().side_to_move() {
-            Color::White => (params.wtime, params.winc.unwrap_or(0)),
-            Color::Black => (params.btime, params.binc.unwrap_or(0)),
-        };
-
-        let (soft_time_ms, hard_time_ms) = if let Some(remaining) = our_time {
-            let divisor = u64::from(params.movestogo.unwrap_or(30).max(1));
-            let base = remaining / divisor + (our_inc * 3) / 4;
-            let overhead = self.engine.move_overhead_ms;
-            let hard = (base * 3).min(remaining.saturating_sub(overhead)).max(1);
-            let soft = base.min(hard).max(1);
-            (Some(soft), Some(hard))
-        } else {
-            (None, None)
-        };
+        let mut legal = MoveList::new();
+        self.engine.position().generate_legal(&mut legal);
+        let budget = TimeManager::allocate(
+            params,
+            self.engine.position().side_to_move(),
+            self.engine.move_overhead_ms,
+            legal.len() == 1,
+        );
 
         SearchLimits {
             max_depth: params.depth,
             max_nodes: params.nodes,
-            soft_time_ms,
-            hard_time_ms,
+            soft_time_ms: budget.soft_ms,
+            hard_time_ms: budget.hard_ms,
         }
     }
 

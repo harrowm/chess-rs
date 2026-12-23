@@ -16,10 +16,11 @@ src/engine/mod.rs      99
 src/engine/bench.rs    99
 src/uci/options.rs     99
 src/uci/parser.rs      96
-src/uci/mod.rs         95
+src/uci/mod.rs         96
 src/search/tt.rs       94
 src/search/see.rs      96
 src/search/history.rs  99
 src/search/ordering.rs 99
-src/engine/sprt.rs     92
+src/engine/sprt.rs     94
 src/search/params.rs   99
+src/engine/time.rs     97
