@@ -7,6 +7,7 @@
 
 use thiserror::Error;
 
+pub mod board;
 pub mod cli;
 
 /// Engine display name used in UCI `id name` and CLI banners.

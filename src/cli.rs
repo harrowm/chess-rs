@@ -24,6 +24,17 @@ pub enum Command {
     Uci,
     /// Print engine identification and build metadata.
     Info,
+    /// Run Perft leaf-node count to `depth` from `startpos` or `--fen`.
+    Perft {
+        /// Search depth in plies.
+        depth: u32,
+        /// Optional FEN position (defaults to standard starting position).
+        #[arg(long)]
+        fen: Option<String>,
+        /// Print per-root-move node breakdown.
+        #[arg(long)]
+        divide: bool,
+    },
 }
 
 /// Parses CLI arguments from an iterator of strings.
@@ -46,12 +57,23 @@ mod tests {
     }
 
     #[test]
-    fn parses_uci_and_info_subcommands() {
+    fn parses_uci_info_and_perft_subcommands() {
         let uci = parse_from(["chess-rs", "uci"]).expect("uci subcommand should parse");
         assert_eq!(uci.command, Some(Command::Uci));
 
         let info = parse_from(["chess-rs", "info"]).expect("info subcommand should parse");
         assert_eq!(info.command, Some(Command::Info));
+
+        let perft = parse_from(["chess-rs", "perft", "4", "--divide"])
+            .expect("perft subcommand should parse");
+        assert_eq!(
+            perft.command,
+            Some(Command::Perft {
+                depth: 4,
+                fen: None,
+                divide: true
+            })
+        );
     }
 
     #[test]

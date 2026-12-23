@@ -1,3 +1,11 @@
 # Minimum line coverage (%) per module, checked by scripts/check_coverage.sh (cargo-llvm-cov).
-src/lib.rs 99
-src/cli.rs 99
+src/lib.rs            99
+src/cli.rs            99
+src/board/types.rs    99
+src/board/bitboard.rs 99
+src/board/moves.rs    96
+src/board/zobrist.rs  99
+src/board/attacks.rs  99
+src/board/fen.rs      98
+src/board/movegen.rs  95
+src/board/mod.rs      95

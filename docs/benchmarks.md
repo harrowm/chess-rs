@@ -1,12 +1,14 @@
 # Benchmarks & Strength Progression (`chess-rs`)
 
-All single-threaded `bench` numbers are measured with `Threads = 1` in `--release` builds.
+All single-threaded `bench` numbers are measured with `Threads = 1` in `--release` builds
+(`lto = "fat"`, `codegen-units = 1`, `#![forbid(unsafe_code)]`).
 
 ## Perft Performance
 
 | Milestone | Position | Depth | Nodes | Time | NPS |
 |---|---|---|---|---|---|
-| *(pending M1)* | | | | | |
+| M1 | Startpos | 6 | 119,060,324 | 0.274s | 435.1M |
+| M1 | Kiwipete | 5 | 193,690,690 | 0.381s | 508.2M |
 
 ## Deterministic `bench` & SPRT Elo Log
 

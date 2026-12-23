@@ -46,3 +46,7 @@ opt-level = 1
 [[bin]]
 name = "chess-rs"
 path = "src/bin/chess-rs.rs"
+
+[[bench]]
+name = "perft"
+harness = false
