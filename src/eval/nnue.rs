@@ -245,6 +245,9 @@ pub struct Accumulator {
     pub black: [i16; HIDDEN_SIZE],
 }
 
+/// Single-pass fused accumulator kernels (`dst = src - sub + add` etc.) replacing copy + add/sub.
+/// Keeping these as plain fixed-length `0..HIDDEN_SIZE` loops lets LLVM auto-vectorize to NEON
+/// `ldp`/`sub.8h`/`add.8h`/`stp` on ARM64 and AVX2 `vpaddw`/`vpsubw` on x86-64 with zero `unsafe`.
 #[inline]
 fn sub1_add1(
     dst: &mut [i16; HIDDEN_SIZE],
@@ -293,13 +296,16 @@ fn sub2_add2(
 
 /// Portable `i16 -> i32` SCReLU dot product (`sum(clamp(x, 0, QA)^2 * w)`).
 ///
-/// When `|w| <= 127`, `c * w` fits in `i16` (`255 * 127 = 32,385 <= i16::MAX`), allowing LLVM to
-/// auto-vectorize directly to NEON `mul.8h` + `smlal.4s`/`smlal2.4s` on ARM64 and AVX2 `vpmullw` +
-/// `vpmaddwd` on x86-64 without any `unsafe` or architecture-specific intrinsics.
+/// When `|w| <= 127`, `c * w` fits in `i16` (`255 * 127 = 32,385 <= i16::MAX`), and a 256-wide
+/// sum fits in `i32` (`256 * 255^2 * 127 = 2,114,092,800 < i32::MAX`). This lets LLVM
+/// auto-vectorize directly to 4x-unrolled NEON `smax.8h`/`smin.8h`/`mul.8h`/`smlal.4s`/`smlal2.4s`
+/// on ARM64 and AVX2 `vpmullw`/`vpmaddwd` on x86-64 (pass `RUSTFLAGS="-C target-cpu=native"` or
+/// `-C target-feature=+avx2` on x86-64) without any `unsafe` or CPU-specific intrinsics.
 #[inline]
 fn screlu_dot_i16(acc: &[i16; HIDDEN_SIZE], weights: &[i16]) -> i32 {
     let mut sum = 0i32;
     for (&x, &w) in acc.iter().zip(&weights[..HIDDEN_SIZE]) {
+        // Clamp to [0, QA] in i16 so c * w stays in i16 before widening into i32 MACs.
         let c = x.clamp(0, QA as i16);
         let cw = c.wrapping_mul(w);
         sum += i32::from(c) * i32::from(cw);
