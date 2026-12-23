@@ -11,6 +11,7 @@ use std::thread;
 
 use crate::board::Position;
 use crate::eval::Evaluator;
+use crate::search::history::HistoryTables;
 use crate::search::tt::TranspositionTable;
 use crate::search::{IterationInfo, SearchConfig, SearchLimits, SearchResult, Searcher};
 
@@ -26,22 +27,66 @@ pub fn search_smp<E: Evaluator, F>(
     game_history: &[u64],
     limits: SearchLimits,
     threads: usize,
-    mut on_info: F,
+    on_info: F,
 ) -> SearchResult
+where
+    F: FnMut(&IterationInfo),
+{
+    let (res, _) = search_smp_with_heuristics(
+        pos,
+        eval,
+        tt,
+        config,
+        stop,
+        game_history,
+        limits,
+        threads,
+        HistoryTables::new(),
+        false,
+        on_info,
+    );
+    res
+}
+
+/// Runs Lazy SMP search while reusing persistent `HistoryTables` for the main worker (zero
+/// per-move heap reallocation and cross-move move-ordering continuity).
+#[allow(clippy::too_many_arguments)]
+pub fn search_smp_with_heuristics<E: Evaluator, F>(
+    pos: &mut Position,
+    eval: &E,
+    tt: &TranspositionTable,
+    config: SearchConfig,
+    stop: Arc<AtomicBool>,
+    game_history: &[u64],
+    limits: SearchLimits,
+    threads: usize,
+    heuristics: HistoryTables,
+    heuristics_dirty: bool,
+    mut on_info: F,
+) -> (SearchResult, HistoryTables)
 where
     F: FnMut(&IterationInfo),
 {
     let num_threads = threads.max(1);
     if num_threads == 1 {
-        let mut searcher = Searcher::with_config(eval, tt, config, stop, game_history);
-        return searcher.search(pos, limits, on_info);
+        let mut searcher = Searcher::with_heuristics(
+            eval,
+            tt,
+            config,
+            stop,
+            game_history,
+            heuristics,
+            heuristics_dirty,
+        );
+        let res = searcher.search(pos, limits, on_info);
+        return (res, searcher.into_heuristics());
     }
 
     let helper_stop = Arc::new(AtomicBool::new(false));
     let helper_nodes = AtomicU64::new(0);
     let root_pos = pos.clone();
 
-    let mut main_result = thread::scope(|scope| {
+    let (mut main_result, returned_heuristics) = thread::scope(|scope| {
         // Spawn helper workers sharing the lockless TT and Evaluator.
         for tid in 1..num_threads {
             let mut worker_pos = root_pos.clone();
@@ -70,7 +115,15 @@ where
         }
 
         // Main thread runs iterative deepening and emits UCI info.
-        let mut main_worker = Searcher::with_config(eval, tt, config, stop, game_history);
+        let mut main_worker = Searcher::with_heuristics(
+            eval,
+            tt,
+            config,
+            stop,
+            game_history,
+            heuristics,
+            heuristics_dirty,
+        );
         let res = main_worker.search(pos, limits, |info| {
             let mut combined = info.clone();
             combined.nodes += helper_nodes.load(Ordering::Relaxed);
@@ -79,11 +132,11 @@ where
 
         // Signal all helpers to stop immediately before scope joins them.
         helper_stop.store(true, Ordering::Relaxed);
-        res
+        (res, main_worker.into_heuristics())
     });
 
     main_result.nodes += helper_nodes.load(Ordering::Relaxed);
-    main_result
+    (main_result, returned_heuristics)
 }
 
 #[cfg(test)]

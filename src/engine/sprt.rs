@@ -301,5 +301,29 @@ mod tests {
             ),
             -1
         );
+        // Decisive material lead for White -> adjudicates +1 cleanly.
+        assert_eq!(
+            play_game(
+                "4k3/8/8/3Q4/3R4/8/8/4K3 w - - 0 1",
+                &PestoEvaluator,
+                cfg,
+                &PestoEvaluator,
+                cfg,
+                &lim
+            ),
+            1
+        );
+        // 50-move rule draw -> Draw (0).
+        assert_eq!(
+            play_game(
+                "4k3/8/8/8/8/8/R7/4K3 w - - 100 60",
+                &PestoEvaluator,
+                cfg,
+                &PestoEvaluator,
+                cfg,
+                &lim
+            ),
+            0
+        );
     }
 }

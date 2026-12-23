@@ -62,3 +62,10 @@ Numbered log of design decisions and their rationale.
   `3 * depth` margin, max 2 cumulative SEs per line) with Multi-Cut. Keeping full move/node
   pruning enabled inside singular verification searches and capping per-line SE depth turned an
   initial -52 Elo tree explosion into a **+43.7 Elo H2H** gain (`+12 =21 -7`) over Stage 1A.
+- **D15 — Stage 1C Search (Persistent History & Pawn Correction History `CorrHist`):** Keep
+  `HistoryTables` and `HceEvaluator` persistent on `Engine` (aged between moves, cleared on
+  `ucinewgame`, zero per-move 576 KB allocation) and add a 64 KB `[2][16384]` pawn-hash static-eval
+  correction history table (`±128 cp` cap, depth-weighted EMA) applied before RFP/razoring/NMP/
+  futility/ProbCut. Dropped NMP verification and sharper LMR after A/B testing showed -26 Elo.
+  Stage 1C gained **+43.7 Elo H2H** over Stage 1B (`+16 =13 -11`) and converged tightly at
+  **~2865 Stockfish 19 `UCI_Elo`** across 60 games (`2800: 57.5%`, `2950: 40.0%`, `3100: 20.0%`).

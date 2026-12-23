@@ -14,6 +14,11 @@ const CONT_PREV_SLOTS: usize = 768;
 const CONT_CURR_SLOTS: usize = 384;
 /// Total entries in the continuation history table (`768 * 384 = 294_912`, ~576 KB).
 const CONT_TABLE_LEN: usize = CONT_PREV_SLOTS * CONT_CURR_SLOTS;
+/// Entries per side in the pawn-structure static-eval correction history table (power of two).
+const CORR_SIZE: usize = 16_384;
+const CORR_MASK: usize = CORR_SIZE - 1;
+const CORR_GRAIN: i32 = 256;
+const CORR_LIMIT: i32 = 1024 * CORR_GRAIN / 64;
 
 /// Compact key `(color, piece, to)` identifying a prior move for 1-ply / 2-ply continuation history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +56,16 @@ pub struct HistoryTables {
     /// Continuation history (1-ply countermove & 2-ply followup) indexed by
     /// `[prev_color_piece_to][curr_piece_to]`.
     continuation: Box<[i16]>,
+    /// Pawn-structure static-eval correction history indexed by `[color][pawn_hash & CORR_MASK]`.
+    pawn_corr: Box<[[i16; CORR_SIZE]; 2]>,
+}
+
+impl std::fmt::Debug for HistoryTables {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HistoryTables")
+            .field("continuation_len", &self.continuation.len())
+            .finish()
+    }
 }
 
 impl Default for HistoryTables {
@@ -69,6 +84,7 @@ impl HistoryTables {
             butterfly: Box::new([[[0i16; 64]; 64]; 2]),
             capture: Box::new([[[0i16; 6]; 64]; 6]),
             continuation: vec![0i16; CONT_TABLE_LEN].into_boxed_slice(),
+            pawn_corr: Box::new([[0i16; CORR_SIZE]; 2]),
         }
     }
 
@@ -89,10 +105,14 @@ impl HistoryTables {
             }
         }
         self.continuation.fill(0);
+        for side in self.pawn_corr.iter_mut() {
+            side.fill(0);
+        }
     }
 
-    /// Halves history values to gently age prior search knowledge.
+    /// Halves history values and resets ply-indexed killers between moves in a game.
     pub fn age(&mut self) {
+        self.killers = [[Move::NONE; 2]; MAX_PLY];
         for side in self.butterfly.iter_mut() {
             for row in side.iter_mut() {
                 for v in row.iter_mut() {
@@ -109,6 +129,11 @@ impl HistoryTables {
         }
         for v in self.continuation.iter_mut() {
             *v /= 2;
+        }
+        for side in self.pawn_corr.iter_mut() {
+            for v in side.iter_mut() {
+                *v /= 2;
+            }
         }
     }
 
@@ -231,6 +256,26 @@ impl HistoryTables {
             + self.continuation_score(prev1, piece, mv.to())
             + self.continuation_score(prev2, piece, mv.to())
     }
+
+    /// Returns the learned static-eval correction (in centipawns) for `(color, pawn_hash)`.
+    #[inline]
+    #[must_use]
+    pub fn pawn_correction(&self, color: Color, pawn_hash: u64) -> i32 {
+        let idx = (pawn_hash as usize) & CORR_MASK;
+        i32::from(self.pawn_corr[color.index()][idx]) / 32
+    }
+
+    /// Updates the pawn-structure static-eval correction using a depth-weighted moving average.
+    #[inline]
+    pub fn update_pawn_correction(&mut self, color: Color, pawn_hash: u64, depth: u8, diff: i32) {
+        let idx = (pawn_hash as usize) & CORR_MASK;
+        let weight = (i32::from(depth) + 1).min(16);
+        let scaled_diff = (diff * 32).clamp(-CORR_LIMIT, CORR_LIMIT);
+        let entry = &mut self.pawn_corr[color.index()][idx];
+        let curr = i32::from(*entry);
+        let next = (curr * (CORR_GRAIN - weight) + scaled_diff * weight) / CORR_GRAIN;
+        *entry = next.clamp(-CORR_LIMIT, CORR_LIMIT) as i16;
+    }
 }
 
 /// Gravity-dampened history update formula (keeps entries bounded within `[-MAX_HISTORY, MAX_HISTORY]`).
@@ -303,6 +348,19 @@ mod tests {
             h.continuation_score(p1, Piece::Knight, Square::F3),
             before_cont / 2
         );
+        assert_eq!(h.killers(3), [Move::NONE; 2]);
+        assert!(format!("{h:?}").contains("HistoryTables"));
+
+        let ph = 0xDEAD_BEEF_CAFE_BABEu64;
+        assert_eq!(h.pawn_correction(Color::White, ph), 0);
+        for _ in 0..16 {
+            h.update_pawn_correction(Color::White, ph, 8, 80);
+        }
+        assert!(h.pawn_correction(Color::White, ph) > 10);
+        h.age();
+        assert!(h.pawn_correction(Color::White, ph) > 0);
+        h.clear();
+        assert_eq!(h.pawn_correction(Color::White, ph), 0);
 
         h.clear();
         assert_eq!(h.quiet_score(Color::White, m1), 0);

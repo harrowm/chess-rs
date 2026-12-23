@@ -17,7 +17,8 @@ use crate::board::moves::Move;
 use crate::engine::book::OpeningBook;
 use crate::eval::hce::HceEvaluator;
 use crate::eval::nnue::NnueEvaluator;
-use crate::search::smp::search_smp;
+use crate::search::history::HistoryTables;
+use crate::search::smp::search_smp_with_heuristics;
 use crate::search::tt::TranspositionTable;
 use crate::search::{IterationInfo, SearchConfig, SearchLimits, SearchResult};
 
@@ -27,6 +28,9 @@ pub struct Engine {
     pos: Position,
     history: Vec<u64>,
     tt: Arc<TranspositionTable>,
+    hce: HceEvaluator,
+    heuristics: Option<HistoryTables>,
+    heuristics_dirty: bool,
     stop: Arc<AtomicBool>,
     pub config: SearchConfig,
     pub hash_mb: usize,
@@ -52,6 +56,9 @@ impl Engine {
             pos: Position::startpos(),
             history: Vec::with_capacity(256),
             tt: Arc::new(TranspositionTable::with_mb(16)),
+            hce: HceEvaluator::default(),
+            heuristics: Some(HistoryTables::new()),
+            heuristics_dirty: false,
             stop: Arc::new(AtomicBool::new(false)),
             config: SearchConfig::default(),
             hash_mb: 16,
@@ -88,11 +95,15 @@ impl Engine {
         self.book = None;
     }
 
-    /// Resets game state and clears the transposition table (`ucinewgame`).
+    /// Resets game state and clears the transposition table and move-ordering history (`ucinewgame`).
     pub fn new_game(&mut self) {
         self.pos = Position::startpos();
         self.history.clear();
         self.tt.clear();
+        if let Some(h) = &mut self.heuristics {
+            h.clear();
+        }
+        self.heuristics_dirty = false;
         self.stop.store(false, Ordering::Relaxed);
     }
 
@@ -171,8 +182,10 @@ impl Engine {
                 pv: vec![book_move],
             };
         }
-        if self.use_nnue {
-            search_smp(
+        let heuristics = self.heuristics.take().unwrap_or_default();
+        let dirty = self.heuristics_dirty;
+        let (res, returned) = if self.use_nnue {
+            search_smp_with_heuristics(
                 &mut self.pos,
                 &self.nnue,
                 &self.tt,
@@ -181,22 +194,28 @@ impl Engine {
                 &self.history,
                 limits,
                 self.threads,
+                heuristics,
+                dirty,
                 on_info,
             )
         } else {
-            let eval = HceEvaluator::default();
-            search_smp(
+            search_smp_with_heuristics(
                 &mut self.pos,
-                &eval,
+                &self.hce,
                 &self.tt,
                 self.config,
                 Arc::clone(&self.stop),
                 &self.history,
                 limits,
                 self.threads,
+                heuristics,
+                dirty,
                 on_info,
             )
-        }
+        };
+        self.heuristics = Some(returned);
+        self.heuristics_dirty = true;
+        res
     }
 
     /// Applies a legal move directly to the engine's board and history.

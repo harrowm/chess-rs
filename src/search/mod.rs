@@ -262,6 +262,28 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         stop: Arc<AtomicBool>,
         game_history: &[u64],
     ) -> Self {
+        Self::with_heuristics(
+            eval,
+            tt,
+            config,
+            stop,
+            game_history,
+            HistoryTables::new(),
+            false,
+        )
+    }
+
+    /// Creates a searcher reusing pre-allocated persistent `HistoryTables` across moves.
+    #[must_use]
+    pub fn with_heuristics(
+        eval: &'a E,
+        tt: &'a TranspositionTable,
+        config: SearchConfig,
+        stop: Arc<AtomicBool>,
+        game_history: &[u64],
+        heuristics: HistoryTables,
+        heuristics_dirty: bool,
+    ) -> Self {
         Self {
             eval,
             tt,
@@ -276,14 +298,20 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             limits: SearchLimits::default(),
             history_hashes: game_history.to_vec(),
             game_history_len: game_history.len(),
-            heuristics: HistoryTables::new(),
-            heuristics_dirty: false,
+            heuristics,
+            heuristics_dirty,
             static_evals: [0; MAX_PLY],
             cont_keys: [ContKey::NONE; MAX_PLY],
             excluded_moves: [Move::NONE; MAX_PLY],
             se_counts: [0; MAX_PLY],
             pv: PvTable::new(),
         }
+    }
+
+    /// Extracts the searcher's `HistoryTables` so the caller can reuse them on the next move.
+    #[must_use]
+    pub fn into_heuristics(self) -> HistoryTables {
+        self.heuristics
     }
 
     /// Attaches a secondary cooperative stop flag (used by Lazy SMP helpers).
@@ -600,17 +628,25 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             }
         }
 
-        // Static evaluation & improving heuristic (used by RFP, razoring, NMP, LMR, LMP, futility).
+        // Static evaluation + pawn-structure correction history + improving heuristic.
+        let us = pos.side_to_move();
+        let pawn_hash = pos.pawn_hash();
         let raw_eval = if in_check {
             -INFINITY
         } else {
             tt_eval.unwrap_or_else(|| self.eval.evaluate(pos))
         };
-        self.static_evals[ply] = raw_eval;
-        let improving = !in_check && ply >= 2 && raw_eval > self.static_evals[ply - 2];
+        let corrected_eval = if in_check {
+            -INFINITY
+        } else {
+            (raw_eval + self.heuristics.pawn_correction(us, pawn_hash))
+                .clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
+        };
+        self.static_evals[ply] = corrected_eval;
+        let improving = !in_check && ply >= 2 && corrected_eval > self.static_evals[ply - 2];
 
         // Refine static eval using a tighter TT bound when available (improves pruning precision).
-        let mut static_eval = raw_eval;
+        let mut static_eval = corrected_eval;
         if !in_check && let Some((score, bound)) = tt_hit_score {
             match bound {
                 Bound::Exact => static_eval = score,
@@ -648,7 +684,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 && excluded.is_none()
                 && depth >= NMP_MIN_DEPTH
                 && static_eval >= beta
-                && pos.has_non_pawn_material(pos.side_to_move())
+                && pos.has_non_pawn_material(us)
             {
                 let r = 3 + (depth / 4) + ((static_eval - beta) / 200).clamp(0, 2) as u8;
                 let null_depth = depth.saturating_sub(1 + r);
@@ -774,7 +810,6 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             &self.heuristics,
         );
 
-        let us = pos.side_to_move();
         let killers = self.heuristics.killers(ply);
         let counter = self.heuristics.countermove(prev_move);
         let mut best_score = -INFINITY;
@@ -1014,6 +1049,19 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             } else {
                 Bound::Exact
             };
+            // Update pawn-structure static-eval correction history on quiet / non-tactical nodes.
+            let best_is_quiet =
+                best_move.is_none() || (!best_move.is_capture() && !best_move.is_promotion());
+            if !in_check
+                && best_is_quiet
+                && best_score.abs() < MATE_BOUND
+                && (bound == Bound::Exact
+                    || (bound == Bound::Lower && best_score > corrected_eval)
+                    || (bound == Bound::Upper && best_score < corrected_eval))
+            {
+                self.heuristics
+                    .update_pawn_correction(us, pawn_hash, depth, best_score - raw_eval);
+            }
             let stored_eval = if in_check { None } else { Some(raw_eval) };
             self.tt
                 .store(hash, ply, best_move, best_score, stored_eval, depth, bound);
