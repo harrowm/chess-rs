@@ -16,3 +16,4 @@ All single-threaded `bench` numbers are measured with `Threads = 1` in `--releas
 |---|---|---|---|---|
 | M2 | Baseline alpha-beta + QSearch + PeSTO (depth 5) | 5,277,823 | 11.3M | Solves M1/M2/M3 puzzles; legal UCI self-play |
 | M3 | Lockless TT + SEE + PVS + Aspiration + Killers/History (depth 5 / 6) | 680,218 / 2,142,791 | 5.1M | **7.76x** node reduction vs. M2; >=85% WAC solved |
+| M4 | Check Ext + RFP + Razoring + NMP + IIR + LMR + LMP + Futility + SEE Pruning (d5/d6/d8) | 50,940 / 98,096 / 353,473 | 0.9M* | **21.8x** d6 reduction vs. M3; beats M3 in equal-node match |

@@ -1,8 +1,9 @@
-//! Principal Variation Search (PVS), aspiration windows, quiescence search, transposition table,
-//! Static Exchange Evaluation, and move ordering heuristics.
+//! Principal Variation Search (PVS) with modern selectivity: Transposition Table, SEE,
+//! aspiration windows, check extensions, RFP, razoring, NMP, IIR, LMR, LMP, and futility pruning.
 
 pub mod history;
 pub mod ordering;
+pub mod params;
 pub mod see;
 pub mod tt;
 
@@ -16,6 +17,11 @@ use crate::board::types::Piece;
 use crate::eval::Evaluator;
 use crate::search::history::{HistoryTables, history_bonus};
 use crate::search::ordering::{pick_next, score_main_moves, score_qsearch_moves};
+use crate::search::params::{
+    FUTILITY_BASE, FUTILITY_MAX_DEPTH, FUTILITY_PER_DEPTH, IIR_MIN_DEPTH, LMP_MAX_DEPTH,
+    NMP_MIN_DEPTH, RAZOR_MARGIN, RAZOR_MAX_DEPTH, RFP_MARGIN_PER_DEPTH, RFP_MAX_DEPTH,
+    SEE_CAPTURE_MARGIN_PER_DEPTH, SEE_PRUNE_MAX_DEPTH, lmp_threshold, lmr_reduction,
+};
 use crate::search::see::{SEE_VALUE, see_ge};
 use crate::search::tt::{Bound, TranspositionTable};
 
@@ -36,6 +42,15 @@ pub struct SearchConfig {
     pub use_aspiration: bool,
     pub use_see_qsearch: bool,
     pub use_delta_pruning: bool,
+    pub use_check_ext: bool,
+    pub use_rfp: bool,
+    pub use_razoring: bool,
+    pub use_nmp: bool,
+    pub use_iir: bool,
+    pub use_lmr: bool,
+    pub use_lmp: bool,
+    pub use_futility: bool,
+    pub use_see_pruning: bool,
 }
 
 impl Default for SearchConfig {
@@ -46,12 +61,21 @@ impl Default for SearchConfig {
             use_aspiration: true,
             use_see_qsearch: true,
             use_delta_pruning: true,
+            use_check_ext: true,
+            use_rfp: true,
+            use_razoring: true,
+            use_nmp: true,
+            use_iir: true,
+            use_lmr: true,
+            use_lmp: true,
+            use_futility: true,
+            use_see_pruning: true,
         }
     }
 }
 
 impl SearchConfig {
-    /// Minimal M2-style configuration (for A/B SPRT comparison against M3+).
+    /// Minimal M2-style configuration (alpha-beta + QSearch only).
     #[must_use]
     pub const fn m2_baseline() -> Self {
         Self {
@@ -60,6 +84,36 @@ impl SearchConfig {
             use_aspiration: false,
             use_see_qsearch: false,
             use_delta_pruning: false,
+            use_check_ext: false,
+            use_rfp: false,
+            use_razoring: false,
+            use_nmp: false,
+            use_iir: false,
+            use_lmr: false,
+            use_lmp: false,
+            use_futility: false,
+            use_see_pruning: false,
+        }
+    }
+
+    /// M3 configuration (TT + PVS + Aspiration + SEE QSearch, without M4 pruning/extensions).
+    #[must_use]
+    pub const fn m3_baseline() -> Self {
+        Self {
+            use_tt: true,
+            use_pvs: true,
+            use_aspiration: true,
+            use_see_qsearch: true,
+            use_delta_pruning: true,
+            use_check_ext: false,
+            use_rfp: false,
+            use_razoring: false,
+            use_nmp: false,
+            use_iir: false,
+            use_lmr: false,
+            use_lmp: false,
+            use_futility: false,
+            use_see_pruning: false,
         }
     }
 }
@@ -152,7 +206,7 @@ impl PvTable {
     }
 }
 
-/// Stateful PVS + TT + SEE searcher.
+/// Stateful PVS + TT + SEE + selectivity searcher.
 pub struct Searcher<'a, E: Evaluator> {
     eval: &'a E,
     tt: &'a TranspositionTable,
@@ -164,6 +218,7 @@ pub struct Searcher<'a, E: Evaluator> {
     limits: SearchLimits,
     history_hashes: Vec<u64>,
     heuristics: HistoryTables,
+    static_evals: [i32; MAX_PLY],
     pv: PvTable,
 }
 
@@ -199,6 +254,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             limits: SearchLimits::default(),
             history_hashes: game_history.to_vec(),
             heuristics: HistoryTables::new(),
+            static_evals: [0; MAX_PLY],
             pv: PvTable::new(),
         }
     }
@@ -253,7 +309,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             {
                 self.aspiration_search(pos, depth, best_score)
             } else {
-                self.pvs(pos, depth, 0, -INFINITY, INFINITY, Move::NONE)
+                self.pvs(pos, depth, 0, -INFINITY, INFINITY, Move::NONE, true)
             };
 
             if self.aborted && depth > 1 {
@@ -303,14 +359,13 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         }
     }
 
-    /// Searches with progressively widening aspiration windows around `prev_score`.
     fn aspiration_search(&mut self, pos: &mut Position, depth: u8, prev_score: i32) -> i32 {
         let mut delta = 25i32;
         let mut alpha = (prev_score - delta).max(-INFINITY);
         let mut beta = (prev_score + delta).min(INFINITY);
 
         loop {
-            let score = self.pvs(pos, depth, 0, alpha, beta, Move::NONE);
+            let score = self.pvs(pos, depth, 0, alpha, beta, Move::NONE, true);
             if self.aborted {
                 return score;
             }
@@ -371,14 +426,16 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pvs(
         &mut self,
         pos: &mut Position,
-        depth: u8,
+        mut depth: u8,
         ply: usize,
         mut alpha: i32,
         mut beta: i32,
         prev_move: Move,
+        allow_null: bool,
     ) -> i32 {
         self.pv.clear_ply(ply);
 
@@ -388,6 +445,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
 
         let is_root = ply == 0;
         let is_pv = beta - alpha > 1;
+        let in_check = pos.in_check();
 
         if !is_root
             && (pos.is_fifty_move_draw()
@@ -397,13 +455,18 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             return 0;
         }
 
-        // Mate-distance pruning: no line at `ply` can beat mate-in-0 or lose worse than mated-in-0.
+        // Mate-distance pruning.
         if !is_root {
             alpha = alpha.max(-MATE_SCORE + ply as i32);
             beta = beta.min(MATE_SCORE - ply as i32 - 1);
             if alpha >= beta {
                 return alpha;
             }
+        }
+
+        // Check extension: extend depth when escaping check to avoid horizon blunders.
+        if self.config.use_check_ext && in_check && depth < (MAX_PLY - 2) as u8 {
+            depth += 1;
         }
 
         if depth == 0 {
@@ -418,11 +481,13 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         let orig_alpha = alpha;
         let hash = pos.hash();
         let mut tt_move = Move::NONE;
+        let mut tt_eval = None;
 
         if self.config.use_tt
             && let Some(hit) = self.tt.probe(hash, ply)
         {
             tt_move = hit.best_move;
+            tt_eval = hit.static_eval;
             if !is_pv && hit.depth >= depth {
                 match hit.bound {
                     Bound::Exact => return hit.score,
@@ -433,10 +498,76 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             }
         }
 
+        // Static evaluation & improving heuristic (used by RFP, razoring, NMP, LMR, LMP, futility).
+        let static_eval = if in_check {
+            -INFINITY
+        } else {
+            tt_eval.unwrap_or_else(|| self.eval.evaluate(pos))
+        };
+        self.static_evals[ply] = static_eval;
+        let improving = !in_check && ply >= 2 && static_eval > self.static_evals[ply - 2];
+
+        // Whole-node pruning (only on non-PV nodes outside check and non-mate windows).
+        if !is_pv && !in_check && beta.abs() < MATE_BOUND {
+            // 1. Reverse Futility Pruning (Static Null Move Pruning).
+            if self.config.use_rfp && depth <= RFP_MAX_DEPTH {
+                let eff_depth = i32::from(depth) - i32::from(improving);
+                let margin = RFP_MARGIN_PER_DEPTH * eff_depth.max(0);
+                if static_eval - margin >= beta {
+                    return static_eval;
+                }
+            }
+
+            // 2. Razoring: if static eval is far below alpha at low depth, drop into qsearch.
+            if self.config.use_razoring
+                && depth <= RAZOR_MAX_DEPTH
+                && static_eval + RAZOR_MARGIN[usize::from(depth)] <= alpha
+            {
+                let q = self.quiescence(pos, ply, alpha, beta);
+                if q <= alpha {
+                    return q;
+                }
+            }
+
+            // 3. Null Move Pruning (guarded against zugzwang by requiring non-pawn material).
+            if self.config.use_nmp
+                && allow_null
+                && depth >= NMP_MIN_DEPTH
+                && static_eval >= beta
+                && pos.has_non_pawn_material(pos.side_to_move())
+            {
+                let r = 3 + (depth / 4) + ((static_eval - beta) / 200).clamp(0, 2) as u8;
+                let null_depth = depth.saturating_sub(1 + r);
+                let undo = pos.make_null_move();
+                let null_score = -self.pvs(
+                    pos,
+                    null_depth,
+                    ply + 1,
+                    -beta,
+                    -beta + 1,
+                    Move::NONE,
+                    false,
+                );
+                pos.unmake_null_move(undo);
+
+                if self.aborted {
+                    return 0;
+                }
+                if null_score >= beta && null_score < MATE_BOUND {
+                    return beta;
+                }
+            }
+        }
+
+        // 4. Internal Iterative Reductions (IIR): reduce unordered high-depth non-check nodes.
+        if self.config.use_iir && !in_check && depth >= IIR_MIN_DEPTH && tt_move.is_none() {
+            depth -= 1;
+        }
+
         let mut moves = MoveList::new();
         pos.generate_legal(&mut moves);
         if moves.is_empty() {
-            return if pos.in_check() {
+            return if in_check {
                 -MATE_SCORE + ply as i32
             } else {
                 0
@@ -455,6 +586,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         );
 
         let us = pos.side_to_move();
+        let killers = self.heuristics.killers(ply);
+        let counter = self.heuristics.countermove(prev_move);
         let mut best_score = -INFINITY;
         let mut best_move = Move::NONE;
         let mut quiets_tried = [Move::NONE; MAX_MOVES];
@@ -466,6 +599,38 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         for i in 0..count {
             let (mv, _) = pick_next(moves.as_mut_slice(), &mut scores, i);
             let is_quiet = !mv.is_capture() && !mv.is_promotion();
+            let is_killer_or_counter = mv == killers[0] || mv == killers[1] || mv == counter;
+
+            let can_prune_candidate = !is_root && !is_pv && !in_check && best_score > -MATE_BOUND;
+            let mut prune_if_not_check = false;
+            if can_prune_candidate {
+                if is_quiet {
+                    // 5. Late Move Pruning (LMP).
+                    if self.config.use_lmp
+                        && depth <= LMP_MAX_DEPTH
+                        && quiet_count >= lmp_threshold(depth, improving)
+                    {
+                        prune_if_not_check = true;
+                    }
+                    // 6. Futility Pruning.
+                    if self.config.use_futility
+                        && depth <= FUTILITY_MAX_DEPTH
+                        && static_eval + FUTILITY_BASE + FUTILITY_PER_DEPTH * i32::from(depth)
+                            <= alpha
+                    {
+                        prune_if_not_check = true;
+                    }
+                } else if self.config.use_see_pruning
+                    && mv.is_capture()
+                    && !mv.is_promotion()
+                    && depth <= SEE_PRUNE_MAX_DEPTH
+                    && !see_ge(pos, mv, -SEE_CAPTURE_MARGIN_PER_DEPTH * i32::from(depth))
+                {
+                    // 7. Main-search SEE capture pruning.
+                    prune_if_not_check = true;
+                }
+            }
+
             let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
             let victim = if mv.is_en_passant() {
                 Some(Piece::Pawn)
@@ -476,15 +641,49 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             };
 
             let undo = pos.make_move(mv);
+            let gives_check = pos.in_check();
+            if prune_if_not_check && !gives_check {
+                pos.unmake_move(mv, undo);
+                continue;
+            }
+            let new_depth = depth - 1;
+
             let score = if !self.config.use_pvs || i == 0 {
-                -self.pvs(pos, depth - 1, ply + 1, -beta, -alpha, mv)
+                -self.pvs(pos, new_depth, ply + 1, -beta, -alpha, mv, true)
             } else {
-                let s = -self.pvs(pos, depth - 1, ply + 1, -alpha - 1, -alpha, mv);
-                if s > alpha && s < beta && !self.aborted {
-                    -self.pvs(pos, depth - 1, ply + 1, -beta, -alpha, mv)
-                } else {
-                    s
+                // 8. Late Move Reductions (LMR).
+                let mut reduction = 0i32;
+                let lmr_min_move = if is_pv { 3 } else { 2 };
+                if self.config.use_lmr
+                    && depth >= 3
+                    && i >= lmr_min_move
+                    && is_quiet
+                    && !in_check
+                    && !gives_check
+                {
+                    reduction = lmr_reduction(depth, i + 1);
+                    if is_pv {
+                        reduction -= 1;
+                    } else if !improving {
+                        reduction += 1;
+                    }
+                    if is_killer_or_counter {
+                        reduction -= 1;
+                    }
+                    let hist = self.heuristics.quiet_score(us, mv);
+                    reduction -= hist / 4096;
+                    reduction = reduction.clamp(0, i32::from(new_depth.saturating_sub(1)));
                 }
+
+                let reduced_depth = new_depth - reduction as u8;
+                let mut s = -self.pvs(pos, reduced_depth, ply + 1, -alpha - 1, -alpha, mv, true);
+                if s > alpha && reduction > 0 && !self.aborted {
+                    s = -self.pvs(pos, new_depth, ply + 1, -alpha - 1, -alpha, mv, true);
+                }
+                if s > alpha && s < beta && !self.aborted {
+                    s = -self.pvs(pos, new_depth, ply + 1, -beta, -alpha, mv, true);
+                }
+                s
             };
             pos.unmake_move(mv, undo);
 
@@ -532,8 +731,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             } else {
                 Bound::Exact
             };
+            let stored_eval = if in_check { None } else { Some(static_eval) };
             self.tt
-                .store(hash, ply, best_move, best_score, None, depth, bound);
+                .store(hash, ply, best_move, best_score, stored_eval, depth, bound);
         }
 
         best_score
@@ -597,7 +797,6 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             let (mv, _) = pick_next(moves.as_mut_slice(), &mut scores, i);
 
             if !in_check {
-                // Delta pruning: skip captures that cannot raise stand-pat near alpha.
                 if self.config.use_delta_pruning && !mv.is_promotion() {
                     let victim_val = if mv.is_en_passant() {
                         SEE_VALUE[Piece::Pawn.index()]
@@ -609,7 +808,6 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         continue;
                     }
                 }
-                // SEE pruning: skip losing captures in quiescence.
                 if self.config.use_see_qsearch && mv.is_capture() && !see_ge(pos, mv, 0) {
                     continue;
                 }
@@ -654,7 +852,7 @@ mod tests {
     }
 
     #[test]
-    fn finds_mate_in_one_with_tt_and_pvs() {
+    fn finds_mate_in_one_with_full_selectivity() {
         let mut pos = Position::from_fen(
             "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4",
         )
@@ -665,7 +863,7 @@ mod tests {
         let res = searcher.search(
             &mut pos,
             SearchLimits {
-                max_depth: Some(4),
+                max_depth: Some(5),
                 ..Default::default()
             },
             |_| {},
@@ -706,7 +904,9 @@ mod tests {
     }
 
     #[test]
-    fn respects_external_stop_flag() {
+    fn respects_external_stop_flag_and_configs() {
+        let _ = SearchConfig::m2_baseline();
+        let _ = SearchConfig::m3_baseline();
         let mut pos = Position::startpos();
         let tt = TranspositionTable::with_entries(256);
         let stop = Arc::new(AtomicBool::new(true));

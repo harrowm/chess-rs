@@ -26,3 +26,7 @@ Numbered log of design decisions and their rationale.
   be installed on every machine, `chess-rs` includes an internal SPRT match harness (used in M3+)
   so search and eval changes can be statistically verified offline while still remaining 100% UCI
   compatible with external tournament managers.
+- **D8 — Tactical pruning safeguards (M4):** Never apply LMP, Futility, or SEE pruning to moves
+  that give check; never apply IIR while in check (so check extensions are never cancelled); limit
+  Razoring to depth 1. Prevents horizon blindness on queen sacrifices and quiet checkmates while
+  achieving >20x node reduction at depth 6.
