@@ -1,0 +1,48 @@
+[package]
+name = "chess-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "A highly efficient, clean-room UCI chess engine in pure Rust"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/harrowm/chess-rs"
+readme = "README.md"
+keywords = ["chess", "uci", "engine", "bitboard", "search"]
+categories = ["games", "algorithms"]
+exclude = [
+    ".github",
+    ".cargo",
+    "badges",
+    "testdata",
+    "scripts",
+    "coverage-floors.txt",
+    "plan.md",
+    "CLAUDE.md",
+    "rustfmt.toml",
+]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+criterion = "0.8.2"
+proptest = "1"
+shakmaty = "0.30.1"
+
+[features]
+default = []
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+[profile.test]
+opt-level = 3
+
+[profile.dev]
+opt-level = 1
+
+[[bin]]
+name = "chess-rs"
+path = "src/bin/chess-rs.rs"

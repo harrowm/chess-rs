@@ -1,0 +1,9 @@
+# Configuration for `cargo mutants` (see .github/workflows/mutants.yml, which runs it sharded).
+#
+# The thin CLI wrapper (src/bin) is left out of mutation testing because it only wires stdio to
+# the tested library entry points.
+exclude_globs = ["src/bin/**"]
+
+# Provably equivalent mutants go here, each checked by hand with line and column numbers so a
+# real mutant on the same line is never hidden.
+exclude_re = []

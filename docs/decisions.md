@@ -1,0 +1,28 @@
+# Architectural Decisions (`chess-rs`)
+
+Numbered log of design decisions and their rationale.
+
+- **D1 — Crate, binary & repository name:** Crate `chess-rs` (library `chess_rs`), binary
+  `chess-rs`, public GitHub repository `https://github.com/harrowm/chess-rs`. Avoids shadowing any
+  system command while keeping naming consistent with `apple2gs-rs`.
+- **D2 — Custom bitboard core (Option A):** Implement custom 64-bit bitboards, Magic Bitboards,
+  compact `Move(u16)`, and incremental Zobrist/eval state in `src/board/`, cross-checked against
+  `shakmaty` as a `dev-dependency` differential oracle (when fetched) plus exhaustive Perft and
+  `proptest` suites. Gives direct control over zero-allocation undo stacks, pawn-hash updates,
+  and NNUE accumulators.
+- **D3 — Licence:** Clean-room implementation dual-licensed `MIT OR Apache-2.0`, matching
+  `apple2gs-rs`.
+- **D4 — Pure UCI CLI interface:** No GUI/window dependencies (`eframe`/`egui`). Speaking standard
+  UCI lets the engine plug straight into CuteChess, En Croissant, `fastchess`, BanksiaGUI, and
+  Lichess while keeping CI builds fast and dependency-light.
+- **D5 — Safe Rust core by default:** `#![forbid(unsafe_code)]` at the crate root. Any future
+  `unsafe` (e.g., explicit SIMD intrinsics or prefetch) would require a clear benchmark gain,
+  strict isolation, and Miri/audit verification.
+- **D6 — Edition 2024 & MSRV 1.96:** Matches `apple2gs-rs` (`edition = "2024"`,
+  `rust-version = "1.96"`), with `[profile.release]` `lto = "fat"`, `codegen-units = 1`,
+  `[profile.test]` `opt-level = 3`, and `[profile.dev]` `opt-level = 1` so Perft and search tests
+  run rapidly.
+- **D7 — Built-in SPRT self-play runner:** Because external `fastchess` / `cutechess-cli` may not
+  be installed on every machine, `chess-rs` includes an internal SPRT match harness (used in M3+)
+  so search and eval changes can be statistically verified offline while still remaining 100% UCI
+  compatible with external tournament managers.

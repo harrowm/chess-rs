@@ -1,0 +1,112 @@
+# Sharded mutation testing via cargo-mutants (manual dispatch before milestones/releases).
+name: Mutation testing
+
+on:
+  workflow_dispatch:
+    inputs:
+      files:
+        description: "Space-separated source files to mutate (default: all non-excluded files)"
+        required: false
+        default: ""
+      jobs:
+        description: "Mutants to run in parallel per runner"
+        required: false
+        default: "3"
+
+env:
+  CARGO_TERM_COLOR: always
+  SHARDS: 20
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  mutants:
+    name: Shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+
+      - name: Run this shard
+        env:
+          FILES: ${{ inputs.files }}
+          JOBS: ${{ inputs.jobs }}
+        run: |
+          file_args=()
+          for f in $FILES; do file_args+=(-f "$f"); done
+          args=(--no-shuffle --sharding round-robin --shard "${{ matrix.shard }}/$SHARDS"
+                "${file_args[@]}")
+          total=$(cargo mutants --list "${args[@]}" 2>/dev/null | grep -c . || true)
+          echo "This shard has $total mutants."
+          (
+            while sleep 300; do
+              n=0; line=""
+              for f in caught missed timeout unviable; do
+                c=$(cat mutants.out/$f.txt 2>/dev/null | grep -c . || true)
+                n=$((n + c)); line="$line $f=$c"
+              done
+              echo "[progress] $(date -u +%H:%M) $n/$total done:$line"
+            done
+          ) &
+          progress=$!
+          set +e
+          cargo mutants "${args[@]}" --minimum-test-timeout 60 -j "$JOBS"
+          code=$?
+          set -e
+          kill $progress 2>/dev/null || true
+          echo "cargo-mutants exit code: $code"
+          case $code in 0|2|3) exit 0 ;; *) exit 1 ;; esac
+
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-shard-${{ matrix.shard }}
+          path: mutants.out
+          if-no-files-found: warn
+
+  report:
+    name: Report
+    needs: mutants
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mutants-shard-*
+          path: results
+      - name: Summarise
+        run: |
+          total() { cat results/*/"$1".txt 2>/dev/null | grep -c . || true; }
+          caught=$(total caught); missed=$(total missed); timeout=$(total timeout); unviable=$(total unviable)
+          shards=$(ls -d results/mutants-shard-* 2>/dev/null | wc -l)
+          {
+            echo "### Mutation testing"
+            echo
+            echo "$shards of $SHARDS shards reported."
+            echo
+            echo "| caught | missed | timed out | unviable |"
+            echo "|---|---|---|---|"
+            echo "| $caught | $missed | $timeout | $unviable |"
+            if [ "$missed" -gt 0 ]; then
+              echo
+              echo "#### Missed"
+              echo
+              echo '```'
+              cat results/*/missed.txt
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          test "$shards" -eq "$SHARDS"
+          test "$missed" -eq 0

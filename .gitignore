@@ -1,0 +1,9 @@
+/target
+/testdata
+.DS_Store
+/mutants.out/
+/mutants.out.old/
+*.profraw
+*.log
+coverage.txt
+test.log

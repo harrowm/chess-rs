@@ -1,0 +1,107 @@
+# Runs on every push and pull request: formatting, clippy, tests, coverage floors, and SVG badges.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    name: Format and lints
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets -- -D warnings
+
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # to commit the test-count badge
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run the tests
+        run: cargo test --no-fail-fast 2>&1 | tee test.log
+      - name: Summarise
+        if: always()
+        run: |
+          awk '/^test result/ { passed += $4; failed += $6 }
+               END { printf "### Tests\n\n**%d passed**, %d failed\n", passed, failed }' \
+            test.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Build with default and no-default features
+        run: cargo build --no-default-features
+
+      - name: Update the test-count badge
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        run: |
+          passed=$(awk '/^test result/ { p += $4 } END { print p }' test.log)
+          ./scripts/make_badge.sh "$passed passed" tests > badges/tests.svg
+          if git diff --quiet badges/tests.svg; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add badges/tests.svg
+          git commit -m "Update test badge ($passed passed) [skip ci]"
+          for attempt in 1 2 3; do
+            git pull --rebase origin main && git push && exit 0
+            sleep $((attempt * 5))
+          done
+          exit 1
+
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write # to commit the coverage badge
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: coverage
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Run the tests, recording coverage
+        run: cargo llvm-cov --no-report --no-fail-fast
+      - name: Check each module against its floor
+        run: ./scripts/check_coverage.sh | tee coverage.txt
+      - name: Summarise
+        if: always()
+        run: |
+          { echo "### Coverage"; echo; echo '```'; cat coverage.txt 2>/dev/null; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Update the coverage badge
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        run: |
+          total=$(awk '/^TOTAL/ { gsub("%", "", $2); printf "%d", $2 }' coverage.txt)
+          ./scripts/make_badge.sh "${total}%" coverage > badges/coverage.svg
+          if git diff --quiet badges/coverage.svg; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add badges/coverage.svg
+          git commit -m "Update coverage badge (${total}%) [skip ci]"
+          for attempt in 1 2 3; do
+            git pull --rebase origin main && git push && exit 0
+            sleep $((attempt * 5))
+          done
+          exit 1
