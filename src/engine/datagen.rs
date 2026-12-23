@@ -388,10 +388,20 @@ mod tests {
             assert!(s.is_empty());
         }
 
+        // Threefold repetition exits immediately with empty samples.
+        let rep = Position::startpos();
+        let rh = rep.hash();
+        let rep_samples = play_datagen_from_position(rep, vec![rh, rh], &eval, &tt, &mut h, 500);
+        assert!(rep_samples.is_empty());
+
         // Decisive material leads trigger both +1.0 and 0.0 adjudication paths.
         let w_win = Position::from_fen("4k3/8/8/3Q4/3R4/8/8/4K3 w - - 0 1").unwrap();
         let _ = play_datagen_from_position(w_win, Vec::new(), &eval, &tt, &mut h, 500);
         let b_win = Position::from_fen("4k3/8/8/3q4/3r4/8/8/4K3 b - - 0 1").unwrap();
         let _ = play_datagen_from_position(b_win, Vec::new(), &eval, &tt, &mut h, 500);
+
+        // Dead-drawn locked-pawn OCB endgame exercises draw-streak adjudication.
+        let draw_pos = Position::from_fen("4k3/3p4/3P4/8/8/2b5/2B5/4K3 w - - 0 1").unwrap();
+        let _ = play_datagen_from_position(draw_pos, Vec::new(), &eval, &tt, &mut h, 200);
     }
 }

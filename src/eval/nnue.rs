@@ -245,6 +245,122 @@ pub struct Accumulator {
     pub black: [i16; HIDDEN_SIZE],
 }
 
+/// Compact pre-move feature delta recorded before `make_move` so `Searcher` can defer
+/// accumulator updates until `eval_pos` is actually reached (skipping TT/prune cutoffs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NnueMoveDelta {
+    /// Null move (child inherits parent accumulator unchanged).
+    #[default]
+    Null,
+    /// Quiet move or non-capturing promotion (1 remove + 1 add per perspective).
+    Sub1Add1 {
+        sub_w: u16,
+        sub_b: u16,
+        add_w: u16,
+        add_b: u16,
+    },
+    /// Capture or en passant (2 removes + 1 add per perspective).
+    Sub2Add1 {
+        sub1_w: u16,
+        sub1_b: u16,
+        sub2_w: u16,
+        sub2_b: u16,
+        add_w: u16,
+        add_b: u16,
+    },
+    /// Castling (2 removes + 2 adds per perspective).
+    Sub2Add2 {
+        sub1_w: u16,
+        sub1_b: u16,
+        sub2_w: u16,
+        sub2_b: u16,
+        add1_w: u16,
+        add1_b: u16,
+        add2_w: u16,
+        add2_b: u16,
+    },
+}
+
+impl NnueMoveDelta {
+    /// Extracts the feature indices changed by legal move `mv` about to be played on `pos`.
+    #[inline]
+    #[must_use]
+    pub fn from_move(pos: &Position, mv: Move) -> Self {
+        let us = pos.side_to_move();
+        let (_, moved_piece) = pos.piece_on(mv.from()).expect("piece on source square");
+        let cap_piece = if mv.is_capture() && !mv.is_en_passant() {
+            pos.piece_on(mv.to()).map(|(_, p)| p)
+        } else {
+            None
+        };
+        Self::from_parts(us, moved_piece, mv, cap_piece)
+    }
+
+    /// Extracts the feature indices changed by legal move `mv` given pre-extracted pieces.
+    #[inline]
+    #[must_use]
+    pub fn from_parts(us: Color, moved_piece: Piece, mv: Move, cap_piece: Option<Piece>) -> Self {
+        let them = us.flip();
+        let from = mv.from();
+        let to = mv.to();
+        let placed = mv.promotion().unwrap_or(moved_piece);
+        let (sub_w, sub_b) = feature_indices(us, moved_piece, from);
+        let (add_w, add_b) = feature_indices(us, placed, to);
+
+        if mv.is_castle() {
+            let (rf, rt) = match (us, to.file()) {
+                (Color::White, 6) => (Square::H1, Square::F1),
+                (Color::White, _) => (Square::A1, Square::D1),
+                (Color::Black, 6) => (Square::H8, Square::F8),
+                (Color::Black, _) => (Square::A8, Square::D8),
+            };
+            let (rsub_w, rsub_b) = feature_indices(us, Piece::Rook, rf);
+            let (radd_w, radd_b) = feature_indices(us, Piece::Rook, rt);
+            Self::Sub2Add2 {
+                sub1_w: sub_w as u16,
+                sub1_b: sub_b as u16,
+                sub2_w: rsub_w as u16,
+                sub2_b: rsub_b as u16,
+                add1_w: add_w as u16,
+                add1_b: add_b as u16,
+                add2_w: radd_w as u16,
+                add2_b: radd_b as u16,
+            }
+        } else if mv.is_en_passant() {
+            let cap_sq = match us {
+                Color::White => Square::new(to.raw() - 8),
+                Color::Black => Square::new(to.raw() + 8),
+            };
+            let (cap_w, cap_b) = feature_indices(them, Piece::Pawn, cap_sq);
+            Self::Sub2Add1 {
+                sub1_w: sub_w as u16,
+                sub1_b: sub_b as u16,
+                sub2_w: cap_w as u16,
+                sub2_b: cap_b as u16,
+                add_w: add_w as u16,
+                add_b: add_b as u16,
+            }
+        } else if let Some(cap) = cap_piece {
+            let (cap_w, cap_b) = feature_indices(them, cap, to);
+            Self::Sub2Add1 {
+                sub1_w: sub_w as u16,
+                sub1_b: sub_b as u16,
+                sub2_w: cap_w as u16,
+                sub2_b: cap_b as u16,
+                add_w: add_w as u16,
+                add_b: add_b as u16,
+            }
+        } else {
+            Self::Sub1Add1 {
+                sub_w: sub_w as u16,
+                sub_b: sub_b as u16,
+                add_w: add_w as u16,
+                add_b: add_b as u16,
+            }
+        }
+    }
+}
+
 /// Single-pass fused accumulator kernels (`dst = src - sub + add` etc.) replacing copy + add/sub.
 /// Keeping these as plain fixed-length `0..HIDDEN_SIZE` loops lets LLVM auto-vectorize to NEON
 /// `ldp`/`sub.8h`/`add.8h`/`stp` on ARM64 and AVX2 `vpaddw`/`vpsubw` on x86-64 with zero `unsafe`.
@@ -375,96 +491,93 @@ impl Accumulator {
         }
     }
 
+    /// Materializes `self` from `src` by applying a previously recorded `NnueMoveDelta` in a
+    /// single fused pass (called lazily by `Searcher::eval_pos` only when a node actually evaluates).
+    #[inline]
+    pub fn apply_delta_from(&mut self, src: &Self, delta: &NnueMoveDelta, net: &NnueNetwork) {
+        match *delta {
+            NnueMoveDelta::Null => {
+                self.white = src.white;
+                self.black = src.black;
+            }
+            NnueMoveDelta::Sub1Add1 {
+                sub_w,
+                sub_b,
+                add_w,
+                add_b,
+            } => {
+                sub1_add1(
+                    &mut self.white,
+                    &src.white,
+                    &net.ft_weights[usize::from(sub_w)],
+                    &net.ft_weights[usize::from(add_w)],
+                );
+                sub1_add1(
+                    &mut self.black,
+                    &src.black,
+                    &net.ft_weights[usize::from(sub_b)],
+                    &net.ft_weights[usize::from(add_b)],
+                );
+            }
+            NnueMoveDelta::Sub2Add1 {
+                sub1_w,
+                sub1_b,
+                sub2_w,
+                sub2_b,
+                add_w,
+                add_b,
+            } => {
+                sub2_add1(
+                    &mut self.white,
+                    &src.white,
+                    &net.ft_weights[usize::from(sub1_w)],
+                    &net.ft_weights[usize::from(sub2_w)],
+                    &net.ft_weights[usize::from(add_w)],
+                );
+                sub2_add1(
+                    &mut self.black,
+                    &src.black,
+                    &net.ft_weights[usize::from(sub1_b)],
+                    &net.ft_weights[usize::from(sub2_b)],
+                    &net.ft_weights[usize::from(add_b)],
+                );
+            }
+            NnueMoveDelta::Sub2Add2 {
+                sub1_w,
+                sub1_b,
+                sub2_w,
+                sub2_b,
+                add1_w,
+                add1_b,
+                add2_w,
+                add2_b,
+            } => {
+                sub2_add2(
+                    &mut self.white,
+                    &src.white,
+                    &net.ft_weights[usize::from(sub1_w)],
+                    &net.ft_weights[usize::from(sub2_w)],
+                    &net.ft_weights[usize::from(add1_w)],
+                    &net.ft_weights[usize::from(add2_w)],
+                );
+                sub2_add2(
+                    &mut self.black,
+                    &src.black,
+                    &net.ft_weights[usize::from(sub1_b)],
+                    &net.ft_weights[usize::from(sub2_b)],
+                    &net.ft_weights[usize::from(add1_b)],
+                    &net.ft_weights[usize::from(add2_b)],
+                );
+            }
+        }
+    }
+
     /// Computes `self` directly from `src` in a single fused pass for legal move `mv` about to be
     /// played on `pos` (zero allocations and 3-4x lower memory bandwidth than copy + add/sub).
     #[inline]
     pub fn apply_move_from(&mut self, src: &Self, pos: &Position, mv: Move, net: &NnueNetwork) {
-        let us = pos.side_to_move();
-        let them = us.flip();
-        let from = mv.from();
-        let to = mv.to();
-        let (_, moved_piece) = pos.piece_on(from).expect("piece on source square");
-        let placed = mv.promotion().unwrap_or(moved_piece);
-        let (sub_w, sub_b) = feature_indices(us, moved_piece, from);
-        let (add_w, add_b) = feature_indices(us, placed, to);
-
-        if mv.is_castle() {
-            let (rf, rt) = match (us, to.file()) {
-                (Color::White, 6) => (Square::H1, Square::F1),
-                (Color::White, _) => (Square::A1, Square::D1),
-                (Color::Black, 6) => (Square::H8, Square::F8),
-                (Color::Black, _) => (Square::A8, Square::D8),
-            };
-            let (rsub_w, rsub_b) = feature_indices(us, Piece::Rook, rf);
-            let (radd_w, radd_b) = feature_indices(us, Piece::Rook, rt);
-            sub2_add2(
-                &mut self.white,
-                &src.white,
-                &net.ft_weights[sub_w],
-                &net.ft_weights[rsub_w],
-                &net.ft_weights[add_w],
-                &net.ft_weights[radd_w],
-            );
-            sub2_add2(
-                &mut self.black,
-                &src.black,
-                &net.ft_weights[sub_b],
-                &net.ft_weights[rsub_b],
-                &net.ft_weights[add_b],
-                &net.ft_weights[radd_b],
-            );
-        } else if mv.is_en_passant() {
-            let cap_sq = match us {
-                Color::White => Square::new(to.raw() - 8),
-                Color::Black => Square::new(to.raw() + 8),
-            };
-            let (cap_w, cap_b) = feature_indices(them, Piece::Pawn, cap_sq);
-            sub2_add1(
-                &mut self.white,
-                &src.white,
-                &net.ft_weights[sub_w],
-                &net.ft_weights[cap_w],
-                &net.ft_weights[add_w],
-            );
-            sub2_add1(
-                &mut self.black,
-                &src.black,
-                &net.ft_weights[sub_b],
-                &net.ft_weights[cap_b],
-                &net.ft_weights[add_b],
-            );
-        } else if mv.is_capture()
-            && let Some((_, cap_piece)) = pos.piece_on(to)
-        {
-            let (cap_w, cap_b) = feature_indices(them, cap_piece, to);
-            sub2_add1(
-                &mut self.white,
-                &src.white,
-                &net.ft_weights[sub_w],
-                &net.ft_weights[cap_w],
-                &net.ft_weights[add_w],
-            );
-            sub2_add1(
-                &mut self.black,
-                &src.black,
-                &net.ft_weights[sub_b],
-                &net.ft_weights[cap_b],
-                &net.ft_weights[add_b],
-            );
-        } else {
-            sub1_add1(
-                &mut self.white,
-                &src.white,
-                &net.ft_weights[sub_w],
-                &net.ft_weights[add_w],
-            );
-            sub1_add1(
-                &mut self.black,
-                &src.black,
-                &net.ft_weights[sub_b],
-                &net.ft_weights[add_b],
-            );
-        }
+        let delta = NnueMoveDelta::from_move(pos, mv);
+        self.apply_delta_from(src, &delta, net);
     }
 
     /// Incrementally updates the accumulator for a legal move `mv` about to be played on `pos`.
