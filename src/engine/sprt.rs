@@ -233,4 +233,73 @@ mod tests {
         );
         assert_eq!(score.total(), 2);
     }
+
+    #[test]
+    fn play_game_handles_mate_stalemate_and_draws() {
+        let cfg = SearchConfig::default();
+        let lim = SearchLimits {
+            max_depth: Some(2),
+            ..Default::default()
+        };
+        // White already checkmated -> Black wins (-1).
+        assert_eq!(
+            play_game(
+                "7K/6q1/6k1/8/8/8/8/8 w - - 0 1",
+                &PestoEvaluator,
+                cfg,
+                &PestoEvaluator,
+                cfg,
+                &lim
+            ),
+            -1
+        );
+        // Black already checkmated -> White wins (+1).
+        assert_eq!(
+            play_game(
+                "7k/6Q1/6K1/8/8/8/8/8 b - - 0 1",
+                &PestoEvaluator,
+                cfg,
+                &PestoEvaluator,
+                cfg,
+                &lim
+            ),
+            1
+        );
+        // Stalemate -> Draw (0).
+        assert_eq!(
+            play_game(
+                "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1",
+                &PestoEvaluator,
+                cfg,
+                &PestoEvaluator,
+                cfg,
+                &lim
+            ),
+            0
+        );
+        // Insufficient material -> Draw (0).
+        assert_eq!(
+            play_game(
+                "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
+                &PestoEvaluator,
+                cfg,
+                &PestoEvaluator,
+                cfg,
+                &lim
+            ),
+            0
+        );
+        // Decisive material lead for Black -> adjudicates -1 cleanly.
+        assert_eq!(
+            play_game(
+                "4k3/8/8/3q4/3r4/8/8/4K3 b - - 0 1",
+                &PestoEvaluator,
+                cfg,
+                &PestoEvaluator,
+                cfg,
+                &lim
+            ),
+            -1
+        );
+    }
 }

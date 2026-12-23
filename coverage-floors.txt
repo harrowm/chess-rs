@@ -3,7 +3,7 @@ src/lib.rs              99
 src/cli.rs              99
 src/board/types.rs      99
 src/board/bitboard.rs   99
-src/board/moves.rs      96
+src/board/moves.rs      99
 src/board/zobrist.rs    99
 src/board/attacks.rs    99
 src/board/fen.rs        98
@@ -21,7 +21,7 @@ src/search/tt.rs        94
 src/search/see.rs       96
 src/search/history.rs   99
 src/search/ordering.rs  99
-src/engine/sprt.rs      94
+src/engine/sprt.rs      98
 src/search/params.rs    99
 src/engine/time.rs      97
 src/eval/pawn_table.rs  99

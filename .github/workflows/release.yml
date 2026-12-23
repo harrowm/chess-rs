@@ -49,6 +49,10 @@ jobs:
           [ "$RUNNER_OS" = Windows ] && exe="$exe.exe"
           "$exe" --help | tee help.txt
           grep -q "chess-rs" help.txt
+          "$exe" perft 4 | tee perft.txt
+          grep -q "197281" perft.txt
+          "$exe" bench 5 | tee bench.txt
+          grep -q "Bench depth 5" bench.txt
           status=0
           "$exe" --no-such-option 2> error.txt || status=$?
           cat error.txt

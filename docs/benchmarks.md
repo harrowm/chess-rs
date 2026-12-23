@@ -21,3 +21,4 @@ All single-threaded `bench` numbers are measured with `Threads = 1` in `--releas
 | M6 | Full Tapered HCE (`PawnTable` + mobility + king safety + outposts + OCB scaling) + Texel tuner (d8) | 375,321 | 1.72M | 100% symmetric; beats PeSTO in equal-node match |
 | M7 | Lazy SMP multi-threaded search (`Threads = 1..64`, lockless shared TT) | Kiwipete d12 (1T, 151ms) -> d13 (4T, 75ms) | ~4.0M+ (1T) | Verified 4T scaling & concurrency safety |
 | M8 | Quantized `(768->64)x2->1` SCReLU NNUE + `EndgameTablebase` WDL + `OpeningBook` | Bit-for-bit incremental accumulator parity | 99.2% NNUE cov | Verified symmetry, `CNUE` round-trip, UCI `UseNNUE`/`EvalFile`/`SyzygyPath` |
+| M9 | Mutation testing (`cargo-mutants`) + deterministic CI coverage hardening + release smoke tests | 375,321 (d8) | 1.72M | 0 missed non-equivalent mutants on tested core; CI coverage flaps eliminated |

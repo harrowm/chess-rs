@@ -1019,4 +1019,43 @@ mod tests {
         assert!(!res.best_move.is_none());
         assert!(res.depth <= 1);
     }
+
+    #[test]
+    fn adjusted_soft_limit_covers_all_stability_and_drop_branches() {
+        assert_eq!(adjusted_soft_limit(1000, Some(3000), 3, 0, 50), 1000);
+        assert!(adjusted_soft_limit(1000, Some(3000), 6, 0, 0) > 1000);
+        assert!(adjusted_soft_limit(1000, Some(3000), 6, 1, 0) > 1000);
+        assert_eq!(adjusted_soft_limit(1000, Some(3000), 6, 2, 0), 1000);
+        assert!(adjusted_soft_limit(1000, Some(3000), 6, 4, 0) < 1000);
+        assert!(adjusted_soft_limit(1000, Some(3000), 6, 6, 0) < 800);
+        assert!(adjusted_soft_limit(1000, Some(3000), 6, 2, 25) > 1000);
+        assert!(
+            adjusted_soft_limit(1000, Some(3000), 6, 2, 50)
+                > adjusted_soft_limit(1000, Some(3000), 6, 2, 25)
+        );
+        assert_eq!(adjusted_soft_limit(1000, Some(1200), 6, 0, 60), 1200);
+    }
+
+    #[test]
+    fn repetition_distinguishes_twofold_in_search_and_threefold_in_game() {
+        let pos =
+            Position::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 8 5").unwrap();
+        let h = pos.hash();
+        let tt = TranspositionTable::with_entries(64);
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // 1 prior occurrence in pre-root game history -> NOT yet a 3-fold draw.
+        let s1 = Searcher::new(&PestoEvaluator, &tt, stop.clone(), &[h, 0x1111]);
+        assert!(!s1.is_repetition(&pos));
+
+        // 2 prior occurrences in pre-root game history -> 3-fold draw.
+        let s2 = Searcher::new(&PestoEvaluator, &tt, stop.clone(), &[h, 0x1111, h, 0x2222]);
+        assert!(s2.is_repetition(&pos));
+
+        // 1 occurrence inside the search tree (at/after game_history_len) -> 2-fold draw.
+        let mut s3 = Searcher::new(&PestoEvaluator, &tt, stop, &[]);
+        s3.history_hashes.push(h);
+        s3.history_hashes.push(0x3333);
+        assert!(s3.is_repetition(&pos));
+    }
 }

@@ -244,8 +244,14 @@ mod tests {
         assert_eq!(quiet.to(), Square::E8);
         assert!(!quiet.is_capture());
         assert!(!quiet.is_promotion());
+        assert!(!quiet.is_double_push());
+        assert!(!quiet.is_castle());
         assert_eq!(quiet.promotion(), None);
         assert_eq!(Move::from_raw(quiet.raw()), quiet);
+
+        let dbl = Move::new(Square::E2, Square::E4, flag::DOUBLE_PUSH);
+        assert!(dbl.is_double_push());
+        assert!(!dbl.is_castle());
 
         let ep = Move::new(
             Square::from_file_rank(4, 4),
@@ -255,9 +261,20 @@ mod tests {
         assert!(ep.is_capture());
         assert!(ep.is_en_passant());
 
-        let castle = Move::new(Square::E1, Square::G1, flag::KING_CASTLE);
-        assert!(castle.is_castle());
-        assert!(!castle.is_capture());
+        let castle_k = Move::new(Square::E1, Square::G1, flag::KING_CASTLE);
+        let castle_q = Move::new(Square::E1, Square::C1, flag::QUEEN_CASTLE);
+        assert!(castle_k.is_castle());
+        assert!(castle_q.is_castle());
+        assert!(!castle_k.is_capture());
+
+        let promo_n = Move::new(Square::E7, Square::E8, flag::PROMO_KNIGHT);
+        let promo_b = Move::new(Square::E7, Square::E8, flag::PROMO_BISHOP);
+        let promo_r = Move::new(Square::E7, Square::E8, flag::PROMO_ROOK);
+        let promo_q = Move::new(Square::E7, Square::E8, flag::PROMO_QUEEN);
+        assert_eq!(promo_n.promotion(), Some(Piece::Knight));
+        assert_eq!(promo_b.promotion(), Some(Piece::Bishop));
+        assert_eq!(promo_r.promotion(), Some(Piece::Rook));
+        assert_eq!(promo_q.promotion(), Some(Piece::Queen));
 
         let promo = Move::new(
             Square::from_file_rank(4, 6),

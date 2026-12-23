@@ -1,8 +1,8 @@
 # chess-rs: Architecture & Implementation Plan
 
-> **Status (2026-12-23 — Approved):** Decisions locked in (`docs/decisions.md` D1–D6): crate & repo
-> `chess-rs` (`https://github.com/harrowm/chess-rs`, public), **Option A** custom bitboard core
-> verified against `shakmaty`, dual `MIT OR Apache-2.0`, pure UCI CLI engine, M0–M9 roadmap.
+> **Status (2026-12-23 — Complete):** All milestones M0–M9 are implemented, verified, and pushed
+> to `https://github.com/harrowm/chess-rs`. Kept for architecture rationale; see `docs/decisions.md`,
+> `docs/benchmarks.md`, `docs/todo.md`, and `CLAUDE.md` for current state.
 
 A highly efficient, clean-room chess engine written in pure Rust. It follows the same engineering
 principles as `apple2gs-rs`:

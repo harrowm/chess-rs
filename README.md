@@ -3,16 +3,30 @@
 ![Tests](badges/tests.svg)
 ![Coverage](badges/coverage.svg)
 
-A highly efficient, clean-room UCI chess engine written in pure Rust.
+A highly efficient, clean-room UCI chess engine written in pure Rust (`#![forbid(unsafe_code)]`).
 
 ## Features
-- **Pure Rust, zero-unsafe core:** Custom 64-bit bitboards, Magic Bitboards, compact `Move(u16)`,
-  and zero-allocation search hot paths.
-- **Standard UCI protocol:** Works with En Croissant, CuteChess, `fastchess`, BanksiaGUI, Arena,
-  and Lichess bots.
-- **Tested at every stage:** Unit tests, `proptest` invariants, Perft suites, differential oracle
-  verification, tactical EPD suites, deterministic `bench`, ratcheted per-module line coverage
-  floors (`cargo-llvm-cov`), and sharded mutation testing (`cargo-mutants`).
+- **High-speed bitboard core (`src/board/`):** Custom 64-bit bitboards, Magic Bitboards,
+  compact `Move(u16)`, stack-allocated `MoveList`, incremental Zobrist + pawn hashes — **508M NPS**
+  on Kiwipete Perft 5 and **435M NPS** on Startpos Perft 6 in pure safe Rust.
+- **Modern alpha-beta search (`src/search/`):** Principal Variation Search (PVS), aspiration
+  windows, lockless 16-byte XOR-verified Transposition Table, Static Exchange Evaluation (SEE),
+  staged move ordering (TT, MVV-LVA/SEE, killers, countermove, gravity butterfly & capture history),
+  check extensions, RFP, razoring, NMP, IIR, LMR, LMP, futility & SEE pruning, and **Lazy SMP**
+  multi-threading (`Threads` UCI option).
+- **Flexible evaluation (`src/eval/`):**
+  - Default **Tapered HCE** with lockless `PawnTable`, pawn structure, safe mobility, king safety,
+    bishop pair, open-file/7th-rank rooks, knight outposts, and OCB endgame scaling + pure-Rust
+    **Texel weight tuner**.
+  - Optional quantized perspective `(768 -> 64)x2 -> 1` SCReLU **NNUE** with incremental
+    accumulators and portable `CNUE` binary loading (`UseNNUE` / `EvalFile` UCI options).
+- **Standard UCI protocol (`src/uci/`):** Plugs straight into En Croissant, CuteChess, `fastchess`,
+  BanksiaGUI, Arena, and Lichess bots, with adaptive clock management, endgame WDL oracle
+  (`SyzygyPath`), and binary opening book support.
+- **Tested at every stage:** Unit tests, `proptest` invariants, full Perft suite, `shakmaty`
+  differential oracle, WAC tactical suite, built-in SPRT self-play harness, deterministic `bench`,
+  ratcheted per-module line coverage floors (`cargo-llvm-cov`, >98% total), and sharded mutation
+  testing (`cargo-mutants`).
 
 ## Usage
 
@@ -24,10 +38,10 @@ cargo build --release
 ./target/release/chess-rs
 
 # Run deterministic benchmark suite
-./target/release/chess-rs bench
+./target/release/chess-rs bench 8
 
 # Run Perft from the starting position (or a custom FEN)
-./target/release/chess-rs perft 5
+./target/release/chess-rs perft 6
 ```
 
 ## Development & Quality Gates

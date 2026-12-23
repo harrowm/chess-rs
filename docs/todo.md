@@ -11,4 +11,4 @@ Track active milestone progress against `plan.md`:
 - [x] **M6:** Tapered HCE (pawn hash, mobility, king safety, outposts, scaling) + Texel tuning
 - [x] **M7:** Lazy SMP multi-threaded search + concurrency stress tests
 - [x] **M8:** Quantized NNUE evaluator + Syzygy tablebase probing interface
-- [ ] **M9:** Mutation testing sweep, profiling, release packaging
+- [x] **M9:** Mutation testing sweep, profiling, release packaging
