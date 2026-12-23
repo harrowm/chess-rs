@@ -12,7 +12,7 @@ use crate::board::moves::MoveList;
 use crate::engine::Engine;
 use crate::engine::bench::{DEFAULT_BENCH_DEPTH, run_bench};
 use crate::engine::time::TimeManager;
-use crate::eval::pesto::PestoEvaluator;
+use crate::eval::hce::HceEvaluator;
 use crate::search::{SearchLimits, format_uci_score};
 use crate::uci::options::{OptionUpdate, UciOptions};
 use crate::uci::parser::{GoParams, UciCommand, parse_command};
@@ -79,7 +79,7 @@ impl UciSession {
             }
             UciCommand::Bench(depth) => {
                 let d = depth.unwrap_or(DEFAULT_BENCH_DEPTH);
-                let res = run_bench(&PestoEvaluator, d);
+                let res = run_bench(&HceEvaluator::default(), d);
                 writeln!(
                     out,
                     "info string bench depth {} positions {} nodes {} nps {}",

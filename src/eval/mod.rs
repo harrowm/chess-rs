@@ -3,7 +3,10 @@
 //! `Score` packs `(mg: i16, eg: i16)` into a single `i32` using SWAR encoding so middlegame and
 //! endgame terms add/subtract in one integer instruction before interpolating by game phase.
 
+pub mod hce;
+pub mod pawn_table;
 pub mod pesto;
+pub mod texel;
 
 use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 

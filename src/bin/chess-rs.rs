@@ -8,7 +8,7 @@ use std::time::Instant;
 use chess_rs::board::Position;
 use chess_rs::cli::{Cli, Command};
 use chess_rs::engine::bench::run_bench;
-use chess_rs::eval::pesto::PestoEvaluator;
+use chess_rs::eval::hce::HceEvaluator;
 use chess_rs::uci::UciSession;
 use clap::Parser;
 
@@ -53,7 +53,7 @@ fn main() {
             println!("Nodes: {nodes} ({elapsed:.3}s, {nps} nps)");
         }
         Some(Command::Bench { depth }) => {
-            let res = run_bench(&PestoEvaluator, depth);
+            let res = run_bench(&HceEvaluator::default(), depth);
             println!(
                 "Bench depth {} ({} positions): {} nodes in {:.3}s ({} nps)",
                 res.depth,

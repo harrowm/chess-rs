@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::ChessError;
 use crate::board::Position;
 use crate::board::moves::Move;
-use crate::eval::pesto::PestoEvaluator;
+use crate::eval::hce::HceEvaluator;
 use crate::search::tt::TranspositionTable;
 use crate::search::{IterationInfo, SearchConfig, SearchLimits, SearchResult, Searcher};
 
@@ -111,7 +111,7 @@ impl Engine {
         F: FnMut(&IterationInfo),
     {
         self.stop.store(false, Ordering::Relaxed);
-        let eval = PestoEvaluator;
+        let eval = HceEvaluator::default();
         let mut searcher = Searcher::with_config(
             &eval,
             &self.tt,

@@ -8,7 +8,7 @@ src/board/zobrist.rs   99
 src/board/attacks.rs   99
 src/board/fen.rs       98
 src/board/movegen.rs   96
-src/board/mod.rs       96
+src/board/mod.rs       97
 src/eval/mod.rs        99
 src/eval/pesto.rs      99
 src/search/mod.rs      96
@@ -24,3 +24,6 @@ src/search/ordering.rs 99
 src/engine/sprt.rs     94
 src/search/params.rs   99
 src/engine/time.rs     97
+src/eval/pawn_table.rs 99
+src/eval/hce.rs        99
+src/eval/texel.rs      95

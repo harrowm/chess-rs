@@ -18,3 +18,4 @@ All single-threaded `bench` numbers are measured with `Threads = 1` in `--releas
 | M3 | Lockless TT + SEE + PVS + Aspiration + Killers/History (depth 5 / 6) | 680,218 / 2,142,791 | 5.1M | **7.76x** node reduction vs. M2; >=85% WAC solved |
 | M4 | Check Ext + RFP + Razoring + NMP + IIR + LMR + LMP + Futility + SEE Pruning (d5/d6/d8) | 50,940 / 98,096 / 353,473 | 0.9M* | **21.8x** d6 reduction vs. M3; beats M3 in equal-node match |
 | M5 | Adaptive `TimeManager` + 50-move mate precedence + 2/3-fold repetition (d8) | 337,733 | 1.74M | Zero flags across ultrabullet clock stress suite; <25ms `stop` |
+| M6 | Full Tapered HCE (`PawnTable` + mobility + king safety + outposts + OCB scaling) + Texel tuner (d8) | 375,321 | 1.72M | 100% symmetric; beats PeSTO in equal-node match |
