@@ -65,18 +65,38 @@ impl UciSession {
                     Ok(OptionUpdate::Hash(mb)) => self.engine.set_hash_mb(mb),
                     Ok(OptionUpdate::Threads(t)) => self.engine.threads = t,
                     Ok(OptionUpdate::MoveOverhead(ms)) => self.engine.move_overhead_ms = ms,
-                    Ok(OptionUpdate::UseNnue(flag)) => self.engine.use_nnue = flag,
-                    Ok(OptionUpdate::EvalFile(path)) => {
-                        if !path.is_empty() && path != "<empty>" {
-                            match crate::eval::nnue::NnueEvaluator::from_file(std::path::Path::new(
-                                &path,
-                            )) {
-                                Ok(nnue) => self.engine.nnue = nnue,
-                                Err(e) => writeln!(out, "info string {e}")?,
+                    Ok(OptionUpdate::OwnBook(flag)) => self.engine.own_book = flag,
+                    Ok(OptionUpdate::BookFile(path)) if path.is_empty() || path == "<empty>" => {
+                        self.engine.clear_book();
+                    }
+                    Ok(OptionUpdate::BookFile(path)) => {
+                        match self.engine.load_book(std::path::Path::new(&path)) {
+                            Ok(n) => {
+                                writeln!(out, "info string loaded book '{path}' ({n} entries)")?
                             }
+                            Err(e) => writeln!(out, "info string {e}")?,
                         }
                     }
-                    Ok(OptionUpdate::SyzygyPath(_)) => {}
+                    Ok(OptionUpdate::UseNnue(flag)) => self.engine.use_nnue = flag,
+                    Ok(OptionUpdate::EvalFile(path)) if !path.is_empty() && path != "<empty>" => {
+                        match crate::eval::nnue::NnueEvaluator::from_file(std::path::Path::new(
+                            &path,
+                        )) {
+                            Ok(nnue) => self.engine.nnue = nnue,
+                            Err(e) => writeln!(out, "info string {e}")?,
+                        }
+                    }
+                    Ok(
+                        OptionUpdate::EvalFile(_)
+                        | OptionUpdate::SyzygyPath(_)
+                        | OptionUpdate::UciChess960(false),
+                    ) => {}
+                    Ok(OptionUpdate::UciChess960(true)) => {
+                        writeln!(
+                            out,
+                            "info string Chess960 is not enabled; playing standard chess"
+                        )?;
+                    }
                     Ok(OptionUpdate::ClearHash) => self.engine.clear_hash(),
                     Err(e) => writeln!(out, "info string {e}")?,
                 }
@@ -197,15 +217,28 @@ mod tests {
 
     #[test]
     fn uci_session_handles_full_conversation() {
-        let script = "\
+        let tmp_nnue = std::env::temp_dir().join("chess_rs_uci_test_net.cnue");
+        std::fs::write(
+            &tmp_nnue,
+            crate::eval::nnue::NnueNetwork::default().to_bytes(),
+        )
+        .unwrap();
+        let script = format!(
+            "\
 uci
 isready
 setoption name Hash value 32
 setoption name Threads value 1
 setoption name Move Overhead value 5
+setoption name OwnBook value true
+setoption name BookFile value /nonexistent/book.bin
+setoption name BookFile value <empty>
+setoption name UCI_Chess960 value false
+setoption name UCI_Chess960 value true
 setoption name UseNNUE value true
 setoption name UseNNUE value false
 setoption name EvalFile value /nonexistent/model.cnue
+setoption name EvalFile value {}
 setoption name SyzygyPath value /tmp
 setoption name Clear Hash
 setoption name NonExistent value 1
@@ -221,10 +254,13 @@ badcommand
 position startpos moves e2e5
 stop
 quit
-";
+",
+            tmp_nnue.display()
+        );
         let mut session = UciSession::new();
         let mut out = Vec::new();
         session.run(Cursor::new(script), &mut out).unwrap();
+        let _ = std::fs::remove_file(&tmp_nnue);
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("id name chess-rs"));
         assert!(text.contains("uciok"));

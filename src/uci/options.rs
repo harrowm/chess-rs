@@ -1,5 +1,5 @@
-//! Typed UCI engine options (`Hash`, `Threads`, `Move Overhead`, `UseNNUE`, `EvalFile`,
-//! `SyzygyPath`, `Clear Hash`).
+//! Typed UCI engine options (`Hash`, `Threads`, `Move Overhead`, `OwnBook`, `BookFile`,
+//! `UseNNUE`, `EvalFile`, `SyzygyPath`, `UCI_Chess960`, `Clear Hash`).
 
 use crate::ChessError;
 
@@ -21,6 +21,8 @@ pub struct UciOptions {
     pub hash_mb: usize,
     pub threads: usize,
     pub move_overhead_ms: u64,
+    pub own_book: bool,
+    pub book_file: String,
     pub use_nnue: bool,
     pub eval_file: String,
     pub syzygy_path: String,
@@ -32,6 +34,8 @@ impl Default for UciOptions {
             hash_mb: DEFAULT_HASH_MB,
             threads: DEFAULT_THREADS,
             move_overhead_ms: DEFAULT_MOVE_OVERHEAD_MS,
+            own_book: true,
+            book_file: String::new(),
             use_nnue: false,
             eval_file: String::new(),
             syzygy_path: String::new(),
@@ -53,6 +57,8 @@ impl UciOptions {
             format!(
                 "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min 0 max {MAX_MOVE_OVERHEAD_MS}"
             ),
+            "option name OwnBook type check default true".to_string(),
+            "option name BookFile type string default <empty>".to_string(),
             "option name UseNNUE type check default false".to_string(),
             "option name EvalFile type string default <empty>".to_string(),
             "option name SyzygyPath type string default <empty>".to_string(),
@@ -105,18 +111,18 @@ impl UciOptions {
                 self.move_overhead_ms = parsed;
                 Ok(OptionUpdate::MoveOverhead(parsed))
             }
+            "ownbook" => {
+                let parsed = parse_uci_bool("OwnBook", value)?;
+                self.own_book = parsed;
+                Ok(OptionUpdate::OwnBook(parsed))
+            }
+            "bookfile" => {
+                let path = value.unwrap_or("").to_string();
+                self.book_file = path.clone();
+                Ok(OptionUpdate::BookFile(path))
+            }
             "usennue" => {
-                let raw =
-                    value.ok_or_else(|| ChessError::InvalidUci("missing UseNNUE value".into()))?;
-                let parsed = match raw.to_ascii_lowercase().as_str() {
-                    "true" => true,
-                    "false" => false,
-                    _ => {
-                        return Err(ChessError::InvalidUci(format!(
-                            "invalid UseNNUE '{raw}' (expected true/false)"
-                        )));
-                    }
-                };
+                let parsed = parse_uci_bool("UseNNUE", value)?;
                 self.use_nnue = parsed;
                 Ok(OptionUpdate::UseNnue(parsed))
             }
@@ -130,9 +136,24 @@ impl UciOptions {
                 self.syzygy_path = path.clone();
                 Ok(OptionUpdate::SyzygyPath(path))
             }
+            "uci_chess960" => {
+                let parsed = parse_uci_bool("UCI_Chess960", value)?;
+                Ok(OptionUpdate::UciChess960(parsed))
+            }
             "clear hash" => Ok(OptionUpdate::ClearHash),
             other => Err(ChessError::InvalidUci(format!("unknown option '{other}'"))),
         }
+    }
+}
+
+fn parse_uci_bool(name: &str, value: Option<&str>) -> Result<bool, ChessError> {
+    let raw = value.ok_or_else(|| ChessError::InvalidUci(format!("missing {name} value")))?;
+    match raw.to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(ChessError::InvalidUci(format!(
+            "invalid {name} '{raw}' (expected true/false)"
+        ))),
     }
 }
 
@@ -142,9 +163,12 @@ pub enum OptionUpdate {
     Hash(usize),
     Threads(usize),
     MoveOverhead(u64),
+    OwnBook(bool),
+    BookFile(String),
     UseNnue(bool),
     EvalFile(String),
     SyzygyPath(String),
+    UciChess960(bool),
     ClearHash,
 }
 
@@ -155,7 +179,7 @@ mod tests {
     #[test]
     fn validates_and_applies_options() {
         let mut opts = UciOptions::default();
-        assert_eq!(UciOptions::uci_declarations().len(), 7);
+        assert_eq!(UciOptions::uci_declarations().len(), 9);
         assert_eq!(
             opts.set("Hash", Some("64")).unwrap(),
             OptionUpdate::Hash(64)
@@ -169,6 +193,14 @@ mod tests {
         assert_eq!(
             opts.set("Move Overhead", Some("25")).unwrap(),
             OptionUpdate::MoveOverhead(25)
+        );
+        assert_eq!(
+            opts.set("OwnBook", Some("false")).unwrap(),
+            OptionUpdate::OwnBook(false)
+        );
+        assert_eq!(
+            opts.set("BookFile", Some("gm2001.bin")).unwrap(),
+            OptionUpdate::BookFile("gm2001.bin".into())
         );
         assert_eq!(
             opts.set("UseNNUE", Some("true")).unwrap(),
@@ -187,6 +219,10 @@ mod tests {
             OptionUpdate::SyzygyPath("/tmp".into())
         );
         assert_eq!(
+            opts.set("UCI_Chess960", Some("false")).unwrap(),
+            OptionUpdate::UciChess960(false)
+        );
+        assert_eq!(
             opts.set("Clear Hash", None).unwrap(),
             OptionUpdate::ClearHash
         );
@@ -202,6 +238,7 @@ mod tests {
         assert!(opts.set("Move Overhead", None).is_err());
         assert!(opts.set("UseNNUE", Some("maybe")).is_err());
         assert!(opts.set("UseNNUE", None).is_err());
+        assert!(opts.set("OwnBook", Some("yes")).is_err());
         assert!(opts.set("Unknown", Some("1")).is_err());
     }
 }

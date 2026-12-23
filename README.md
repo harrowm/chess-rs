@@ -42,6 +42,10 @@ cargo build --release
 
 # Run Perft from the starting position (or a custom FEN)
 ./target/release/chess-rs perft 6
+
+# Download a free Polyglot opening book (gm2001.bin -> testdata/gm2001.bin)
+./scripts/fetch_book.sh
+# Then set UCI option `BookFile` to `/path/to/chess-rs/testdata/gm2001.bin` in your GUI
 ```
 
 ## Development & Quality Gates

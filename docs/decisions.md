@@ -40,3 +40,8 @@ Numbered log of design decisions and their rationale.
   `(768->64)x2->1` SCReLU NNUE with incremental accumulators and portable `CNUE` binary loading via
   UCI `UseNNUE`/`EvalFile`, plus an endgame `Tablebase` WDL interface (`SyzygyPath`) and binary
   `OpeningBook` reader.
+- **D11 — Standard Polyglot `.bin` opening books:** Implement the official 781-key `Random64`
+  Polyglot Zobrist hash (verified against all 9 canonical test vectors) and Polyglot move codec
+  (including king-to-rook castling), wired into UCI `OwnBook`/`BookFile` with weighted random
+  selection and silent `UCI_Chess960` handling. Downloaded `.bin` books stay git-ignored in
+  `testdata/` via `scripts/fetch_book.sh`.

@@ -2,16 +2,19 @@
 
 pub mod bench;
 pub mod book;
+pub mod polyglot;
 pub mod sprt;
 pub mod tablebase;
 pub mod time;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ChessError;
 use crate::board::Position;
 use crate::board::moves::Move;
+use crate::engine::book::OpeningBook;
 use crate::eval::hce::HceEvaluator;
 use crate::eval::nnue::NnueEvaluator;
 use crate::search::smp::search_smp;
@@ -31,6 +34,8 @@ pub struct Engine {
     pub move_overhead_ms: u64,
     pub use_nnue: bool,
     pub nnue: NnueEvaluator,
+    pub own_book: bool,
+    pub book: Option<OpeningBook>,
 }
 
 impl Default for Engine {
@@ -54,6 +59,8 @@ impl Engine {
             move_overhead_ms: 10,
             use_nnue: false,
             nnue: NnueEvaluator::default(),
+            own_book: true,
+            book: None,
         }
     }
 
@@ -66,6 +73,19 @@ impl Engine {
     /// Clears the transposition table.
     pub fn clear_hash(&self) {
         self.tt.clear();
+    }
+
+    /// Loads a Polyglot `.bin` opening book from disk.
+    pub fn load_book(&mut self, path: &Path) -> Result<usize, ChessError> {
+        let book = OpeningBook::from_file(path)?;
+        let count = book.len();
+        self.book = Some(book);
+        Ok(count)
+    }
+
+    /// Clears any loaded opening book.
+    pub fn clear_book(&mut self) {
+        self.book = None;
     }
 
     /// Resets game state and clears the transposition table (`ucinewgame`).
@@ -127,6 +147,30 @@ impl Engine {
         on_info: &mut dyn FnMut(&IterationInfo),
     ) -> SearchResult {
         self.stop.store(false, Ordering::Relaxed);
+        // Probe opening book first when enabled (skip on explicit fixed-depth/node analysis).
+        if self.own_book
+            && limits.max_depth.is_none()
+            && limits.max_nodes.is_none()
+            && let Some(ref book) = self.book
+            && let Some(book_move) = book.probe_weighted(&self.pos)
+        {
+            let info = IterationInfo {
+                depth: 1,
+                score: 0,
+                nodes: 1,
+                elapsed_ms: 0,
+                hashfull: self.tt.hashfull(),
+                pv: vec![book_move],
+            };
+            on_info(&info);
+            return SearchResult {
+                best_move: book_move,
+                score: 0,
+                depth: 1,
+                nodes: 1,
+                pv: vec![book_move],
+            };
+        }
         if self.use_nnue {
             search_smp(
                 &mut self.pos,

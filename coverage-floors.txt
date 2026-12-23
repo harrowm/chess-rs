@@ -31,3 +31,4 @@ src/search/smp.rs       99
 src/eval/nnue.rs        98
 src/engine/tablebase.rs 95
 src/engine/book.rs      96
+src/engine/polyglot.rs  97
