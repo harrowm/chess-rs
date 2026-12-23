@@ -1,0 +1,137 @@
+//! High-level chess engine controller holding board state, game history, and search orchestration.
+
+pub mod bench;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::ChessError;
+use crate::board::Position;
+use crate::board::moves::Move;
+use crate::eval::pesto::PestoEvaluator;
+use crate::search::{IterationInfo, SearchLimits, SearchResult, Searcher};
+
+/// Stateful chess engine combining current `Position`, repetition history, and search control.
+#[derive(Debug)]
+pub struct Engine {
+    pos: Position,
+    /// Zobrist hashes of all positions prior to `self.pos` in the current game.
+    history: Vec<u64>,
+    stop: Arc<AtomicBool>,
+    pub hash_mb: usize,
+    pub threads: usize,
+    pub move_overhead_ms: u64,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Engine {
+    /// Creates an engine initialized to the standard starting position.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            pos: Position::startpos(),
+            history: Vec::with_capacity(256),
+            stop: Arc::new(AtomicBool::new(false)),
+            hash_mb: 16,
+            threads: 1,
+            move_overhead_ms: 10,
+        }
+    }
+
+    /// Resets game state for a new game (`ucinewgame`).
+    pub fn new_game(&mut self) {
+        self.pos = Position::startpos();
+        self.history.clear();
+        self.stop.store(false, Ordering::Relaxed);
+    }
+
+    /// Sets the position from a `Position` and applies a sequence of UCI move strings.
+    pub fn set_position(&mut self, pos: Position, uci_moves: &[String]) -> Result<(), ChessError> {
+        self.pos = pos;
+        self.history.clear();
+        for mv_str in uci_moves {
+            let mv = self.pos.parse_uci_move(mv_str)?;
+            self.history.push(self.pos.hash());
+            let _ = self.pos.make_move(mv);
+        }
+        Ok(())
+    }
+
+    /// Current board position.
+    #[inline]
+    #[must_use]
+    pub fn position(&self) -> &Position {
+        &self.pos
+    }
+
+    /// Mutable access to the current position (e.g. for `perft`).
+    #[inline]
+    pub fn position_mut(&mut self) -> &mut Position {
+        &mut self.pos
+    }
+
+    /// Cooperative stop signal handle.
+    #[inline]
+    #[must_use]
+    pub fn stop_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+
+    /// Requests an active search to stop as soon as possible.
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Runs a search from the current position under `limits`.
+    pub fn search<F>(&mut self, limits: SearchLimits, on_info: F) -> SearchResult
+    where
+        F: FnMut(&IterationInfo),
+    {
+        self.stop.store(false, Ordering::Relaxed);
+        let eval = PestoEvaluator;
+        let mut searcher = Searcher::new(&eval, Arc::clone(&self.stop), &self.history);
+        searcher.search(&mut self.pos, limits, on_info)
+    }
+
+    /// Applies a legal move directly to the engine's board and history.
+    pub fn play_move(&mut self, mv: Move) {
+        self.history.push(self.pos.hash());
+        let _ = self.pos.make_move(mv);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_sets_position_and_searches() {
+        let mut eng = Engine::default();
+        eng.set_position(
+            Position::startpos(),
+            &["e2e4".into(), "e7e5".into(), "g1f3".into()],
+        )
+        .unwrap();
+        assert_eq!(eng.position().fullmove_number(), 2);
+
+        let mut infos = Vec::new();
+        let res = eng.search(
+            SearchLimits {
+                max_depth: Some(2),
+                ..Default::default()
+            },
+            |info| infos.push(info.clone()),
+        );
+        assert!(!res.best_move.is_none());
+        assert_eq!(infos.len(), 2);
+
+        eng.play_move(res.best_move);
+        eng.new_game();
+        assert_eq!(eng.position().to_fen(), Position::startpos().to_fen());
+    }
+}

@@ -4,6 +4,8 @@
 
 use clap::{Parser, Subcommand};
 
+use crate::engine::bench::DEFAULT_BENCH_DEPTH;
+
 /// Top-level CLI options for the `chess-rs` UCI chess engine.
 #[derive(Debug, Parser, PartialEq, Eq)]
 #[command(
@@ -35,6 +37,12 @@ pub enum Command {
         #[arg(long)]
         divide: bool,
     },
+    /// Run the deterministic multi-position benchmark suite.
+    Bench {
+        /// Search depth per position.
+        #[arg(default_value_t = DEFAULT_BENCH_DEPTH)]
+        depth: u8,
+    },
 }
 
 /// Parses CLI arguments from an iterator of strings.
@@ -57,7 +65,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_uci_info_and_perft_subcommands() {
+    fn parses_all_subcommands() {
         let uci = parse_from(["chess-rs", "uci"]).expect("uci subcommand should parse");
         assert_eq!(uci.command, Some(Command::Uci));
 
@@ -74,6 +82,9 @@ mod tests {
                 divide: true
             })
         );
+
+        let bench = parse_from(["chess-rs", "bench", "6"]).expect("bench should parse");
+        assert_eq!(bench.command, Some(Command::Bench { depth: 6 }));
     }
 
     #[test]

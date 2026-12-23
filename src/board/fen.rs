@@ -125,6 +125,12 @@ impl Position {
         }
 
         pos.recompute_derived();
+        let opp_king = pos.king_square(pos.side.flip());
+        if pos.is_attacked(opp_king, pos.side) {
+            return Err(ChessError::InvalidFen(
+                "opponent king cannot already be in check".into(),
+            ));
+        }
         Ok(pos)
     }
 
@@ -194,8 +200,8 @@ mod tests {
 
     #[test]
     fn accepts_four_field_epd_style_fen() {
-        let pos = Position::from_fen("8/8/8/8/8/8/4K3/4k3 w - -").expect("4-field FEN");
-        assert_eq!(pos.to_fen(), "8/8/8/8/8/8/4K3/4k3 w - - 0 1");
+        let pos = Position::from_fen("4k3/8/8/8/8/8/8/4K3 w - -").expect("4-field FEN");
+        assert_eq!(pos.to_fen(), "4k3/8/8/8/8/8/8/4K3 w - - 0 1");
     }
 
     #[test]
@@ -214,6 +220,7 @@ mod tests {
             "8/8/8/8/8/8/4K3/4k3 w - - 0 0",
             "8/8/8/8/8/8/4K3/4k3 w - - 0 abc",
             "8/8/8/8/8/8/4K3/4k2? w - - 0 1",
+            "8/8/8/8/8/8/5k2/4K3 w - - 0 1",
         ];
         for fen in bad {
             assert!(Position::from_fen(fen).is_err(), "should reject: {fen}");

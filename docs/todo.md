@@ -4,7 +4,7 @@ Track active milestone progress against `plan.md`:
 
 - [x] **M0:** Project setup, CI, coverage scripts, GitHub repo, initial push
 - [x] **M1:** Board representation, Magic Bitboards, legal movegen, Perft & differential tests
-- [ ] **M2:** Baseline alpha-beta + quiescence search, PeSTO eval, UCI protocol, `bench`
+- [x] **M2:** Baseline alpha-beta + quiescence search, PeSTO eval, UCI protocol, `bench`
 - [ ] **M3:** Lockless TT, SEE, staged move ordering, PVS, aspiration windows, WAC tactical suite
 - [ ] **M4:** Pruning & extensions (check ext, RFP, NMP, IIR, LMR, futility, razoring, LMP) + SPRT
 - [ ] **M5:** Time management, stop responsiveness, draw edge cases, 500-game fast-TC stress test

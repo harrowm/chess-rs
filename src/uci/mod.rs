@@ -1,0 +1,237 @@
+//! Pure UCI protocol session and I/O loop.
+//!
+//! `UciSession` operates on generic `io::BufRead` / `io::Write` streams so the entire protocol
+//! can be tested deterministically in memory without spawning subprocesses.
+
+pub mod options;
+pub mod parser;
+
+use std::io::{self, BufRead, Write};
+
+use crate::board::types::Color;
+use crate::engine::Engine;
+use crate::engine::bench::{DEFAULT_BENCH_DEPTH, run_bench};
+use crate::eval::pesto::PestoEvaluator;
+use crate::search::{SearchLimits, format_uci_score};
+use crate::uci::options::{OptionUpdate, UciOptions};
+use crate::uci::parser::{GoParams, UciCommand, parse_command};
+
+/// Stateful UCI handler wrapping an `Engine` and `UciOptions`.
+#[derive(Debug, Default)]
+pub struct UciSession {
+    engine: Engine,
+    options: UciOptions,
+}
+
+impl UciSession {
+    /// Creates a fresh UCI session.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Processes a single UCI command line, writing responses to `out`.
+    /// Returns `Ok(false)` when `quit` is received, `Ok(true)` otherwise.
+    pub fn handle_line<W: Write>(&mut self, line: &str, out: &mut W) -> io::Result<bool> {
+        let cmd = match parse_command(line) {
+            Ok(c) => c,
+            Err(e) => {
+                writeln!(out, "info string {e}")?;
+                out.flush()?;
+                return Ok(true);
+            }
+        };
+
+        match cmd {
+            UciCommand::Empty | UciCommand::Stop => {}
+            UciCommand::Quit => return Ok(false),
+            UciCommand::Uci => {
+                writeln!(out, "id name {}", crate::id_name())?;
+                writeln!(out, "id author {}", crate::ENGINE_AUTHOR)?;
+                for opt in UciOptions::uci_declarations() {
+                    writeln!(out, "{opt}")?;
+                }
+                writeln!(out, "uciok")?;
+            }
+            UciCommand::IsReady => {
+                writeln!(out, "readyok")?;
+            }
+            UciCommand::UciNewGame => {
+                self.engine.new_game();
+            }
+            UciCommand::SetOption { name, value } => {
+                match self.options.set(&name, value.as_deref()) {
+                    Ok(OptionUpdate::Hash(mb)) => self.engine.hash_mb = mb,
+                    Ok(OptionUpdate::Threads(t)) => self.engine.threads = t,
+                    Ok(OptionUpdate::MoveOverhead(ms)) => self.engine.move_overhead_ms = ms,
+                    Ok(OptionUpdate::ClearHash) => {}
+                    Err(e) => writeln!(out, "info string {e}")?,
+                }
+            }
+            UciCommand::Position { position, moves } => {
+                if let Err(e) = self.engine.set_position(position, &moves) {
+                    writeln!(out, "info string {e}")?;
+                }
+            }
+            UciCommand::Display => {
+                writeln!(out, "{}", self.engine.position())?;
+            }
+            UciCommand::Bench(depth) => {
+                let d = depth.unwrap_or(DEFAULT_BENCH_DEPTH);
+                let res = run_bench(&PestoEvaluator, d);
+                writeln!(
+                    out,
+                    "info string bench depth {} positions {} nodes {} nps {}",
+                    res.depth,
+                    res.positions,
+                    res.total_nodes,
+                    res.nps()
+                )?;
+            }
+            UciCommand::Go(params) => {
+                self.handle_go(params, out)?;
+            }
+        }
+        out.flush()?;
+        Ok(true)
+    }
+
+    fn handle_go<W: Write>(&mut self, params: GoParams, out: &mut W) -> io::Result<()> {
+        if let Some(depth) = params.perft {
+            let rows = self.engine.position_mut().perft_divide(depth);
+            let mut total = 0u64;
+            for (mv, count) in rows {
+                writeln!(out, "{mv}: {count}")?;
+                total += count;
+            }
+            writeln!(out, "\nNodes searched: {total}")?;
+            return Ok(());
+        }
+
+        let limits = self.limits_from_go(&params);
+        let mut io_err: Option<io::Error> = None;
+        let result = self.engine.search(limits, |info| {
+            if io_err.is_some() {
+                return;
+            }
+            let nps = info
+                .nodes
+                .saturating_mul(1000)
+                .checked_div(info.elapsed_ms)
+                .unwrap_or(info.nodes);
+            let pv_str: String = info
+                .pv
+                .iter()
+                .map(|m| m.to_uci())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if let Err(e) = writeln!(
+                out,
+                "info depth {} score {} nodes {} nps {} time {} pv {}",
+                info.depth,
+                format_uci_score(info.score),
+                info.nodes,
+                nps,
+                info.elapsed_ms,
+                pv_str
+            ) {
+                io_err = Some(e);
+            }
+        });
+        if let Some(e) = io_err {
+            return Err(e);
+        }
+        writeln!(out, "bestmove {}", result.best_move.to_uci())?;
+        Ok(())
+    }
+
+    fn limits_from_go(&self, params: &GoParams) -> SearchLimits {
+        if let Some(mt) = params.movetime {
+            let budget = mt.saturating_sub(self.engine.move_overhead_ms).max(1);
+            return SearchLimits {
+                max_depth: params.depth,
+                max_nodes: params.nodes,
+                soft_time_ms: Some(budget),
+                hard_time_ms: Some(budget),
+            };
+        }
+
+        let (our_time, our_inc) = match self.engine.position().side_to_move() {
+            Color::White => (params.wtime, params.winc.unwrap_or(0)),
+            Color::Black => (params.btime, params.binc.unwrap_or(0)),
+        };
+
+        let (soft_time_ms, hard_time_ms) = if let Some(remaining) = our_time {
+            let divisor = u64::from(params.movestogo.unwrap_or(30).max(1));
+            let base = remaining / divisor + (our_inc * 3) / 4;
+            let overhead = self.engine.move_overhead_ms;
+            let hard = (base * 3).min(remaining.saturating_sub(overhead)).max(1);
+            let soft = base.min(hard).max(1);
+            (Some(soft), Some(hard))
+        } else {
+            (None, None)
+        };
+
+        SearchLimits {
+            max_depth: params.depth,
+            max_nodes: params.nodes,
+            soft_time_ms,
+            hard_time_ms,
+        }
+    }
+
+    /// Runs the UCI loop until EOF or `quit`.
+    pub fn run<R: BufRead, W: Write>(&mut self, reader: R, out: &mut W) -> io::Result<()> {
+        for line_res in reader.lines() {
+            let line = line_res?;
+            if !self.handle_line(&line, out)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn uci_session_handles_full_conversation() {
+        let script = "\
+uci
+isready
+setoption name Hash value 32
+setoption name Threads value 1
+setoption name Move Overhead value 5
+setoption name Clear Hash
+setoption name NonExistent value 1
+ucinewgame
+position startpos moves e2e4 e7e5
+d
+go perft 1
+go depth 2
+go movetime 15
+go wtime 500 btime 500 winc 10 binc 10
+bench 1
+badcommand
+position startpos moves e2e5
+stop
+quit
+";
+        let mut session = UciSession::new();
+        let mut out = Vec::new();
+        session.run(Cursor::new(script), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("id name chess-rs"));
+        assert!(text.contains("uciok"));
+        assert!(text.contains("readyok"));
+        assert!(text.contains("Nodes searched: 29"));
+        assert!(text.contains("bestmove "));
+        assert!(text.contains("bench depth 1"));
+        assert!(text.contains("unknown command"));
+        assert!(text.contains("invalid move"));
+    }
+}

@@ -9,6 +9,10 @@ use thiserror::Error;
 
 pub mod board;
 pub mod cli;
+pub mod engine;
+pub mod eval;
+pub mod search;
+pub mod uci;
 
 /// Engine display name used in UCI `id name` and CLI banners.
 pub const ENGINE_NAME: &str = "chess-rs";

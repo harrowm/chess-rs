@@ -733,35 +733,35 @@ mod tests {
     #[test]
     fn insufficient_material_cases() {
         assert!(
-            Position::from_fen("8/8/8/8/8/8/4K3/4k3 w - - 0 1")
+            Position::from_fen("4k3/8/8/8/8/8/8/4K3 w - - 0 1")
                 .unwrap()
                 .is_insufficient_material()
         );
         assert!(
-            Position::from_fen("8/8/8/8/8/2N5/4K3/4k3 w - - 0 1")
+            Position::from_fen("4k3/8/8/8/8/2N5/8/4K3 w - - 0 1")
                 .unwrap()
                 .is_insufficient_material()
         );
         assert!(
-            Position::from_fen("8/8/8/8/8/2B5/4K3/4k3 w - - 0 1")
+            Position::from_fen("4k3/8/8/8/8/2B5/8/4K3 w - - 0 1")
                 .unwrap()
                 .is_insufficient_material()
         );
         // Same-colored bishops (c1 dark, f8 dark).
         assert!(
-            Position::from_fen("5b2/8/8/8/8/8/4K3/2B1k3 w - - 0 1")
+            Position::from_fen("4kb2/8/8/8/8/8/8/2B1K3 w - - 0 1")
                 .unwrap()
                 .is_insufficient_material()
         );
         // Opposite-colored bishops (c1 dark, c8 light).
         assert!(
-            !Position::from_fen("2b5/8/8/8/8/8/4K3/2B1k3 w - - 0 1")
+            !Position::from_fen("2b1k3/8/8/8/8/8/8/2B1K3 w - - 0 1")
                 .unwrap()
                 .is_insufficient_material()
         );
         // Pawn present -> sufficient.
         assert!(
-            !Position::from_fen("8/8/8/8/8/8/4KP2/4k3 w - - 0 1")
+            !Position::from_fen("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1")
                 .unwrap()
                 .is_insufficient_material()
         );
