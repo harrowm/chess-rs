@@ -45,3 +45,6 @@ Numbered log of design decisions and their rationale.
   (including king-to-rook castling), wired into UCI `OwnBook`/`BookFile` with weighted random
   selection and silent `UCI_Chess960` handling. Downloaded `.bin` books stay git-ignored in
   `testdata/` via `scripts/fetch_book.sh`.
+- **D12 — Endgame conversion evaluation:** Add Tarrasch's rook-behind-passer, unblocked/connected
+  passed pawn bonuses, pawnless leading-side drawishness scaling, mop-up king-to-edge drive, and
+  50-move rule urgency decay (`halfmove_clock > 20`) to convert won rook/pawn endgames cleanly.

@@ -77,6 +77,34 @@ fn hce_rewards_positional_chess_features() {
     let ocb = Position::from_fen("2b1k3/8/8/3PP3/8/8/8/2B1K3 w - - 0 1").unwrap();
     let scb = Position::from_fen("3bk3/8/8/3PP3/8/8/8/2B1K3 w - - 0 1").unwrap();
     assert!(eval.evaluate_white_raw(&ocb) < eval.evaluate_white_raw(&scb));
+
+    // Tarrasch's rule: friendly rook behind passed pawn beats rook in front / off-file.
+    let rook_behind = Position::from_fen("6k1/8/4P3/8/8/8/4R3/6K1 w - - 0 1").unwrap();
+    let rook_aside = Position::from_fen("6k1/8/4P3/8/8/8/R7/6K1 w - - 0 1").unwrap();
+    assert!(eval.evaluate_white_raw(&rook_behind) > eval.evaluate_white_raw(&rook_aside));
+
+    // Enemy rook behind our passed pawn lowers our score compared to rook in front of it.
+    let enemy_behind = Position::from_fen("7k/8/4P3/8/8/4r3/8/7K w - - 0 1").unwrap();
+    let enemy_front = Position::from_fen("4r2k/8/4P3/8/8/8/8/7K w - - 0 1").unwrap();
+    assert!(eval.evaluate_white_raw(&enemy_behind) < eval.evaluate_white_raw(&enemy_front));
+
+    // Mop-up evaluation rewards pushing lone defending king to corner vs center (both colors).
+    let edge_king = Position::from_fen("7k/8/5K2/8/8/8/R7/8 w - - 0 1").unwrap();
+    let center_king = Position::from_fen("8/8/8/3k4/8/5K2/R7/8 w - - 0 1").unwrap();
+    assert!(eval.evaluate_white_raw(&edge_king) > eval.evaluate_white_raw(&center_king));
+    let black_mopup = Position::from_fen("8/3r4/5k2/8/8/8/8/7K b - - 0 1").unwrap();
+    assert!(eval.evaluate_white_raw(&black_mopup) < -500);
+
+    // Pawnless leading side with minor advantage is damped toward drawishness.
+    let kn_vs_k = Position::from_fen("4k3/8/8/8/4N3/8/8/4K3 w - - 0 1").unwrap();
+    assert!(eval.evaluate_white_raw(&kn_vs_k).abs() < 150);
+    let k_vs_kn = Position::from_fen("4k3/8/8/8/4n3/8/8/4K3 b - - 0 1").unwrap();
+    assert!(eval.evaluate_white_raw(&k_vs_kn).abs() < 150);
+
+    // 50-move urgency decay lowers evaluation as halfmove clock rises.
+    let fresh = Position::from_fen("6k1/8/4PP2/8/8/8/4R3/6K1 w - - 0 40").unwrap();
+    let stale = Position::from_fen("6k1/8/4PP2/8/8/8/4R3/6K1 w - - 70 75").unwrap();
+    assert!(eval.evaluate_white_raw(&fresh) > eval.evaluate_white_raw(&stale) + 100);
 }
 
 #[test]

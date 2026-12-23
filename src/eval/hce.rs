@@ -19,11 +19,12 @@ use crate::eval::{Evaluator, MAX_PHASE, Score, game_phase};
 
 const LIGHT_SQUARES: Bitboard = Bitboard(0x55AA_55AA_55AA_55AA);
 
-/// Precomputed bitboard masks for pawn structure (adjacent files, passed-pawn front spans).
+/// Precomputed bitboard masks for pawn structure (adjacent files, passed-pawn front/rear spans).
 struct PawnMasks {
     adjacent_files: [Bitboard; 8],
     passed_span: [[Bitboard; 64]; 2],
     outpost_span: [[Bitboard; 64]; 2],
+    rear_file_span: [[Bitboard; 64]; 2],
 }
 
 static PAWN_MASKS: LazyLock<PawnMasks> = LazyLock::new(|| {
@@ -39,6 +40,7 @@ static PAWN_MASKS: LazyLock<PawnMasks> = LazyLock::new(|| {
 
     let mut passed_span = [[Bitboard::EMPTY; 64]; 2];
     let mut outpost_span = [[Bitboard::EMPTY; 64]; 2];
+    let mut rear_file_span = [[Bitboard::EMPTY; 64]; 2];
     for idx in 0..64u8 {
         let sq = Square::new(idx);
         let f = sq.file() as usize;
@@ -58,12 +60,17 @@ static PAWN_MASKS: LazyLock<PawnMasks> = LazyLock::new(|| {
         }
         passed_span[Color::Black.index()][sq.index()] = ahead_b & three_files;
         outpost_span[Color::Black.index()][sq.index()] = ahead_b & adjacent_files[f];
+
+        // Squares strictly behind `sq` on the same file (for Tarrasch's rook-behind-passer rule).
+        rear_file_span[Color::White.index()][sq.index()] = ahead_b & Bitboard::FILES[f];
+        rear_file_span[Color::Black.index()][sq.index()] = ahead_w & Bitboard::FILES[f];
     }
 
     PawnMasks {
         adjacent_files,
         passed_span,
         outpost_span,
+        rear_file_span,
     }
 });
 
@@ -232,9 +239,9 @@ impl HceEvaluator {
         bonus += self.evaluate_pieces_and_kings(pos, Color::White);
         bonus -= self.evaluate_pieces_and_kings(pos, Color::Black);
 
-        // Passed-pawn king proximity in the endgame.
-        bonus += self.evaluate_passed_king_proximity(pos, Color::White);
-        bonus -= self.evaluate_passed_king_proximity(pos, Color::Black);
+        // Passed-pawn dynamics: king proximity, rook behind passer, unblocked & connected passers.
+        bonus += self.evaluate_passed_pawn_dynamics(pos, Color::White);
+        bonus -= self.evaluate_passed_pawn_dynamics(pos, Color::Black);
 
         let mut total = base_white + bonus.taper(phase);
 
@@ -242,6 +249,49 @@ impl HceEvaluator {
         if is_opposite_colored_bishops_endgame(pos) {
             total = (total * 3) / 5;
         }
+
+        // Pawnless leading-side endgame drawishness: without pawns, small advantages rarely win,
+        // motivating the stronger side to preserve its pawns instead of trading into drawn KRvKR.
+        if phase <= 8 && total.abs() < 450 {
+            let leading = if total > 0 {
+                Color::White
+            } else {
+                Color::Black
+            };
+            if pos.piece_bb(leading, Piece::Pawn).is_empty() {
+                total /= 4;
+            }
+        }
+
+        // Mop-up endgame bonus: drive a lone/pawnless defending king to the edge/corner and
+        // bring the winning king close to deliver checkmate cleanly.
+        if phase <= 6 && total.abs() >= 250 {
+            let (winning, losing) = if total > 0 {
+                (Color::White, Color::Black)
+            } else {
+                (Color::Black, Color::White)
+            };
+            if pos.piece_bb(losing, Piece::Pawn).is_empty() {
+                let win_k = pos.king_square(winning);
+                let lose_k = pos.king_square(losing);
+                let mop_up =
+                    center_manhattan_dist(lose_k) * 10 + (14 - manhattan_dist(win_k, lose_k)) * 4;
+                if winning == Color::White {
+                    total += mop_up;
+                } else {
+                    total -= mop_up;
+                }
+            }
+        }
+
+        // 50-move rule urgency decay: gently scale down evaluations once halfmove_clock > 20 so
+        // the winning side pushes a pawn or forces progress instead of shuffling into a draw.
+        let hmc = i32::from(pos.halfmove_clock());
+        if hmc > 20 {
+            let scale = (120 - hmc).clamp(10, 100);
+            total = (total * scale) / 100;
+        }
+
         total
     }
 
@@ -292,29 +342,72 @@ impl HceEvaluator {
         score
     }
 
-    fn evaluate_passed_king_proximity(&self, pos: &Position, us: Color) -> Score {
+    fn evaluate_passed_pawn_dynamics(&self, pos: &Position, us: Color) -> Score {
         let them = us.flip();
         let our_pawns = pos.piece_bb(us, Piece::Pawn);
         let their_pawns = pos.piece_bb(them, Piece::Pawn);
+        let our_rooks = pos.piece_bb(us, Piece::Rook);
+        let their_rooks = pos.piece_bb(them, Piece::Rook);
         let our_king = pos.king_square(us);
         let their_king = pos.king_square(them);
-        let mut eg_bonus = 0i32;
+        let occ = pos.occupied();
+        let our_pawn_attacks = pawn_attack_span(our_pawns, us);
+        let their_pawn_attacks = pawn_attack_span(their_pawns, them);
 
+        let mut passed_bb = Bitboard::EMPTY;
         for sq in our_pawns {
             if (their_pawns & PAWN_MASKS.passed_span[us.index()][sq.index()]).is_empty() {
-                let rel_rank = match us {
-                    Color::White => i32::from(sq.rank()),
-                    Color::Black => i32::from(7 - sq.rank()),
-                };
-                if rel_rank >= 3 {
-                    let weight = rel_rank - 2;
-                    let own_dist = chebyshev_dist(our_king, sq);
-                    let enemy_dist = chebyshev_dist(their_king, sq);
-                    eg_bonus += (enemy_dist * 4 - own_dist * 2) * weight;
+                passed_bb.set(sq);
+            }
+        }
+
+        let mut mg_bonus = 0i32;
+        let mut eg_bonus = 0i32;
+        for sq in passed_bb {
+            let rel_rank = match us {
+                Color::White => i32::from(sq.rank()),
+                Color::Black => i32::from(7 - sq.rank()),
+            };
+            let stop_sq = match us {
+                Color::White => Square::new(sq.raw() + 8),
+                Color::Black => Square::new(sq.raw() - 8),
+            };
+
+            // King proximity to advanced passed pawns.
+            if rel_rank >= 3 {
+                let weight = rel_rank - 2;
+                let own_dist = chebyshev_dist(our_king, sq);
+                let enemy_dist = chebyshev_dist(their_king, sq);
+                eg_bonus += (enemy_dist * 5 - own_dist * 3) * weight;
+
+                // Free / unblocked passed pawn bonus when the stop square is empty and safe.
+                if !occ.contains(stop_sq) && !their_pawn_attacks.contains(stop_sq) {
+                    eg_bonus += weight * 12;
+                }
+
+                // Tarrasch's rule: friendly rook behind passer (+), enemy rook behind passer (-).
+                let rear = PAWN_MASKS.rear_file_span[us.index()][sq.index()];
+                if (our_rooks & rear).is_non_empty() {
+                    mg_bonus += 10;
+                    eg_bonus += 26;
+                }
+                if (their_rooks & rear).is_non_empty() {
+                    mg_bonus -= 8;
+                    eg_bonus -= 22;
+                }
+
+                // Connected or pawn-protected passed pawns are devastating in endgames.
+                let adj = PAWN_MASKS.adjacent_files[sq.file() as usize];
+                if our_pawn_attacks.contains(sq) || (passed_bb & adj).is_non_empty() {
+                    mg_bonus += 8;
+                    eg_bonus += 18 * weight;
                 }
             }
         }
-        Score::new(0, eg_bonus.clamp(-500, 500) as i16)
+        Score::new(
+            mg_bonus.clamp(-400, 400) as i16,
+            eg_bonus.clamp(-700, 700) as i16,
+        )
     }
 
     fn evaluate_pieces_and_kings(&self, pos: &Position, us: Color) -> Score {
@@ -485,6 +578,34 @@ const fn chebyshev_dist(a: Square, b: Square) -> i32 {
     let df = (a.file() as i32 - b.file() as i32).abs();
     let dr = (a.rank() as i32 - b.rank() as i32).abs();
     if df > dr { df } else { dr }
+}
+
+/// Manhattan distance between two squares.
+#[inline]
+const fn manhattan_dist(a: Square, b: Square) -> i32 {
+    (a.file() as i32 - b.file() as i32).abs() + (a.rank() as i32 - b.rank() as i32).abs()
+}
+
+/// Manhattan distance of `sq` from the four center squares (`d4, e4, d5, e5`).
+#[inline]
+const fn center_manhattan_dist(sq: Square) -> i32 {
+    let f = sq.file() as i32;
+    let r = sq.rank() as i32;
+    let df = if f < 3 {
+        3 - f
+    } else if f > 4 {
+        f - 4
+    } else {
+        0
+    };
+    let dr = if r < 3 {
+        3 - r
+    } else if r > 4 {
+        r - 4
+    } else {
+        0
+    };
+    df + dr
 }
 
 /// True when the only non-pawn, non-king pieces are one opposite-colored bishop per side.
