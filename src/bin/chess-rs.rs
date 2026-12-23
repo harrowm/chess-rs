@@ -12,7 +12,8 @@ use chess_rs::engine::bench::run_bench;
 use chess_rs::engine::datagen::{DatagenConfig, generate_dataset_to_file};
 use chess_rs::eval::hce::{HceEvaluator, HceWeights};
 use chess_rs::eval::texel::{
-    load_dataset_file, mean_squared_error_par, optimize_k, tune_weights_par,
+    format_rust_weights, load_dataset_file, mean_squared_error_par, optimize_k, tune_joint_adam,
+    tune_weights_par,
 };
 use chess_rs::uci::UciSession;
 use clap::Parser;
@@ -74,6 +75,7 @@ fn main() {
             threads,
             nodes,
             random_plies,
+            max_per_game,
             seed,
         }) => {
             let start = Instant::now();
@@ -82,6 +84,7 @@ fn main() {
                 threads,
                 nodes_per_move: nodes,
                 random_plies,
+                max_samples_per_game: max_per_game,
                 seed,
             };
             let stats = generate_dataset_to_file(&cfg, Path::new(&output)).unwrap_or_else(|e| {
@@ -103,6 +106,10 @@ fn main() {
             epochs,
             threads,
             blend_pct,
+            joint,
+            lr_x100,
+            l2_e7,
+            output_rust,
         }) => {
             let start = Instant::now();
             let blend = f64::from(blend_pct.min(100)) / 100.0;
@@ -120,11 +127,17 @@ fn main() {
             let (train, val) = full.split_at(split);
             let train_before = mean_squared_error_par(train, &init, k, threads);
             let val_before = mean_squared_error_par(val, &init, k, threads);
-            let (tuned, train_after) =
-                tune_weights_par(train, &init, k, epochs, &[8, 4, 2, 1], threads);
+            let (tuned, train_after) = if joint {
+                let lr = f64::from(lr_x100) / 100.0;
+                let l2 = f64::from(l2_e7) * 1e-7;
+                tune_joint_adam(train, &init, k, epochs, lr, l2, threads)
+            } else {
+                tune_weights_par(train, &init, k, epochs, &[8, 4, 2, 1], threads)
+            };
             let val_after = mean_squared_error_par(val, &tuned, k, threads);
             println!(
-                "Texel tune ({} train / {} val, K={:.4}, blend={:.2}) in {:.2}s:",
+                "Texel tune ({}, {} train / {} val, K={:.4}, blend={:.2}) in {:.2}s:",
+                if joint { "joint-818-adam" } else { "coord" },
                 train.len(),
                 val.len(),
                 k,
@@ -133,7 +146,16 @@ fn main() {
             );
             println!("  Train MSE: {:.6} -> {:.6}", train_before, train_after);
             println!("  Val   MSE: {:.6} -> {:.6}", val_before, val_after);
-            println!("Tuned weights:\n{:#?}", tuned);
+            let rust_src = format_rust_weights(&tuned);
+            if let Some(out_path) = output_rust {
+                std::fs::write(&out_path, &rust_src).unwrap_or_else(|e| {
+                    eprintln!("write error: {e}");
+                    std::process::exit(2);
+                });
+                println!("Wrote tuned Rust weights -> {out_path}");
+            } else {
+                println!("{rust_src}");
+            }
         }
     }
 }

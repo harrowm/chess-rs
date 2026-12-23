@@ -10,7 +10,8 @@ use std::thread;
 
 use crate::board::Position;
 use crate::engine::datagen::DatagenSample;
-use crate::eval::hce::{HceEvaluator, HceWeights};
+use crate::eval::MAX_PHASE;
+use crate::eval::hce::{HceEvaluator, HceTrace, HceWeights, JOINT_PARAM_SLOTS};
 
 /// A quiet chess position labeled with its game outcome from White's perspective (`1.0`/`0.5`/`0.0`).
 #[derive(Debug, Clone)]
@@ -169,6 +170,229 @@ pub fn tune_weights_par(
     (HceWeights::from_vec(&params), best_mse)
 }
 
+/// Joint analytical Adam Texel tuner over all 818 PST + HCE parameters (`JOINT_PARAM_SLOTS * 2`),
+/// with L2 regularization toward `initial` to preserve centipawn scale and prevent rare-square drift.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn tune_joint_adam(
+    dataset: &[LabeledPosition],
+    initial: &HceWeights,
+    k: f64,
+    epochs: usize,
+    lr: f64,
+    l2_lambda: f64,
+    threads: usize,
+) -> (HceWeights, f64) {
+    if dataset.is_empty() {
+        return (initial.clone(), 0.0);
+    }
+    let num_threads = threads.max(1).min(dataset.len());
+    let chunk_size = dataset.len().div_ceil(num_threads);
+
+    // Pre-extract sparse linear feature traces in parallel once.
+    let traces: Vec<(HceTrace, f64)> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(num_threads);
+        for chunk in dataset.chunks(chunk_size) {
+            let init_w = initial.clone();
+            handles.push(scope.spawn(move || {
+                let eval = HceEvaluator::with_weights(init_w);
+                chunk
+                    .iter()
+                    .map(|s| (eval.extract_trace(&s.pos), s.result))
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let mut all = Vec::with_capacity(dataset.len());
+        for h in handles {
+            all.extend(h.join().unwrap());
+        }
+        all
+    });
+
+    let (init_mg, init_eg) = initial.to_joint_arrays();
+    let mut mg = init_mg;
+    let mut eg = init_eg;
+    let mut m_mg = [0.0f64; JOINT_PARAM_SLOTS];
+    let mut v_mg = [0.0f64; JOINT_PARAM_SLOTS];
+    let mut m_eg = [0.0f64; JOINT_PARAM_SLOTS];
+    let mut v_eg = [0.0f64; JOINT_PARAM_SLOTS];
+
+    let beta1 = 0.9f64;
+    let beta2 = 0.999f64;
+    let eps = 1e-8f64;
+    let k_scale = k * 10.0_f64.ln() / 400.0;
+    let n = traces.len() as f64;
+    let max_phase_f = f64::from(MAX_PHASE);
+    let mut last_mse = 0.0f64;
+
+    for epoch in 1..=epochs {
+        let trace_chunk = traces.len().div_ceil(num_threads);
+        let (sum_sq, g_mg, g_eg) = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(num_threads);
+            let mg_ref = &mg;
+            let eg_ref = &eg;
+            for chunk in traces.chunks(trace_chunk) {
+                handles.push(scope.spawn(move || {
+                    let mut local_sq = 0.0f64;
+                    let mut lg_mg = [0.0f64; JOINT_PARAM_SLOTS];
+                    let mut lg_eg = [0.0f64; JOINT_PARAM_SLOTS];
+                    for (tr, target) in chunk {
+                        let eval_cp = tr.evaluate(mg_ref, eg_ref);
+                        let pred = sigmoid(eval_cp, k);
+                        let diff = pred - target;
+                        local_sq += diff * diff;
+                        let d_eval = 2.0
+                            * diff
+                            * pred
+                            * (1.0 - pred)
+                            * k_scale
+                            * tr.scale_pre
+                            * tr.scale_post;
+                        let p = f64::from(tr.phase) / max_phase_f;
+                        let d_mg = d_eval * p;
+                        let d_eg = d_eval * (1.0 - p);
+                        for &(slot, mc, ec) in &tr.terms {
+                            let idx = usize::from(slot);
+                            lg_mg[idx] += d_mg * f64::from(mc);
+                            lg_eg[idx] += d_eg * f64::from(ec);
+                        }
+                    }
+                    (local_sq, lg_mg, lg_eg)
+                }));
+            }
+            let mut total_sq = 0.0f64;
+            let mut acc_mg = [0.0f64; JOINT_PARAM_SLOTS];
+            let mut acc_eg = [0.0f64; JOINT_PARAM_SLOTS];
+            for h in handles {
+                let (sq, lmg, leg) = h.join().unwrap();
+                total_sq += sq;
+                for i in 0..JOINT_PARAM_SLOTS {
+                    acc_mg[i] += lmg[i];
+                    acc_eg[i] += leg[i];
+                }
+            }
+            (total_sq, acc_mg, acc_eg)
+        });
+        last_mse = sum_sq / n;
+
+        let t = epoch as i32;
+        let bc1 = 1.0 - beta1.powi(t);
+        let bc2 = 1.0 - beta2.powi(t);
+        // Gentle cosine-style learning-rate decay over the training run.
+        let step_lr = lr * (1.0 - 0.7 * (epoch as f64) / (epochs.max(1) as f64));
+
+        for i in 0..JOINT_PARAM_SLOTS {
+            // Keep impossible pawn rank-1 and rank-8 PST slots fixed at zero.
+            if i < 8 || (56..64).contains(&i) {
+                continue;
+            }
+            let grad_m = g_mg[i] / n + l2_lambda * (mg[i] - init_mg[i]);
+            let grad_e = g_eg[i] / n + l2_lambda * (eg[i] - init_eg[i]);
+
+            m_mg[i] = beta1 * m_mg[i] + (1.0 - beta1) * grad_m;
+            v_mg[i] = beta2 * v_mg[i] + (1.0 - beta2) * grad_m * grad_m;
+            mg[i] -= step_lr * (m_mg[i] / bc1) / ((v_mg[i] / bc2).sqrt() + eps);
+
+            m_eg[i] = beta1 * m_eg[i] + (1.0 - beta1) * grad_e;
+            v_eg[i] = beta2 * v_eg[i] + (1.0 - beta2) * grad_e * grad_e;
+            eg[i] -= step_lr * (m_eg[i] / bc1) / ((v_eg[i] / bc2).sqrt() + eps);
+        }
+    }
+
+    let tuned = HceWeights::from_joint_arrays(&mg, &eg, initial.tempo);
+    (tuned, last_mse)
+}
+
+/// Formats `HceWeights` (including its 6x64 PST table) as clean Rust source code.
+#[must_use]
+pub fn format_rust_weights(w: &HceWeights) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(16_384);
+    let _ = writeln!(out, "pub const TUNED_PST: [[Score; 64]; 6] = [");
+    for piece_tbl in &w.pst {
+        let _ = writeln!(out, "    [");
+        for row in piece_tbl.chunks(4) {
+            let _ = write!(out, "        ");
+            for s in row {
+                let _ = write!(out, "Score::new({}, {}), ", s.mg(), s.eg());
+            }
+            let _ = writeln!(out);
+        }
+        let _ = writeln!(out, "    ],");
+    }
+    let _ = writeln!(out, "];");
+    let _ = writeln!(
+        out,
+        "// Scalar HCE weights:\n\
+         // doubled_pawn: Score::new({}, {}),\n\
+         // isolated_pawn: Score::new({}, {}),\n\
+         // connected_pawn: Score::new({}, {}),\n\
+         // passed_pawn: [0, ({},{}), ({},{}), ({},{}), ({},{}), ({},{}), ({},{}), 0],\n\
+         // passer_unblocked_eg: {},\n\
+         // passer_connected: Score::new({}, {}),\n\
+         // rook_behind_passer: Score::new({}, {}),\n\
+         // enemy_rook_behind_passer: Score::new({}, {}),\n\
+         // knight_mobility: Score::new({}, {}),\n\
+         // bishop_mobility: Score::new({}, {}),\n\
+         // rook_mobility: Score::new({}, {}),\n\
+         // queen_mobility: Score::new({}, {}),\n\
+         // bishop_pair: Score::new({}, {}),\n\
+         // rook_open_file: Score::new({}, {}),\n\
+         // rook_semi_open_file: Score::new({}, {}),\n\
+         // rook_on_seventh: Score::new({}, {}),\n\
+         // knight_outpost: Score::new({}, {}),\n\
+         // king_shield_close: {}, king_shield_far: {}, king_open_file_penalty: {}, tempo: {}",
+        w.doubled_pawn.mg(),
+        w.doubled_pawn.eg(),
+        w.isolated_pawn.mg(),
+        w.isolated_pawn.eg(),
+        w.connected_pawn.mg(),
+        w.connected_pawn.eg(),
+        w.passed_pawn[1].mg(),
+        w.passed_pawn[1].eg(),
+        w.passed_pawn[2].mg(),
+        w.passed_pawn[2].eg(),
+        w.passed_pawn[3].mg(),
+        w.passed_pawn[3].eg(),
+        w.passed_pawn[4].mg(),
+        w.passed_pawn[4].eg(),
+        w.passed_pawn[5].mg(),
+        w.passed_pawn[5].eg(),
+        w.passed_pawn[6].mg(),
+        w.passed_pawn[6].eg(),
+        w.passer_unblocked_eg,
+        w.passer_connected.mg(),
+        w.passer_connected.eg(),
+        w.rook_behind_passer.mg(),
+        w.rook_behind_passer.eg(),
+        w.enemy_rook_behind_passer.mg(),
+        w.enemy_rook_behind_passer.eg(),
+        w.knight_mobility.mg(),
+        w.knight_mobility.eg(),
+        w.bishop_mobility.mg(),
+        w.bishop_mobility.eg(),
+        w.rook_mobility.mg(),
+        w.rook_mobility.eg(),
+        w.queen_mobility.mg(),
+        w.queen_mobility.eg(),
+        w.bishop_pair.mg(),
+        w.bishop_pair.eg(),
+        w.rook_open_file.mg(),
+        w.rook_open_file.eg(),
+        w.rook_semi_open_file.mg(),
+        w.rook_semi_open_file.eg(),
+        w.rook_on_seventh.mg(),
+        w.rook_on_seventh.eg(),
+        w.knight_outpost.mg(),
+        w.knight_outpost.eg(),
+        w.king_shield_close,
+        w.king_shield_far,
+        w.king_open_file_penalty,
+        w.tempo,
+    );
+    out
+}
+
 /// Runs coordinate-descent Texel tuning over `HceWeights`, returning `(tuned_weights, final_mse)`.
 #[must_use]
 pub fn tune_weights(
@@ -287,6 +511,14 @@ mod tests {
         assert!(mse_par_after <= mse_par_before);
         let (_, empty_par_mse) = tune_weights_par(&[], &HceWeights::default(), 1.0, 2, &[4], 2);
         assert_eq!(empty_par_mse, 0.0);
+
+        // Joint analytical Adam tuner over all 818 PST + HCE parameters.
+        let (_, empty_adam) = tune_joint_adam(&[], &perturbed, k, 5, 2.0, 1e-5, 2);
+        assert_eq!(empty_adam, 0.0);
+        let (adam_w, adam_mse) = tune_joint_adam(&loaded, &perturbed, k, 12, 5.0, 1e-5, 2);
+        assert!(adam_mse <= mse_par_before + 1e-6);
+        let formatted = format_rust_weights(&adam_w);
+        assert!(formatted.contains("TUNED_PST"));
         let _ = std::fs::remove_file(&tmp);
     }
 }

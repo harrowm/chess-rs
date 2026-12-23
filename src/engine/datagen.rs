@@ -30,6 +30,8 @@ pub struct DatagenConfig {
     pub nodes_per_move: u64,
     /// Number of random legal opening plies played before search begins (ensures diversity).
     pub random_plies: usize,
+    /// Maximum quiet samples retained per game (`0` = keep all; e.g. `12` decorrelates games).
+    pub max_samples_per_game: usize,
     /// Deterministic PRNG seed.
     pub seed: u64,
 }
@@ -41,6 +43,7 @@ impl Default for DatagenConfig {
             threads: 4,
             nodes_per_move: 5000,
             random_plies: 8,
+            max_samples_per_game: 12,
             seed: 0xC4E5_5251_D47A_6E01,
         }
     }
@@ -111,6 +114,7 @@ fn play_datagen_game(
     rng: &mut SplitMix64,
     nodes_per_move: u64,
     random_plies: usize,
+    max_samples_per_game: usize,
 ) -> Vec<DatagenSample> {
     let mut pos = Position::startpos();
     let mut history = Vec::with_capacity(256);
@@ -128,7 +132,18 @@ fn play_datagen_game(
         let _ = pos.make_move(mv);
     }
 
-    play_datagen_from_position(pos, history, eval, tt, heuristics, nodes_per_move)
+    let mut samples =
+        play_datagen_from_position(pos, history, eval, tt, heuristics, nodes_per_move);
+    if max_samples_per_game > 0 && samples.len() > max_samples_per_game {
+        let len = samples.len();
+        let mut thinned = Vec::with_capacity(max_samples_per_game);
+        for i in 0..max_samples_per_game {
+            let pick = (i * len) / max_samples_per_game;
+            thinned.push(samples[pick].clone());
+        }
+        samples = thinned;
+    }
+    samples
 }
 
 /// Continues a self-play game from `pos`, returning filtered quiet samples labeled with the outcome.
@@ -282,6 +297,7 @@ pub fn generate_dataset_to_file(config: &DatagenConfig, output: &Path) -> io::Re
                         &mut rng,
                         config.nodes_per_move,
                         config.random_plies,
+                        config.max_samples_per_game,
                     );
                     if !samples.is_empty() {
                         let mut guard = writer.lock().expect("writer mutex poisoned");
@@ -331,6 +347,7 @@ mod tests {
             threads: 2,
             nodes_per_move: 1_500,
             random_plies: 6,
+            max_samples_per_game: 12,
             seed: 42,
         };
         let stats = generate_dataset_to_file(&cfg, &tmp).expect("datagen should succeed");

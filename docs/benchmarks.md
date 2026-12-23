@@ -27,6 +27,7 @@ All single-threaded `bench` numbers are measured with `Threads = 1` in `--releas
 | Stage 1B | Per-line-capped Singular Extensions + Multi-Cut + ProbCut + History Leaf Pruning | 1,219,523 (d10) | 2.49M | **+44 Elo H2H** vs. Stage 1A (`+12=21-7`); SF 19: `2800: +7=6-7` (50%), `2950: +3=6-11` (30%) |
 | Stage 1C | Persistent `HistoryTables`/`HceEvaluator` + Pawn-Structure Correction History (`CorrHist`) | 1,339,115 (d10) | 2.37M | **+44 Elo H2H** vs. Stage 1B (`+16=13-11`); **~2865 SF 19 `UCI_Elo`** (`2800: 57.5%`, `2950: 40.0%`, `3100: 20.0%`) |
 | Stage 2 | Multi-threaded `datagen` (1,740 samples/s) + parallel `tune` CLI (`286k` samples, 18s/run) | 1,339,115 (d10) | 2.37M | 47-param scalar Texel on frozen PeSTO PSTs tested ~2785–2806 vs SF 19; kept proven ~2865 defaults (D16) |
+| Stage 2A | Joint 818-param L2-regularized Adam Texel tune (PST + HCE jointly on 16k decorrelated games / 185k samples) | 1,169,695 (d10, -12.7%) | 2.16M | **+35 Elo H2H** vs. Stage 1C (`+13=18-9`); **~2900 SF 19 `UCI_Elo`** (`2800: 57.5%`, `2950: 45.0%`, `3100: 25.0%`) |
 
 ## Stockfish 19 `UCI_Elo` Gauntlet (Single-Threaded HCE, 64 MB Hash, No Book, `3s + 0.04s`)
 
@@ -36,4 +37,5 @@ All single-threaded `bench` numbers are measured with `Threads = 1` in `--releas
 | Endgame conversion (`75eb034`, 60g) | `+15 =0 -5` (75.0%, ~2791) | `+8 =3 -9` (47.5%, ~2783) | `+4 =5 -11` (32.5%, ~2823) | — | **~2795–2800** |
 | Stage 1A search (`c134318`, 40g) | — | `+11 =4 -5` (65.0%, ~2908) | `+4 =5 -11` (32.5%, ~2823) | — | **~2860–2870** |
 | Stage 1B search (`fb310ad`, 40g) | — | `+7 =6 -7` (50.0%, ~2800) | `+3 =6 -11` (30.0%, ~2803) | — | **~2800–2870** |
-| Stage 1C Phase 1 complete (60g) | — | `+10 =3 -7` (57.5%, ~2853) | `+6 =4 -10` (40.0%, ~2880) | `+2 =4 -14` (20.0%, ~2859) | **~2865** |
+| Stage 1C Phase 1 complete (`f985026`, 60g) | — | `+10 =3 -7` (57.5%, ~2853) | `+6 =4 -10` (40.0%, ~2880) | `+2 =4 -14` (20.0%, ~2859) | **~2865** |
+| **Stage 2A Joint 818-param Adam Texel (60g)** | — | **`+8 =7 -5` (57.5%, ~2853)** | **`+8 =2 -10` (45.0%, ~2915)** | **`+4 =2 -14` (25.0%, ~2909)** | **~2900** |

@@ -60,16 +60,19 @@ pub enum Command {
         /// Random opening plies per game.
         #[arg(long, default_value_t = 8)]
         random_plies: usize,
+        /// Maximum quiet samples kept per game (`0` = keep all).
+        #[arg(long, default_value_t = 12)]
+        max_per_game: usize,
         /// PRNG seed.
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
-    /// Run multi-threaded Texel coordinate-descent tuning on a `datagen` dataset.
+    /// Run multi-threaded Texel tuning (coordinate descent or joint 818-param PST+HCE Adam).
     Tune {
         /// Input dataset path (`FEN | cp | wdl`).
         #[arg(long)]
         dataset: String,
-        /// Epochs per step size (`[8, 4, 2, 1]`).
+        /// Tuning epochs (per step for coordinate descent, or total Adam epochs for `--joint`).
         #[arg(long, default_value_t = 4)]
         epochs: usize,
         /// Worker threads.
@@ -78,6 +81,18 @@ pub enum Command {
         /// Blend weight for search score vs. game WDL in `[0, 100]` percent.
         #[arg(long, default_value_t = 50)]
         blend_pct: u8,
+        /// Tune all 818 PST + HCE weights jointly via L2-regularized analytical Adam.
+        #[arg(long)]
+        joint: bool,
+        /// Adam learning rate in hundredths (`100` = `1.00`, used with `--joint`).
+        #[arg(long, default_value_t = 100)]
+        lr_x100: u32,
+        /// L2 regularization strength in `1e-7` units (`100` = `1e-5`, used with `--joint`).
+        #[arg(long, default_value_t = 100)]
+        l2_e7: u32,
+        /// Optional path to write formatted Rust `TUNED_PST` + HCE weights.
+        #[arg(long)]
+        output_rust: Option<String>,
     },
 }
 
@@ -141,12 +156,21 @@ mod tests {
                 threads: 2,
                 nodes: 5000,
                 random_plies: 8,
+                max_per_game: 12,
                 seed: 42,
             })
         );
 
-        let tn = parse_from(["chess-rs", "tune", "--dataset", "data.txt", "--epochs", "3"])
-            .expect("tune should parse");
+        let tn = parse_from([
+            "chess-rs",
+            "tune",
+            "--dataset",
+            "data.txt",
+            "--epochs",
+            "3",
+            "--joint",
+        ])
+        .expect("tune should parse");
         assert_eq!(
             tn.command,
             Some(Command::Tune {
@@ -154,6 +178,10 @@ mod tests {
                 epochs: 3,
                 threads: 4,
                 blend_pct: 50,
+                joint: true,
+                lr_x100: 100,
+                l2_e7: 100,
+                output_rust: None,
             })
         );
     }

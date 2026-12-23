@@ -13,8 +13,8 @@ use crate::board::attacks::{
 };
 use crate::board::bitboard::Bitboard;
 use crate::board::types::{Color, Piece, Square};
+use crate::eval::hce_tables::TUNED_PST;
 use crate::eval::pawn_table::PawnTable;
-use crate::eval::pesto::PestoEvaluator;
 use crate::eval::{Evaluator, MAX_PHASE, Score, game_phase};
 
 const LIGHT_SQUARES: Bitboard = Bitboard(0x55AA_55AA_55AA_55AA);
@@ -74,9 +74,76 @@ static PAWN_MASKS: LazyLock<PawnMasks> = LazyLock::new(|| {
     }
 });
 
-/// Tunable evaluation weights (compatible with `eval::texel` coordinate descent).
+/// Total packed `Score` parameter slots for joint PST + HCE analytical Adam Texel tuning
+/// (`384` PST slots + `25` HCE feature slots = `409` slots = `818` MG/EG weights).
+pub const JOINT_PARAM_SLOTS: usize = 409;
+
+const SLOT_DOUBLED: u16 = 384;
+const SLOT_ISOLATED: u16 = 385;
+const SLOT_CONNECTED: u16 = 386;
+const SLOT_PASSED_BASE: u16 = 387; // 387..393 for rel_rank 1..=6
+const SLOT_PASSER_CONNECTED: u16 = 393;
+const SLOT_ROOK_BEHIND: u16 = 394;
+const SLOT_ENEMY_ROOK_BEHIND: u16 = 395;
+const SLOT_KNIGHT_MOB: u16 = 396;
+const SLOT_BISHOP_MOB: u16 = 397;
+const SLOT_ROOK_MOB: u16 = 398;
+const SLOT_QUEEN_MOB: u16 = 399;
+const SLOT_BISHOP_PAIR: u16 = 400;
+const SLOT_ROOK_OPEN: u16 = 401;
+const SLOT_ROOK_SEMI_OPEN: u16 = 402;
+const SLOT_ROOK_SEVENTH: u16 = 403;
+const SLOT_KNIGHT_OUTPOST: u16 = 404;
+const SLOT_SHIELD_CLOSE: u16 = 405;
+const SLOT_SHIELD_FAR: u16 = 406;
+const SLOT_SHIELD_OPEN: u16 = 407;
+const SLOT_PASSER_UNBLOCKED: u16 = 408;
+
+/// Sparse linear evaluation trace of one position for fast analytical Adam Texel tuning.
+#[derive(Debug, Clone)]
+pub struct HceTrace {
+    /// Sparse `(slot_index, mg_coeff, eg_coeff)` active features (White minus Black).
+    pub terms: Vec<(u16, i16, i16)>,
+    /// Non-linear middlegame offset (king-ring quadratic attack danger).
+    pub fixed_mg: i32,
+    /// Non-linear endgame offset (king proximity to passed pawns).
+    pub fixed_eg: i32,
+    /// Post-taper offset (mop-up endgame king drive).
+    pub fixed_post: i32,
+    /// Game phase in `0..=24`.
+    pub phase: i32,
+    /// Endgame multiplicative scale applied before mop-up (OCB / pawnless scaling).
+    pub scale_pre: f64,
+    /// Post-mop-up 50-move urgency decay scale factor.
+    pub scale_post: f64,
+}
+
+impl HceTrace {
+    /// Evaluates this sparse trace under continuous `(mg, eg)` parameter arrays.
+    #[inline]
+    #[must_use]
+    pub fn evaluate(
+        &self,
+        mg_params: &[f64; JOINT_PARAM_SLOTS],
+        eg_params: &[f64; JOINT_PARAM_SLOTS],
+    ) -> f64 {
+        let mut mg = f64::from(self.fixed_mg);
+        let mut eg = f64::from(self.fixed_eg);
+        for &(slot, mc, ec) in &self.terms {
+            let idx = usize::from(slot);
+            mg += f64::from(mc) * mg_params[idx];
+            eg += f64::from(ec) * eg_params[idx];
+        }
+        let p = f64::from(self.phase);
+        let tapered = (mg * p + eg * (f64::from(MAX_PHASE) - p)) / f64::from(MAX_PHASE);
+        (tapered * self.scale_pre + f64::from(self.fixed_post)) * self.scale_post
+    }
+}
+
+/// Tunable evaluation weights (supports both scalar coordinate descent and joint PST+HCE Adam).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HceWeights {
+    pub pst: [[Score; 64]; 6],
     pub doubled_pawn: Score,
     pub isolated_pawn: Score,
     pub connected_pawn: Score,
@@ -102,36 +169,39 @@ pub struct HceWeights {
 
 impl Default for HceWeights {
     fn default() -> Self {
+        // Jointly Texel-tuned (818-param L2-regularized Adam, 16k decorrelated games / 185,440
+        // quiet samples, K=1.1564, L2=2e-7; Val MSE 0.056247 -> 0.055274).
         Self {
-            doubled_pawn: Score::new(-12, -22),
-            isolated_pawn: Score::new(-14, -18),
-            connected_pawn: Score::new(10, 12),
+            pst: TUNED_PST,
+            doubled_pawn: Score::new(-11, -22),
+            isolated_pawn: Score::new(-12, -13),
+            connected_pawn: Score::new(7, 10),
             passed_pawn: [
                 Score::ZERO,
-                Score::new(5, 10),
-                Score::new(10, 18),
-                Score::new(20, 35),
-                Score::new(40, 65),
-                Score::new(72, 115),
-                Score::new(120, 185),
+                Score::new(6, 13),
+                Score::new(10, 21),
+                Score::new(18, 40),
+                Score::new(35, 65),
+                Score::new(66, 101),
+                Score::new(114, 170),
                 Score::ZERO,
             ],
-            passer_unblocked_eg: 12,
-            passer_connected: Score::new(8, 18),
-            rook_behind_passer: Score::new(10, 26),
-            enemy_rook_behind_passer: Score::new(-8, -22),
-            knight_mobility: Score::new(4, 4),
+            passer_unblocked_eg: 4,
+            passer_connected: Score::new(5, 6),
+            rook_behind_passer: Score::new(8, 21),
+            enemy_rook_behind_passer: Score::new(-9, -26),
+            knight_mobility: Score::new(4, 6),
             bishop_mobility: Score::new(5, 5),
-            rook_mobility: Score::new(3, 4),
-            queen_mobility: Score::new(2, 3),
-            bishop_pair: Score::new(30, 48),
-            rook_open_file: Score::new(22, 12),
-            rook_semi_open_file: Score::new(10, 6),
-            rook_on_seventh: Score::new(18, 28),
-            knight_outpost: Score::new(24, 16),
-            king_shield_close: 12,
-            king_shield_far: 6,
-            king_open_file_penalty: -16,
+            rook_mobility: Score::new(5, 2),
+            queen_mobility: Score::new(2, 4),
+            bishop_pair: Score::new(28, 52),
+            rook_open_file: Score::new(29, 10),
+            rook_semi_open_file: Score::new(14, 17),
+            rook_on_seventh: Score::new(13, 21),
+            knight_outpost: Score::new(23, 16),
+            king_shield_close: 16,
+            king_shield_far: 7,
+            king_open_file_penalty: -14,
             tempo: 12,
         }
     }
@@ -207,6 +277,7 @@ impl HceWeights {
         let king_open_file_penalty = v[idx + 3].clamp(-200, 200) as i16;
         let tempo = v[idx + 4].clamp(-100, 100);
         Self {
+            pst: TUNED_PST,
             doubled_pawn,
             isolated_pawn,
             connected_pawn,
@@ -227,6 +298,103 @@ impl HceWeights {
             king_shield_close,
             king_shield_far,
             king_open_file_penalty,
+            tempo,
+        }
+    }
+
+    /// Exports all `JOINT_PARAM_SLOTS` `(mg, eg)` weights for analytical Adam Texel tuning.
+    #[must_use]
+    pub fn to_joint_arrays(&self) -> ([f64; JOINT_PARAM_SLOTS], [f64; JOINT_PARAM_SLOTS]) {
+        let mut mg = [0.0f64; JOINT_PARAM_SLOTS];
+        let mut eg = [0.0f64; JOINT_PARAM_SLOTS];
+        let mut set = |slot: u16, s: Score| {
+            mg[usize::from(slot)] = f64::from(s.mg());
+            eg[usize::from(slot)] = f64::from(s.eg());
+        };
+        for (p, table) in self.pst.iter().enumerate() {
+            for (sq, &score) in table.iter().enumerate() {
+                set((p * 64 + sq) as u16, score);
+            }
+        }
+        set(SLOT_DOUBLED, self.doubled_pawn);
+        set(SLOT_ISOLATED, self.isolated_pawn);
+        set(SLOT_CONNECTED, self.connected_pawn);
+        for (i, &score) in self.passed_pawn[1..=6].iter().enumerate() {
+            set(SLOT_PASSED_BASE + i as u16, score);
+        }
+        set(SLOT_PASSER_CONNECTED, self.passer_connected);
+        set(SLOT_ROOK_BEHIND, self.rook_behind_passer);
+        set(SLOT_ENEMY_ROOK_BEHIND, self.enemy_rook_behind_passer);
+        set(SLOT_KNIGHT_MOB, self.knight_mobility);
+        set(SLOT_BISHOP_MOB, self.bishop_mobility);
+        set(SLOT_ROOK_MOB, self.rook_mobility);
+        set(SLOT_QUEEN_MOB, self.queen_mobility);
+        set(SLOT_BISHOP_PAIR, self.bishop_pair);
+        set(SLOT_ROOK_OPEN, self.rook_open_file);
+        set(SLOT_ROOK_SEMI_OPEN, self.rook_semi_open_file);
+        set(SLOT_ROOK_SEVENTH, self.rook_on_seventh);
+        set(SLOT_KNIGHT_OUTPOST, self.knight_outpost);
+        mg[usize::from(SLOT_SHIELD_CLOSE)] = f64::from(self.king_shield_close);
+        mg[usize::from(SLOT_SHIELD_FAR)] = f64::from(self.king_shield_far);
+        mg[usize::from(SLOT_SHIELD_OPEN)] = f64::from(self.king_open_file_penalty);
+        eg[usize::from(SLOT_PASSER_UNBLOCKED)] = f64::from(self.passer_unblocked_eg);
+        (mg, eg)
+    }
+
+    /// Reconstructs `HceWeights` from continuous `(mg, eg)` arrays produced by Adam Texel tuning.
+    #[must_use]
+    pub fn from_joint_arrays(
+        mg: &[f64; JOINT_PARAM_SLOTS],
+        eg: &[f64; JOINT_PARAM_SLOTS],
+        tempo: i32,
+    ) -> Self {
+        let get = |slot: u16| -> Score {
+            let i = usize::from(slot);
+            Score::new(
+                mg[i].round().clamp(-2500.0, 2500.0) as i16,
+                eg[i].round().clamp(-2500.0, 2500.0) as i16,
+            )
+        };
+        let mut pst = [[Score::ZERO; 64]; 6];
+        for (p, table) in pst.iter_mut().enumerate() {
+            for (sq, slot) in table.iter_mut().enumerate() {
+                *slot = get((p * 64 + sq) as u16);
+            }
+        }
+        let mut passed_pawn = [Score::ZERO; 8];
+        for (i, slot) in passed_pawn[1..=6].iter_mut().enumerate() {
+            *slot = get(SLOT_PASSED_BASE + i as u16);
+        }
+        Self {
+            pst,
+            doubled_pawn: get(SLOT_DOUBLED),
+            isolated_pawn: get(SLOT_ISOLATED),
+            connected_pawn: get(SLOT_CONNECTED),
+            passed_pawn,
+            passer_unblocked_eg: eg[usize::from(SLOT_PASSER_UNBLOCKED)]
+                .round()
+                .clamp(-100.0, 100.0) as i16,
+            passer_connected: get(SLOT_PASSER_CONNECTED),
+            rook_behind_passer: get(SLOT_ROOK_BEHIND),
+            enemy_rook_behind_passer: get(SLOT_ENEMY_ROOK_BEHIND),
+            knight_mobility: get(SLOT_KNIGHT_MOB),
+            bishop_mobility: get(SLOT_BISHOP_MOB),
+            rook_mobility: get(SLOT_ROOK_MOB),
+            queen_mobility: get(SLOT_QUEEN_MOB),
+            bishop_pair: get(SLOT_BISHOP_PAIR),
+            rook_open_file: get(SLOT_ROOK_OPEN),
+            rook_semi_open_file: get(SLOT_ROOK_SEMI_OPEN),
+            rook_on_seventh: get(SLOT_ROOK_SEVENTH),
+            knight_outpost: get(SLOT_KNIGHT_OUTPOST),
+            king_shield_close: mg[usize::from(SLOT_SHIELD_CLOSE)]
+                .round()
+                .clamp(-200.0, 200.0) as i16,
+            king_shield_far: mg[usize::from(SLOT_SHIELD_FAR)]
+                .round()
+                .clamp(-200.0, 200.0) as i16,
+            king_open_file_penalty: mg[usize::from(SLOT_SHIELD_OPEN)]
+                .round()
+                .clamp(-200.0, 200.0) as i16,
             tempo,
         }
     }
@@ -253,9 +421,18 @@ impl HceEvaluator {
     #[must_use]
     pub fn evaluate_white_raw(&self, pos: &Position) -> i32 {
         let phase = game_phase(pos);
-        let base_white = PestoEvaluator::evaluate_white_raw(pos);
+        let mut pst_score = Score::ZERO;
+        for piece in Piece::ALL {
+            let table = &self.weights.pst[piece.index()];
+            for sq in pos.piece_bb(Color::White, piece) {
+                pst_score += table[sq.flip_rank().index()];
+            }
+            for sq in pos.piece_bb(Color::Black, piece) {
+                pst_score -= table[sq.index()];
+            }
+        }
 
-        let mut bonus = self.evaluate_pawns_cached(pos);
+        let mut bonus = pst_score + self.evaluate_pawns_cached(pos);
         bonus += self.evaluate_pieces_and_kings(pos, Color::White);
         bonus -= self.evaluate_pieces_and_kings(pos, Color::Black);
 
@@ -263,7 +440,7 @@ impl HceEvaluator {
         bonus += self.evaluate_passed_pawn_dynamics(pos, Color::White);
         bonus -= self.evaluate_passed_pawn_dynamics(pos, Color::Black);
 
-        let mut total = base_white + bonus.taper(phase);
+        let mut total = bonus.taper(phase);
 
         // Opposite-colored bishops pure endgame scaling.
         if is_opposite_colored_bishops_endgame(pos) {
@@ -318,6 +495,293 @@ impl HceEvaluator {
         }
 
         total
+    }
+
+    /// Extracts a sparse linear `HceTrace` matching `evaluate_white_raw` for Adam Texel tuning.
+    #[must_use]
+    pub fn extract_trace(&self, pos: &Position) -> HceTrace {
+        let phase = game_phase(pos);
+        let mut mg_acc = [0i16; JOINT_PARAM_SLOTS];
+        let mut eg_acc = [0i16; JOINT_PARAM_SLOTS];
+        let mut fixed_mg = 0i32;
+        let mut fixed_eg = 0i32;
+
+        // PST terms (White +, Black -).
+        for piece in Piece::ALL {
+            let base = piece.index() * 64;
+            for sq in pos.piece_bb(Color::White, piece) {
+                let idx = base + sq.flip_rank().index();
+                mg_acc[idx] += 1;
+                eg_acc[idx] += 1;
+            }
+            for sq in pos.piece_bb(Color::Black, piece) {
+                let idx = base + sq.index();
+                mg_acc[idx] -= 1;
+                eg_acc[idx] -= 1;
+            }
+        }
+
+        // Accumulate pawn, passed-pawn dynamics, mobility, pieces, and king safety per side.
+        for (us, sign) in [(Color::White, 1i16), (Color::Black, -1i16)] {
+            let them = us.flip();
+            let our_pawns = pos.piece_bb(us, Piece::Pawn);
+            let their_pawns = pos.piece_bb(them, Piece::Pawn);
+            let all_pawns = our_pawns | their_pawns;
+            let our_rooks = pos.piece_bb(us, Piece::Rook);
+            let their_rooks = pos.piece_bb(them, Piece::Rook);
+            let our_king = pos.king_square(us);
+            let their_king = pos.king_square(them);
+            let own = pos.color_bb(us);
+            let occ = pos.occupied();
+            let our_pawn_attacks = pawn_attack_span(our_pawns, us);
+            let their_pawn_attacks = pawn_attack_span(their_pawns, them);
+            let mobility_area = !(own | their_pawn_attacks);
+            let enemy_king_ring = king_attacks(their_king) | their_king.bitboard();
+
+            let mut passed_bb = Bitboard::EMPTY;
+            for sq in our_pawns {
+                let file = sq.file() as usize;
+                let rel_rank = match us {
+                    Color::White => sq.rank() as usize,
+                    Color::Black => (7 - sq.rank()) as usize,
+                };
+                let ahead_on_file =
+                    PAWN_MASKS.passed_span[us.index()][sq.index()] & Bitboard::FILES[file];
+                if (our_pawns & ahead_on_file).is_non_empty() {
+                    mg_acc[usize::from(SLOT_DOUBLED)] += sign;
+                    eg_acc[usize::from(SLOT_DOUBLED)] += sign;
+                }
+                if (our_pawns & PAWN_MASKS.adjacent_files[file]).is_empty() {
+                    mg_acc[usize::from(SLOT_ISOLATED)] += sign;
+                    eg_acc[usize::from(SLOT_ISOLATED)] += sign;
+                } else if our_pawn_attacks.contains(sq) {
+                    mg_acc[usize::from(SLOT_CONNECTED)] += sign;
+                    eg_acc[usize::from(SLOT_CONNECTED)] += sign;
+                }
+                if (their_pawns & PAWN_MASKS.passed_span[us.index()][sq.index()]).is_empty() {
+                    passed_bb.set(sq);
+                    if (1..=6).contains(&rel_rank) {
+                        let s = usize::from(SLOT_PASSED_BASE) + rel_rank - 1;
+                        mg_acc[s] += sign;
+                        eg_acc[s] += sign;
+                    }
+                }
+            }
+
+            // Passed-pawn dynamics.
+            let mut dyn_eg_fixed = 0i32;
+            for sq in passed_bb {
+                let rel_rank = match us {
+                    Color::White => i32::from(sq.rank()),
+                    Color::Black => i32::from(7 - sq.rank()),
+                };
+                if rel_rank >= 3 {
+                    let weight = rel_rank - 2;
+                    let stop_sq = match us {
+                        Color::White => Square::new(sq.raw() + 8),
+                        Color::Black => Square::new(sq.raw() - 8),
+                    };
+                    let own_dist = chebyshev_dist(our_king, sq);
+                    let enemy_dist = chebyshev_dist(their_king, sq);
+                    dyn_eg_fixed += (enemy_dist * 5 - own_dist * 3) * weight;
+
+                    if !occ.contains(stop_sq) && !their_pawn_attacks.contains(stop_sq) {
+                        eg_acc[usize::from(SLOT_PASSER_UNBLOCKED)] += sign * weight as i16;
+                    }
+                    let rear = PAWN_MASKS.rear_file_span[us.index()][sq.index()];
+                    if (our_rooks & rear).is_non_empty() {
+                        mg_acc[usize::from(SLOT_ROOK_BEHIND)] += sign;
+                        eg_acc[usize::from(SLOT_ROOK_BEHIND)] += sign;
+                    }
+                    if (their_rooks & rear).is_non_empty() {
+                        mg_acc[usize::from(SLOT_ENEMY_ROOK_BEHIND)] += sign;
+                        eg_acc[usize::from(SLOT_ENEMY_ROOK_BEHIND)] += sign;
+                    }
+                    let adj = PAWN_MASKS.adjacent_files[sq.file() as usize];
+                    if our_pawn_attacks.contains(sq) || (passed_bb & adj).is_non_empty() {
+                        mg_acc[usize::from(SLOT_PASSER_CONNECTED)] += sign;
+                        eg_acc[usize::from(SLOT_PASSER_CONNECTED)] += sign * weight as i16;
+                    }
+                }
+            }
+            fixed_eg += i32::from(sign) * dyn_eg_fixed;
+
+            // Pieces, mobility, bishop pair, outposts, rooks, king safety & pawn shield.
+            let mut attack_units = 0i32;
+            let mut attackers_count = 0i32;
+            let bishops = pos.piece_bb(us, Piece::Bishop);
+            if bishops.count() >= 2 {
+                mg_acc[usize::from(SLOT_BISHOP_PAIR)] += sign;
+                eg_acc[usize::from(SLOT_BISHOP_PAIR)] += sign;
+            }
+            let outpost_ranks = match us {
+                Color::White => Bitboard::RANK_4 | Bitboard::RANK_5 | Bitboard::RANK_6,
+                Color::Black => Bitboard::RANK_5 | Bitboard::RANK_4 | Bitboard::RANK_3,
+            };
+            let seventh_rank = match us {
+                Color::White => Bitboard::RANK_7,
+                Color::Black => Bitboard::RANK_2,
+            };
+
+            for sq in pos.piece_bb(us, Piece::Knight) {
+                let attacks = knight_attacks(sq);
+                let mob = (attacks & mobility_area).count() as i16 - 4;
+                mg_acc[usize::from(SLOT_KNIGHT_MOB)] += sign * mob;
+                eg_acc[usize::from(SLOT_KNIGHT_MOB)] += sign * mob;
+                if outpost_ranks.contains(sq)
+                    && our_pawn_attacks.contains(sq)
+                    && (their_pawns & PAWN_MASKS.outpost_span[us.index()][sq.index()]).is_empty()
+                {
+                    mg_acc[usize::from(SLOT_KNIGHT_OUTPOST)] += sign;
+                    eg_acc[usize::from(SLOT_KNIGHT_OUTPOST)] += sign;
+                }
+                if (attacks & enemy_king_ring).is_non_empty() {
+                    attackers_count += 1;
+                    attack_units += 2;
+                }
+            }
+            for sq in bishops {
+                let attacks = bishop_attacks(sq, occ);
+                let mob = (attacks & mobility_area).count() as i16 - 6;
+                mg_acc[usize::from(SLOT_BISHOP_MOB)] += sign * mob;
+                eg_acc[usize::from(SLOT_BISHOP_MOB)] += sign * mob;
+                if (attacks & enemy_king_ring).is_non_empty() {
+                    attackers_count += 1;
+                    attack_units += 2;
+                }
+            }
+            for sq in our_rooks {
+                let attacks = rook_attacks(sq, occ);
+                let mob = (attacks & mobility_area).count() as i16 - 7;
+                mg_acc[usize::from(SLOT_ROOK_MOB)] += sign * mob;
+                eg_acc[usize::from(SLOT_ROOK_MOB)] += sign * mob;
+                let file_bb = Bitboard::FILES[sq.file() as usize];
+                if (all_pawns & file_bb).is_empty() {
+                    mg_acc[usize::from(SLOT_ROOK_OPEN)] += sign;
+                    eg_acc[usize::from(SLOT_ROOK_OPEN)] += sign;
+                } else if (our_pawns & file_bb).is_empty() {
+                    mg_acc[usize::from(SLOT_ROOK_SEMI_OPEN)] += sign;
+                    eg_acc[usize::from(SLOT_ROOK_SEMI_OPEN)] += sign;
+                }
+                if seventh_rank.contains(sq) {
+                    mg_acc[usize::from(SLOT_ROOK_SEVENTH)] += sign;
+                    eg_acc[usize::from(SLOT_ROOK_SEVENTH)] += sign;
+                }
+                if (attacks & enemy_king_ring).is_non_empty() {
+                    attackers_count += 1;
+                    attack_units += 3;
+                }
+            }
+            for sq in pos.piece_bb(us, Piece::Queen) {
+                let attacks = queen_attacks(sq, occ);
+                let mob = (attacks & mobility_area).count() as i16 - 13;
+                mg_acc[usize::from(SLOT_QUEEN_MOB)] += sign * mob;
+                eg_acc[usize::from(SLOT_QUEEN_MOB)] += sign * mob;
+                if (attacks & enemy_king_ring).is_non_empty() {
+                    attackers_count += 1;
+                    attack_units += 5;
+                }
+            }
+            if attackers_count >= 2 && pos.piece_bb(us, Piece::Queen).is_non_empty() {
+                fixed_mg += i32::from(sign) * (attack_units * attack_units * 2).min(300);
+            }
+
+            // Pawn shield (middlegame).
+            let (home_rank, close_rank, far_rank) = match us {
+                Color::White => (0u8, Bitboard::RANK_2, Bitboard::RANK_3),
+                Color::Black => (7u8, Bitboard::RANK_7, Bitboard::RANK_6),
+            };
+            if our_king.rank() == home_rank {
+                let kf = our_king.file();
+                let files = if kf <= 2 {
+                    Some(0..=2usize)
+                } else if kf >= 5 {
+                    Some(5..=7usize)
+                } else {
+                    None
+                };
+                if let Some(range) = files {
+                    for f in range {
+                        let file_bb = Bitboard::FILES[f];
+                        if (our_pawns & file_bb & close_rank).is_non_empty() {
+                            mg_acc[usize::from(SLOT_SHIELD_CLOSE)] += sign;
+                        } else if (our_pawns & file_bb & far_rank).is_non_empty() {
+                            mg_acc[usize::from(SLOT_SHIELD_FAR)] += sign;
+                        } else {
+                            mg_acc[usize::from(SLOT_SHIELD_OPEN)] += sign;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compute multiplicative scaling and mop-up offset from current baseline score.
+        let (init_mg, init_eg) = self.weights.to_joint_arrays();
+        let mut terms = Vec::with_capacity(48);
+        for idx in 0..JOINT_PARAM_SLOTS {
+            if mg_acc[idx] != 0 || eg_acc[idx] != 0 {
+                terms.push((idx as u16, mg_acc[idx], eg_acc[idx]));
+            }
+        }
+        let mut base = HceTrace {
+            terms,
+            fixed_mg,
+            fixed_eg,
+            fixed_post: 0,
+            phase,
+            scale_pre: 1.0,
+            scale_post: 1.0,
+        };
+        let raw_tapered = base.evaluate(&init_mg, &init_eg).round() as i32;
+        let mut scale_pre = 1.0f64;
+        let mut total = raw_tapered;
+        if is_opposite_colored_bishops_endgame(pos) {
+            scale_pre *= 0.6;
+            total = (total * 3) / 5;
+        }
+        if phase <= 8 && total != 0 {
+            let leading = if total > 0 {
+                Color::White
+            } else {
+                Color::Black
+            };
+            if pos.piece_bb(leading, Piece::Pawn).is_empty()
+                && non_pawn_material(pos, leading) - non_pawn_material(pos, leading.flip()) < 400
+            {
+                scale_pre *= 0.25;
+                total /= 4;
+            }
+        }
+        let mut fixed_post = 0i32;
+        if phase <= 6 && total.abs() > 200 {
+            let (winning, losing) = if total > 0 {
+                (Color::White, Color::Black)
+            } else {
+                (Color::Black, Color::White)
+            };
+            if pos.piece_bb(losing, Piece::Pawn).is_empty() {
+                let win_k = pos.king_square(winning);
+                let lose_k = pos.king_square(losing);
+                let raw_mop =
+                    center_manhattan_dist(lose_k) * 10 + (14 - manhattan_dist(win_k, lose_k)) * 4;
+                let ramp = (total.abs() - 200).min(200);
+                let mop_up = (raw_mop * ramp) / 200;
+                fixed_post = if winning == Color::White {
+                    mop_up
+                } else {
+                    -mop_up
+                };
+            }
+        }
+        let mut scale_post = 1.0f64;
+        let hmc = i32::from(pos.halfmove_clock()).min(100);
+        if hmc > 20 {
+            scale_post = f64::from(220 - hmc) / 200.0;
+        }
+        base.fixed_post = fixed_post;
+        base.scale_pre = scale_pre;
+        base.scale_post = scale_post;
+        base
     }
 
     fn evaluate_pawns_cached(&self, pos: &Position) -> Score {
@@ -670,6 +1134,37 @@ mod tests {
         let flat = w.to_vec();
         let rebuilt = HceWeights::from_vec(&flat);
         assert_eq!(w, rebuilt);
+
+        let (mg, eg) = w.to_joint_arrays();
+        let rebuilt_joint = HceWeights::from_joint_arrays(&mg, &eg, w.tempo);
+        assert_eq!(w, rebuilt_joint);
+
+        // Verify sparse HceTrace matches evaluate_white_raw across diverse positions
+        // (covering doubled/isolated/connected/passed pawns, Tarrasch rooks, outposts,
+        // queenside/kingside shields, king-ring attacks, OCB, pawnless, and both-color mop-up).
+        let eval = HceEvaluator::default();
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "6k1/5ppp/8/4N3/3P4/8/5PPP/R5K1 w - - 0 1",
+            "2b1k3/8/8/3PP3/8/8/8/2B1K3 w - - 0 1",
+            "7k/8/5K2/8/8/8/R7/8 w - - 25 40",
+            "8/3r4/5k2/8/8/8/8/7K b - - 25 40",
+            "4k3/8/8/8/4N3/8/8/4K3 w - - 0 1",
+            "4k3/8/8/8/4n3/8/8/4K3 b - - 0 1",
+            "2kr4/p1pR1ppp/4P3/2p1N3/2P5/4R3/PP2rPPP/2K2Q2 w - - 0 1",
+            "r4rk1/1pp2ppp/2p5/4P3/4n3/2N2Q2/PPP2PPP/2KR3R w - - 0 1",
+            "6k1/4r3/4R3/3N4/2P5/4pP2/6PP/6K1 w - - 0 1",
+        ] {
+            let pos = Position::from_fen(fen).unwrap();
+            let trace = eval.extract_trace(&pos);
+            let traced = trace.evaluate(&mg, &eg).round() as i32;
+            let direct = eval.evaluate_white_raw(&pos);
+            assert!(
+                (traced - direct).abs() <= 2,
+                "trace mismatch on {fen}: traced={traced}, direct={direct}"
+            );
+        }
     }
 
     #[test]

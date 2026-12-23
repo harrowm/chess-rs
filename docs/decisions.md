@@ -77,3 +77,11 @@ Numbered log of design decisions and their rationale.
   ~2865) due to PeSTO PST / HCE feature overlap and eval-scale shift. Per Fishtest discipline,
   kept the proven ~2865 Stage 1C weights as defaults until full joint PST+HCE Adam tuning or NNUE
   training is run.
+- **D17 — Stage 2A Joint 818-Parameter PST+HCE Analytical Adam Texel Tuning:** Unfroze all 768
+  MG/EG piece-square table weights into `HceWeights` (`src/eval/hce_tables.rs`), implemented a
+  verified sparse linear trace extractor (`HceTrace`) and parallel L2-regularized analytical Adam
+  optimizer (`tune_joint_adam`, 600 epochs in 3.34s on 8 cores, `L2 = 2e-7`), and generated 16,000
+  decorrelated self-play games (`--max-per-game 12` → 185,440 samples). Jointly tuning PST + HCE
+  eliminated PeSTO overlap inversions and scale drift, cut `bench 10` nodes by 12.7%, beat Stage
+  1C `+13 =18 -9` (**+35 Elo H2H**), and lifted single-threaded Stockfish 19 strength to
+  **~2900 Elo** (`2800: 57.5%`, `2950: 45.0%`, `3100: 25.0%`).

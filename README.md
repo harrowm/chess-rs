@@ -12,8 +12,8 @@ BanksiaGUI, Nibbler, or a Lichess bot.
 
 ## Estimated Playing Strength
 
-- **Current strength:** **~2865 Stockfish 19 `UCI_Elo`** *(single-threaded HCE, 64 MB hash, no opening book, `3s + 0.04s` blitz)*
-- **60-game Stockfish 19 gauntlet:** `2800: +10 =3 -7 (57.5%)` · `2950: +6 =4 -10 (40.0%)` · `3100: +2 =4 -14 (20.0%)`
+- **Current strength:** **~2900 Stockfish 19 `UCI_Elo`** *(single-threaded HCE, 64 MB hash, no opening book, `3s + 0.04s` blitz)*
+- **60-game Stockfish 19 gauntlet:** `2800: +8 =7 -5 (57.5%)` · `2950: +8 =2 -10 (45.0%)` · `3100: +4 =2 -14 (25.0%)`
 - Multi-threaded play (`Threads > 1`, Lazy SMP) and a Polyglot opening book (`gm2001.bin`) push practical game strength higher still. See [docs/benchmarks.md](docs/benchmarks.md) for the full milestone-by-milestone progression.
 
 ## Playing in En Croissant

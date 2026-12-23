@@ -4,6 +4,7 @@
 //! endgame terms add/subtract in one integer instruction before interpolating by game phase.
 
 pub mod hce;
+pub mod hce_tables;
 pub mod nnue;
 pub mod pawn_table;
 pub mod pesto;
