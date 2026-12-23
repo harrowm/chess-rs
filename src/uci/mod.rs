@@ -61,10 +61,10 @@ impl UciSession {
             }
             UciCommand::SetOption { name, value } => {
                 match self.options.set(&name, value.as_deref()) {
-                    Ok(OptionUpdate::Hash(mb)) => self.engine.hash_mb = mb,
+                    Ok(OptionUpdate::Hash(mb)) => self.engine.set_hash_mb(mb),
                     Ok(OptionUpdate::Threads(t)) => self.engine.threads = t,
                     Ok(OptionUpdate::MoveOverhead(ms)) => self.engine.move_overhead_ms = ms,
-                    Ok(OptionUpdate::ClearHash) => {}
+                    Ok(OptionUpdate::ClearHash) => self.engine.clear_hash(),
                     Err(e) => writeln!(out, "info string {e}")?,
                 }
             }
@@ -127,11 +127,12 @@ impl UciSession {
                 .join(" ");
             if let Err(e) = writeln!(
                 out,
-                "info depth {} score {} nodes {} nps {} time {} pv {}",
+                "info depth {} score {} nodes {} nps {} hashfull {} time {} pv {}",
                 info.depth,
                 format_uci_score(info.score),
                 info.nodes,
                 nps,
+                info.hashfull,
                 info.elapsed_ms,
                 pv_str
             ) {

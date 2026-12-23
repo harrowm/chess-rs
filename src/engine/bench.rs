@@ -1,7 +1,4 @@
 //! Deterministic benchmark suite (`chess-rs bench`) for regression and NPS tracking.
-//!
-//! Runs a curated suite of diverse opening, middlegame, tactical, and endgame positions at a
-//! fixed single-threaded depth, reporting total nodes and nodes-per-second.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -9,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use crate::board::Position;
 use crate::eval::Evaluator;
-use crate::search::{SearchLimits, Searcher};
+use crate::search::tt::TranspositionTable;
+use crate::search::{SearchConfig, SearchLimits, Searcher};
 
-/// Default depth for `bench` (chosen so CI runs in well under 2 seconds).
+/// Default depth for `bench`.
 pub const DEFAULT_BENCH_DEPTH: u8 = 5;
 
 /// Curated 20-position benchmark suite spanning openings, tactics, endgames, and pawn races.
@@ -56,15 +54,26 @@ impl BenchResult {
     }
 }
 
-/// Runs the fixed-depth benchmark suite using `eval`.
+/// Runs the fixed-depth benchmark suite using `eval` and default `SearchConfig`.
 pub fn run_bench<E: Evaluator>(eval: &E, depth: u8) -> BenchResult {
+    run_bench_with_config(eval, SearchConfig::default(), depth)
+}
+
+/// Runs the fixed-depth benchmark suite using `eval` and explicit `config`.
+pub fn run_bench_with_config<E: Evaluator>(
+    eval: &E,
+    config: SearchConfig,
+    depth: u8,
+) -> BenchResult {
     let start = Instant::now();
     let stop = Arc::new(AtomicBool::new(false));
+    let tt = TranspositionTable::with_mb(16);
     let mut total_nodes = 0u64;
 
     for &fen in BENCH_FENS {
+        tt.clear();
         let mut pos = Position::from_fen(fen).expect("bench FEN must be valid");
-        let mut searcher = Searcher::new(eval, Arc::clone(&stop), &[]);
+        let mut searcher = Searcher::with_config(eval, &tt, config, Arc::clone(&stop), &[]);
         let res = searcher.search(
             &mut pos,
             SearchLimits {

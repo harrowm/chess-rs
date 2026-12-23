@@ -1,6 +1,7 @@
-//! High-level chess engine controller holding board state, game history, and search orchestration.
+//! High-level chess engine controller holding board state, transposition table, and search control.
 
 pub mod bench;
+pub mod sprt;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,15 +10,17 @@ use crate::ChessError;
 use crate::board::Position;
 use crate::board::moves::Move;
 use crate::eval::pesto::PestoEvaluator;
-use crate::search::{IterationInfo, SearchLimits, SearchResult, Searcher};
+use crate::search::tt::TranspositionTable;
+use crate::search::{IterationInfo, SearchConfig, SearchLimits, SearchResult, Searcher};
 
-/// Stateful chess engine combining current `Position`, repetition history, and search control.
+/// Stateful chess engine combining current `Position`, repetition history, TT, and search control.
 #[derive(Debug)]
 pub struct Engine {
     pos: Position,
-    /// Zobrist hashes of all positions prior to `self.pos` in the current game.
     history: Vec<u64>,
+    tt: Arc<TranspositionTable>,
     stop: Arc<AtomicBool>,
+    pub config: SearchConfig,
     pub hash_mb: usize,
     pub threads: usize,
     pub move_overhead_ms: u64,
@@ -30,23 +33,37 @@ impl Default for Engine {
 }
 
 impl Engine {
-    /// Creates an engine initialized to the standard starting position.
+    /// Creates an engine initialized to the standard starting position with a 16 MB TT.
     #[must_use]
     pub fn new() -> Self {
         Self {
             pos: Position::startpos(),
             history: Vec::with_capacity(256),
+            tt: Arc::new(TranspositionTable::with_mb(16)),
             stop: Arc::new(AtomicBool::new(false)),
+            config: SearchConfig::default(),
             hash_mb: 16,
             threads: 1,
             move_overhead_ms: 10,
         }
     }
 
-    /// Resets game state for a new game (`ucinewgame`).
+    /// Resizes the transposition table to `mb` megabytes.
+    pub fn set_hash_mb(&mut self, mb: usize) {
+        self.hash_mb = mb;
+        self.tt = Arc::new(TranspositionTable::with_mb(mb));
+    }
+
+    /// Clears the transposition table.
+    pub fn clear_hash(&self) {
+        self.tt.clear();
+    }
+
+    /// Resets game state and clears the transposition table (`ucinewgame`).
     pub fn new_game(&mut self) {
         self.pos = Position::startpos();
         self.history.clear();
+        self.tt.clear();
         self.stop.store(false, Ordering::Relaxed);
     }
 
@@ -69,7 +86,7 @@ impl Engine {
         &self.pos
     }
 
-    /// Mutable access to the current position (e.g. for `perft`).
+    /// Mutable access to the current position.
     #[inline]
     pub fn position_mut(&mut self) -> &mut Position {
         &mut self.pos
@@ -94,7 +111,13 @@ impl Engine {
     {
         self.stop.store(false, Ordering::Relaxed);
         let eval = PestoEvaluator;
-        let mut searcher = Searcher::new(&eval, Arc::clone(&self.stop), &self.history);
+        let mut searcher = Searcher::with_config(
+            &eval,
+            &self.tt,
+            self.config,
+            Arc::clone(&self.stop),
+            &self.history,
+        );
         searcher.search(&mut self.pos, limits, on_info)
     }
 
@@ -110,8 +133,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn engine_sets_position_and_searches() {
+    fn engine_sets_position_resizes_hash_and_searches() {
         let mut eng = Engine::default();
+        eng.set_hash_mb(1);
+        eng.clear_hash();
         eng.set_position(
             Position::startpos(),
             &["e2e4".into(), "e7e5".into(), "g1f3".into()],
@@ -122,15 +147,17 @@ mod tests {
         let mut infos = Vec::new();
         let res = eng.search(
             SearchLimits {
-                max_depth: Some(2),
+                max_depth: Some(3),
                 ..Default::default()
             },
             |info| infos.push(info.clone()),
         );
         assert!(!res.best_move.is_none());
-        assert_eq!(infos.len(), 2);
+        assert_eq!(infos.len(), 3);
 
         eng.play_move(res.best_move);
+        eng.request_stop();
+        assert!(eng.stop_handle().load(Ordering::Relaxed));
         eng.new_game();
         assert_eq!(eng.position().to_fen(), Position::startpos().to_fen());
     }

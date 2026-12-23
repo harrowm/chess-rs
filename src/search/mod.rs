@@ -1,17 +1,23 @@
-//! Alpha-beta search, quiescence search, iterative deepening, and PV tracking.
-//!
-//! M2 baseline implements clean Negamax alpha-beta with MVV-LVA move ordering, quiescence search
-//! over captures and queen promotions, triangular PV extraction, exact mate-distance scoring,
-//! repetition/50-move/insufficient-material draw detection, and cooperative `AtomicBool` stopping.
+//! Principal Variation Search (PVS), aspiration windows, quiescence search, transposition table,
+//! Static Exchange Evaluation, and move ordering heuristics.
+
+pub mod history;
+pub mod ordering;
+pub mod see;
+pub mod tt;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::board::Position;
-use crate::board::moves::{Move, MoveList};
+use crate::board::moves::{MAX_MOVES, Move, MoveList};
 use crate::board::types::Piece;
 use crate::eval::Evaluator;
+use crate::search::history::{HistoryTables, history_bonus};
+use crate::search::ordering::{pick_next, score_main_moves, score_qsearch_moves};
+use crate::search::see::{SEE_VALUE, see_ge};
+use crate::search::tt::{Bound, TranspositionTable};
 
 /// Search score bounds.
 pub const INFINITY: i32 = 30_000;
@@ -19,11 +25,44 @@ pub const MATE_SCORE: i32 = 29_000;
 pub const MATE_BOUND: i32 = 28_000;
 pub const MAX_PLY: usize = 128;
 
-/// Check stop condition every `STOP_CHECK_MASK + 1` nodes (2048) to keep hot loops fast.
+/// Check stop condition every `STOP_CHECK_MASK + 1` nodes (2048).
 const STOP_CHECK_MASK: u64 = 2047;
 
-/// Piece values used for MVV-LVA capture ordering `[P, N, B, R, Q, K]`.
-const MVV_LVA_VALUE: [i32; 6] = [100, 320, 330, 500, 900, 20_000];
+/// Configurable search feature flags (enables A/B SPRT testing of every search technique).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchConfig {
+    pub use_tt: bool,
+    pub use_pvs: bool,
+    pub use_aspiration: bool,
+    pub use_see_qsearch: bool,
+    pub use_delta_pruning: bool,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            use_tt: true,
+            use_pvs: true,
+            use_aspiration: true,
+            use_see_qsearch: true,
+            use_delta_pruning: true,
+        }
+    }
+}
+
+impl SearchConfig {
+    /// Minimal M2-style configuration (for A/B SPRT comparison against M3+).
+    #[must_use]
+    pub const fn m2_baseline() -> Self {
+        Self {
+            use_tt: false,
+            use_pvs: false,
+            use_aspiration: false,
+            use_see_qsearch: false,
+            use_delta_pruning: false,
+        }
+    }
+}
 
 /// Limits governing a single search invocation.
 #[derive(Debug, Clone, Default)]
@@ -45,6 +84,7 @@ pub struct IterationInfo {
     pub score: i32,
     pub nodes: u64,
     pub elapsed_ms: u64,
+    pub hashfull: u32,
     pub pv: Vec<Move>,
 }
 
@@ -112,35 +152,58 @@ impl PvTable {
     }
 }
 
-/// Stateful alpha-beta searcher.
+/// Stateful PVS + TT + SEE searcher.
 pub struct Searcher<'a, E: Evaluator> {
     eval: &'a E,
+    tt: &'a TranspositionTable,
+    config: SearchConfig,
     stop: Arc<AtomicBool>,
     nodes: u64,
     aborted: bool,
     start_time: Instant,
     limits: SearchLimits,
-    history: Vec<u64>,
+    history_hashes: Vec<u64>,
+    heuristics: HistoryTables,
     pv: PvTable,
 }
 
 impl<'a, E: Evaluator> Searcher<'a, E> {
-    /// Creates a new searcher bound to `eval`, cooperative `stop` flag, and prior game hashes.
+    /// Creates a new searcher bound to `eval`, shared `tt`, `stop` flag, and prior game hashes.
     #[must_use]
-    pub fn new(eval: &'a E, stop: Arc<AtomicBool>, game_history: &[u64]) -> Self {
+    pub fn new(
+        eval: &'a E,
+        tt: &'a TranspositionTable,
+        stop: Arc<AtomicBool>,
+        game_history: &[u64],
+    ) -> Self {
+        Self::with_config(eval, tt, SearchConfig::default(), stop, game_history)
+    }
+
+    /// Creates a searcher with an explicit `SearchConfig` (for A/B SPRT evaluation).
+    #[must_use]
+    pub fn with_config(
+        eval: &'a E,
+        tt: &'a TranspositionTable,
+        config: SearchConfig,
+        stop: Arc<AtomicBool>,
+        game_history: &[u64],
+    ) -> Self {
         Self {
             eval,
+            tt,
+            config,
             stop,
             nodes: 0,
             aborted: false,
             start_time: Instant::now(),
             limits: SearchLimits::default(),
-            history: game_history.to_vec(),
+            history_hashes: game_history.to_vec(),
+            heuristics: HistoryTables::new(),
             pv: PvTable::new(),
         }
     }
 
-    /// Runs iterative deepening from `pos` under `limits`, calling `on_info` after each depth.
+    /// Runs iterative deepening with aspiration windows from `pos` under `limits`.
     pub fn search<F>(
         &mut self,
         pos: &mut Position,
@@ -154,6 +217,10 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         self.aborted = false;
         self.start_time = Instant::now();
         self.limits = limits;
+        self.heuristics.age();
+        if self.config.use_tt {
+            self.tt.new_search();
+        }
 
         let mut root_moves = MoveList::new();
         pos.generate_legal(&mut root_moves);
@@ -173,7 +240,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             .unwrap_or((MAX_PLY - 1) as u8)
             .min((MAX_PLY - 1) as u8);
         let mut best_move = root_moves.as_slice()[0];
-        let mut best_score = 0;
+        let mut best_score = 0i32;
         let mut completed_depth = 0u8;
         let mut best_pv = vec![best_move];
 
@@ -181,7 +248,14 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             if depth > 1 && self.stop.load(Ordering::Relaxed) {
                 break;
             }
-            let score = self.negamax(pos, depth, 0, -INFINITY, INFINITY, best_move);
+
+            let score = if self.config.use_aspiration && depth >= 4 && best_score.abs() < MATE_BOUND
+            {
+                self.aspiration_search(pos, depth, best_score)
+            } else {
+                self.pvs(pos, depth, 0, -INFINITY, INFINITY, Move::NONE)
+            };
+
             if self.aborted && depth > 1 {
                 break;
             }
@@ -198,6 +272,11 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 score: best_score,
                 nodes: self.nodes,
                 elapsed_ms: self.start_time.elapsed().as_millis() as u64,
+                hashfull: if self.config.use_tt {
+                    self.tt.hashfull()
+                } else {
+                    0
+                },
                 pv: best_pv.clone(),
             };
             on_info(&info);
@@ -210,7 +289,6 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             {
                 break;
             }
-            // Stop early if a forced mate is already proven and no higher depth was requested.
             if self.limits.max_depth.is_none() && best_score.abs() >= MATE_BOUND {
                 break;
             }
@@ -222,6 +300,33 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             depth: completed_depth,
             nodes: self.nodes,
             pv: best_pv,
+        }
+    }
+
+    /// Searches with progressively widening aspiration windows around `prev_score`.
+    fn aspiration_search(&mut self, pos: &mut Position, depth: u8, prev_score: i32) -> i32 {
+        let mut delta = 25i32;
+        let mut alpha = (prev_score - delta).max(-INFINITY);
+        let mut beta = (prev_score + delta).min(INFINITY);
+
+        loop {
+            let score = self.pvs(pos, depth, 0, alpha, beta, Move::NONE);
+            if self.aborted {
+                return score;
+            }
+            if score <= alpha {
+                alpha = (alpha - delta).max(-INFINITY);
+                beta = (alpha + beta) / 2;
+            } else if score >= beta {
+                beta = (beta + delta).min(INFINITY);
+            } else {
+                return score;
+            }
+            delta *= 2;
+            if delta > 800 {
+                alpha = -INFINITY;
+                beta = INFINITY;
+            }
         }
     }
 
@@ -251,16 +356,14 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         false
     }
 
-    /// True if `pos.hash()` appeared earlier in the current game or search line.
     #[inline]
     fn is_repetition(&self, pos: &Position) -> bool {
-        let len = self.history.len();
+        let len = self.history_hashes.len();
         let lookback = (pos.halfmove_clock() as usize).min(len);
         let target = pos.hash();
-        // Positions repeat on the same side to move (every 2 plies).
         let mut step = 2usize;
         while step <= lookback {
-            if self.history[len - step] == target {
+            if self.history_hashes[len - step] == target {
                 return true;
             }
             step += 2;
@@ -268,14 +371,14 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         false
     }
 
-    fn negamax(
+    fn pvs(
         &mut self,
         pos: &mut Position,
         depth: u8,
         ply: usize,
         mut alpha: i32,
-        beta: i32,
-        pv_hint: Move,
+        mut beta: i32,
+        prev_move: Move,
     ) -> i32 {
         self.pv.clear_ply(ply);
 
@@ -283,12 +386,24 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             return self.eval.evaluate(pos);
         }
 
-        if ply > 0
+        let is_root = ply == 0;
+        let is_pv = beta - alpha > 1;
+
+        if !is_root
             && (pos.is_fifty_move_draw()
                 || pos.is_insufficient_material()
                 || self.is_repetition(pos))
         {
             return 0;
+        }
+
+        // Mate-distance pruning: no line at `ply` can beat mate-in-0 or lose worse than mated-in-0.
+        if !is_root {
+            alpha = alpha.max(-MATE_SCORE + ply as i32);
+            beta = beta.min(MATE_SCORE - ply as i32 - 1);
+            if alpha >= beta {
+                return alpha;
+            }
         }
 
         if depth == 0 {
@@ -300,6 +415,24 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         }
         self.nodes += 1;
 
+        let orig_alpha = alpha;
+        let hash = pos.hash();
+        let mut tt_move = Move::NONE;
+
+        if self.config.use_tt
+            && let Some(hit) = self.tt.probe(hash, ply)
+        {
+            tt_move = hit.best_move;
+            if !is_pv && hit.depth >= depth {
+                match hit.bound {
+                    Bound::Exact => return hit.score,
+                    Bound::Lower if hit.score >= beta => return hit.score,
+                    Bound::Upper if hit.score <= alpha => return hit.score,
+                    _ => {}
+                }
+            }
+        }
+
         let mut moves = MoveList::new();
         pos.generate_legal(&mut moves);
         if moves.is_empty() {
@@ -310,39 +443,99 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             };
         }
 
-        let mut scores = [0i32; 256];
-        let count = moves.len();
-        for (i, mv) in moves.iter().enumerate() {
-            scores[i] = score_move(pos, mv, if ply == 0 { pv_hint } else { Move::NONE });
-        }
+        let mut scores = [0i32; MAX_MOVES];
+        score_main_moves(
+            pos,
+            &moves,
+            &mut scores,
+            tt_move,
+            ply,
+            prev_move,
+            &self.heuristics,
+        );
 
+        let us = pos.side_to_move();
         let mut best_score = -INFINITY;
-        self.history.push(pos.hash());
+        let mut best_move = Move::NONE;
+        let mut quiets_tried = [Move::NONE; MAX_MOVES];
+        let mut quiet_count = 0usize;
+
+        self.history_hashes.push(hash);
+        let count = moves.len();
 
         for i in 0..count {
-            let mv = pick_next_move(moves.as_mut_slice(), &mut scores, i);
+            let (mv, _) = pick_next(moves.as_mut_slice(), &mut scores, i);
+            let is_quiet = !mv.is_capture() && !mv.is_promotion();
+            let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
+            let victim = if mv.is_en_passant() {
+                Some(Piece::Pawn)
+            } else if mv.is_capture() {
+                pos.piece_on(mv.to()).map(|(_, p)| p)
+            } else {
+                None
+            };
+
             let undo = pos.make_move(mv);
-            let score = -self.negamax(pos, depth - 1, ply + 1, -beta, -alpha, Move::NONE);
+            let score = if !self.config.use_pvs || i == 0 {
+                -self.pvs(pos, depth - 1, ply + 1, -beta, -alpha, mv)
+            } else {
+                let s = -self.pvs(pos, depth - 1, ply + 1, -alpha - 1, -alpha, mv);
+                if s > alpha && s < beta && !self.aborted {
+                    -self.pvs(pos, depth - 1, ply + 1, -beta, -alpha, mv)
+                } else {
+                    s
+                }
+            };
             pos.unmake_move(mv, undo);
 
             if self.aborted {
-                self.history.pop();
+                self.history_hashes.pop();
                 return 0;
             }
 
             if score > best_score {
                 best_score = score;
+                best_move = mv;
                 if score > alpha {
                     alpha = score;
                     self.pv.update(ply, mv);
                     if alpha >= beta {
+                        let bonus = history_bonus(depth);
+                        if is_quiet {
+                            self.heuristics.record_killer(ply, mv);
+                            self.heuristics.record_countermove(prev_move, mv);
+                            self.heuristics.update_quiet(us, mv, bonus);
+                            for &failed_q in &quiets_tried[..quiet_count] {
+                                self.heuristics.update_quiet(us, failed_q, -bonus);
+                            }
+                        } else if let Some(v) = victim {
+                            self.heuristics.update_capture(attacker, mv.to(), v, bonus);
+                        }
                         break;
                     }
                 }
             }
+
+            if is_quiet && quiet_count < MAX_MOVES {
+                quiets_tried[quiet_count] = mv;
+                quiet_count += 1;
+            }
         }
 
-        self.history.pop();
+        self.history_hashes.pop();
+
+        if self.config.use_tt && !self.aborted {
+            let bound = if best_score <= orig_alpha {
+                Bound::Upper
+            } else if best_score >= beta {
+                Bound::Lower
+            } else {
+                Bound::Exact
+            };
+            self.tt
+                .store(hash, ply, best_move, best_score, None, depth, bound);
+        }
+
         best_score
     }
 
@@ -357,17 +550,34 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         }
 
         let in_check = pos.in_check();
-        let mut best_score = -INFINITY;
-        if !in_check {
-            let stand_pat = self.eval.evaluate(pos);
-            if stand_pat >= beta {
-                return stand_pat;
+        let hash = pos.hash();
+        let mut tt_move = Move::NONE;
+        if self.config.use_tt
+            && let Some(hit) = self.tt.probe(hash, ply)
+        {
+            tt_move = hit.best_move;
+            match hit.bound {
+                Bound::Exact => return hit.score,
+                Bound::Lower if hit.score >= beta => return hit.score,
+                Bound::Upper if hit.score <= alpha => return hit.score,
+                _ => {}
             }
-            if stand_pat > alpha {
-                alpha = stand_pat;
-            }
-            best_score = stand_pat;
         }
+
+        let mut best_score = -INFINITY;
+        let stand_pat = if !in_check {
+            let sp = self.eval.evaluate(pos);
+            if sp >= beta {
+                return sp;
+            }
+            if sp > alpha {
+                alpha = sp;
+            }
+            best_score = sp;
+            sp
+        } else {
+            -INFINITY
+        };
 
         let mut moves = MoveList::new();
         if in_check {
@@ -379,14 +589,32 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             pos.generate_captures(&mut moves);
         }
 
-        let mut scores = [0i32; 256];
-        let count = moves.len();
-        for (i, mv) in moves.iter().enumerate() {
-            scores[i] = score_move(pos, mv, Move::NONE);
-        }
+        let mut scores = [0i32; MAX_MOVES];
+        score_qsearch_moves(pos, &moves, &mut scores, tt_move);
 
+        let count = moves.len();
         for i in 0..count {
-            let mv = pick_next_move(moves.as_mut_slice(), &mut scores, i);
+            let (mv, _) = pick_next(moves.as_mut_slice(), &mut scores, i);
+
+            if !in_check {
+                // Delta pruning: skip captures that cannot raise stand-pat near alpha.
+                if self.config.use_delta_pruning && !mv.is_promotion() {
+                    let victim_val = if mv.is_en_passant() {
+                        SEE_VALUE[Piece::Pawn.index()]
+                    } else {
+                        pos.piece_on(mv.to())
+                            .map_or(0, |(_, p)| SEE_VALUE[p.index()])
+                    };
+                    if stand_pat + victim_val + 200 < alpha {
+                        continue;
+                    }
+                }
+                // SEE pruning: skip losing captures in quiescence.
+                if self.config.use_see_qsearch && mv.is_capture() && !see_ge(pos, mv, 0) {
+                    continue;
+                }
+            }
+
             let undo = pos.make_move(mv);
             let score = -self.quiescence(pos, ply + 1, -beta, -alpha);
             pos.unmake_move(mv, undo);
@@ -410,46 +638,6 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
     }
 }
 
-/// Simple MVV-LVA + promotion + PV-hint move scoring (upgraded in M3 with TT/SEE/killers/history).
-#[inline]
-fn score_move(pos: &Position, mv: Move, pv_hint: Move) -> i32 {
-    if mv == pv_hint && !pv_hint.is_none() {
-        return 1_000_000;
-    }
-    let mut s = 0i32;
-    if mv.is_capture() {
-        let victim = if mv.is_en_passant() {
-            Piece::Pawn
-        } else {
-            pos.piece_on(mv.to()).map_or(Piece::Pawn, |(_, p)| p)
-        };
-        let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
-        s += 100_000 + MVV_LVA_VALUE[victim.index()] * 10 - MVV_LVA_VALUE[attacker.index()];
-    }
-    if let Some(promo) = mv.promotion() {
-        s += 50_000 + MVV_LVA_VALUE[promo.index()];
-    }
-    s
-}
-
-/// Partial selection sort: moves the highest-scored remaining move into slot `start`.
-#[inline]
-fn pick_next_move(moves: &mut [Move], scores: &mut [i32], start: usize) -> Move {
-    let mut best_idx = start;
-    let mut best_score = scores[start];
-    for (i, &sc) in scores.iter().enumerate().take(moves.len()).skip(start + 1) {
-        if sc > best_score {
-            best_score = sc;
-            best_idx = i;
-        }
-    }
-    if best_idx != start {
-        moves.swap(start, best_idx);
-        scores.swap(start, best_idx);
-    }
-    moves[start]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,18 +654,18 @@ mod tests {
     }
 
     #[test]
-    fn finds_mate_in_one_and_two() {
-        // Mate in 1: Qf7#
+    fn finds_mate_in_one_with_tt_and_pvs() {
         let mut pos = Position::from_fen(
             "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4",
         )
         .unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut searcher = Searcher::new(&PestoEvaluator, stop, &[]);
+        let tt = TranspositionTable::with_entries(1024);
+        let mut searcher =
+            Searcher::new(&PestoEvaluator, &tt, Arc::new(AtomicBool::new(false)), &[]);
         let res = searcher.search(
             &mut pos,
             SearchLimits {
-                max_depth: Some(3),
+                max_depth: Some(4),
                 ..Default::default()
             },
             |_| {},
@@ -487,11 +675,11 @@ mod tests {
     }
 
     #[test]
-    fn handles_terminal_position_gracefully() {
-        // Checkmate already on the board (Qg7#).
-        let mut mate = Position::from_fen("7k/6Q1/6K1/8/8/8/8/8 b - - 0 1").unwrap();
+    fn handles_terminal_positions_gracefully() {
+        let tt = TranspositionTable::with_entries(256);
         let stop = Arc::new(AtomicBool::new(false));
-        let mut searcher = Searcher::new(&PestoEvaluator, stop.clone(), &[]);
+        let mut mate = Position::from_fen("7k/6Q1/6K1/8/8/8/8/8 b - - 0 1").unwrap();
+        let mut searcher = Searcher::new(&PestoEvaluator, &tt, stop.clone(), &[]);
         let res = searcher.search(
             &mut mate,
             SearchLimits {
@@ -503,9 +691,8 @@ mod tests {
         assert!(res.best_move.is_none());
         assert_eq!(res.score, -MATE_SCORE);
 
-        // Stalemate already on the board.
         let mut stale = Position::from_fen("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1").unwrap();
-        let mut searcher2 = Searcher::new(&PestoEvaluator, stop, &[]);
+        let mut searcher2 = Searcher::new(&PestoEvaluator, &tt, stop, &[]);
         let res2 = searcher2.search(
             &mut stale,
             SearchLimits {
@@ -521,8 +708,9 @@ mod tests {
     #[test]
     fn respects_external_stop_flag() {
         let mut pos = Position::startpos();
+        let tt = TranspositionTable::with_entries(256);
         let stop = Arc::new(AtomicBool::new(true));
-        let mut searcher = Searcher::new(&PestoEvaluator, stop, &[]);
+        let mut searcher = Searcher::new(&PestoEvaluator, &tt, stop, &[]);
         let res = searcher.search(
             &mut pos,
             SearchLimits {

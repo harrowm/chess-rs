@@ -8,13 +8,15 @@ use chess_rs::board::Position;
 use chess_rs::board::moves::MoveList;
 use chess_rs::engine::Engine;
 use chess_rs::eval::pesto::PestoEvaluator;
+use chess_rs::search::tt::TranspositionTable;
 use chess_rs::search::{MATE_BOUND, SearchLimits, Searcher};
 
 #[test]
 fn solves_mate_in_one_two_and_three() {
+    let tt = TranspositionTable::with_entries(4096);
     // Mate in 1: White plays Ra8#
     let mut m1 = Position::from_fen("6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1").unwrap();
-    let mut s = Searcher::new(&PestoEvaluator, Arc::new(AtomicBool::new(false)), &[]);
+    let mut s = Searcher::new(&PestoEvaluator, &tt, Arc::new(AtomicBool::new(false)), &[]);
     let r1 = s.search(
         &mut m1,
         SearchLimits {
@@ -60,9 +62,10 @@ fn solves_mate_in_one_two_and_three() {
 
 #[test]
 fn captures_undefended_queen_and_avoids_repetition_when_winning() {
+    let tt = TranspositionTable::with_entries(4096);
     // Undefended queen on d5.
     let mut pos = Position::from_fen("4k3/8/8/3q4/8/8/3R4/4K3 w - - 0 1").unwrap();
-    let mut s = Searcher::new(&PestoEvaluator, Arc::new(AtomicBool::new(false)), &[]);
+    let mut s = Searcher::new(&PestoEvaluator, &tt, Arc::new(AtomicBool::new(false)), &[]);
     let res = s.search(
         &mut pos,
         SearchLimits {
