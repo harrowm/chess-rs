@@ -2,14 +2,14 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Write};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chess_rs::board::Position;
 use chess_rs::cli::{Cli, Command};
 use chess_rs::engine::bench::run_bench;
-use chess_rs::engine::datagen::{DatagenConfig, generate_dataset_to_file};
+use chess_rs::engine::datagen::{DatagenConfig, generate_dataset_to_file_with_progress};
 use chess_rs::eval::hce::HceWeights;
 use chess_rs::eval::nnue::NnueEvaluator;
 use chess_rs::eval::nnue_train::{NnueTrainConfig, load_nnue_datasets, train_nnue};
@@ -79,6 +79,7 @@ fn main() {
             random_plies,
             max_per_game,
             seed,
+            progress_secs,
         }) => {
             let start = Instant::now();
             let cfg = DatagenConfig {
@@ -89,10 +90,46 @@ fn main() {
                 max_samples_per_game: max_per_game,
                 seed,
             };
-            let stats = generate_dataset_to_file(&cfg, Path::new(&output)).unwrap_or_else(|e| {
-                eprintln!("datagen error: {e}");
-                std::process::exit(2);
-            });
+            let interval = (progress_secs > 0).then(|| Duration::from_secs(progress_secs));
+            let stats =
+                generate_dataset_to_file_with_progress(&cfg, Path::new(&output), interval, |p| {
+                    let secs = p.elapsed.as_secs_f64().max(1e-9);
+                    let pct = if p.total_games > 0 {
+                        (p.games_completed as f64 / p.total_games as f64) * 100.0
+                    } else {
+                        100.0
+                    };
+                    let gps = p.games_completed as f64 / secs;
+                    let sps = p.samples_written as f64 / secs;
+                    let eta = if gps > 0.0 && p.total_games > p.games_completed {
+                        (p.total_games - p.games_completed) as f64 / gps
+                    } else {
+                        0.0
+                    };
+                    let stall = if p.delta_games == 0 {
+                        " [STALL WARNING]"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "[datagen] {:5.0}s | games={}/{} ({:5.1}%, +{}) | samples={} | {:.1} g/s ({:.0} s/s) | eta={:.0}s{}",
+                        secs,
+                        p.games_completed,
+                        p.total_games,
+                        pct,
+                        p.delta_games,
+                        p.samples_written,
+                        gps,
+                        sps,
+                        eta,
+                        stall
+                    );
+                    let _ = io::stdout().flush();
+                })
+                .unwrap_or_else(|e| {
+                    eprintln!("datagen error: {e}");
+                    std::process::exit(2);
+                });
             let secs = start.elapsed().as_secs_f64().max(1e-9);
             println!(
                 "Datagen complete: {} games, {} quiet samples in {:.2}s ({:.0} samples/s) -> {}",
@@ -168,6 +205,7 @@ fn main() {
             blend_pct,
             lr_e4,
             seed,
+            progress_secs,
         }) => {
             let start = Instant::now();
             let blend = f32::from(blend_pct.min(100)) / 100.0;
@@ -182,6 +220,7 @@ fn main() {
                 start.elapsed().as_secs_f64(),
                 blend
             );
+            let _ = io::stdout().flush();
             let lr_start = lr_e4 as f32 * 1e-4;
             let cfg = NnueTrainConfig {
                 epochs,
@@ -191,6 +230,7 @@ fn main() {
                 lr_end: lr_start * 0.1,
                 search_blend: blend,
                 seed,
+                progress_interval: (progress_secs > 0).then(|| Duration::from_secs(progress_secs)),
             };
             let t0 = Instant::now();
             let res = train_nnue(&samples, &cfg, |ep, tmse, vmse, lr| {
@@ -203,6 +243,7 @@ fn main() {
                     lr,
                     t0.elapsed().as_secs_f64()
                 );
+                let _ = io::stdout().flush();
             });
             let bytes = res.network.to_bytes();
             std::fs::write(&output, &bytes).unwrap_or_else(|e| {

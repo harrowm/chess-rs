@@ -6,9 +6,10 @@
 //! binaries loadable directly via UCI `EvalFile`.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::board::Position;
 use crate::board::types::{Color, Piece};
@@ -39,6 +40,8 @@ pub struct NnueTrainConfig {
     pub lr_end: f32,
     pub search_blend: f32,
     pub seed: u64,
+    /// Optional intra-epoch progress heartbeat interval (flushed to stdout for CI monitoring).
+    pub progress_interval: Option<Duration>,
 }
 
 impl Default for NnueTrainConfig {
@@ -51,6 +54,7 @@ impl Default for NnueTrainConfig {
             lr_end: 0.00015,
             search_blend: 0.5,
             seed: 0x4E4E_5545_7472_6169,
+            progress_interval: Some(Duration::from_secs(300)),
         }
     }
 }
@@ -413,6 +417,9 @@ where
 
     let mut best_val_mse = f32::INFINITY;
     let mut best_quantized = net.quantize();
+    let train_start = Instant::now();
+    let mut last_report = Instant::now();
+    let total_batches = indices.len().div_ceil(batch_size);
 
     for epoch in 1..=config.epochs {
         // Fisher-Yates shuffle of training sample indices.
@@ -431,7 +438,7 @@ where
 
         let mut epoch_sq = 0.0f64;
 
-        for batch_ids in indices.chunks(batch_size) {
+        for (batch_idx, batch_ids) in indices.chunks(batch_size).enumerate() {
             step += 1;
             let num_workers = threads.min(batch_ids.len());
             let worker_chunk = batch_ids.len().div_ceil(num_workers);
@@ -592,6 +599,24 @@ where
                     - lr * (m_ob[b] / bc1) / ((v_ob[b] / bc2).sqrt() + eps))
                     .clamp(-3.98, 3.98);
             }
+
+            if let Some(interval) = config.progress_interval
+                && last_report.elapsed() >= interval
+            {
+                let done_batches = batch_idx + 1;
+                let pct = (done_batches as f64 / total_batches.max(1) as f64) * 100.0;
+                println!(
+                    "  [train] epoch {:2}/{:2} | batch {}/{} ({:.1}%) | elapsed={:.0}s",
+                    epoch,
+                    config.epochs,
+                    done_batches,
+                    total_batches,
+                    pct,
+                    train_start.elapsed().as_secs_f64()
+                );
+                let _ = io::stdout().flush();
+                last_report = Instant::now();
+            }
         }
 
         let train_mse = (epoch_sq / indices.len() as f64) as f32;
@@ -600,6 +625,7 @@ where
             best_val_mse = val_mse;
             best_quantized = net.quantize();
         }
+        last_report = Instant::now();
         on_epoch(epoch, train_mse, val_mse, lr);
     }
 
@@ -651,6 +677,7 @@ mod tests {
             lr_end: 0.002,
             search_blend: 0.5,
             seed: 7,
+            progress_interval: Some(Duration::ZERO),
         };
         let mut first_mse = 0.0f32;
         let mut last_mse = 0.0f32;

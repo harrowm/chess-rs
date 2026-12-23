@@ -66,6 +66,9 @@ pub enum Command {
         /// PRNG seed.
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// Progress heartbeat interval in seconds (`0` disables periodic reporting).
+        #[arg(long, default_value_t = 300)]
+        progress_secs: u64,
     },
     /// Run multi-threaded Texel tuning (coordinate descent or joint 818-param PST+HCE Adam).
     Tune {
@@ -120,6 +123,9 @@ pub enum Command {
         /// Deterministic training seed.
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// Intra-epoch progress heartbeat interval in seconds (`0` disables mid-epoch reporting).
+        #[arg(long, default_value_t = 300)]
+        progress_secs: u64,
     },
 }
 
@@ -185,6 +191,7 @@ mod tests {
                 random_plies: 8,
                 max_per_game: 12,
                 seed: 42,
+                progress_secs: 300,
             })
         );
 
@@ -236,6 +243,7 @@ mod tests {
                 blend_pct: 50,
                 lr_e4: 15,
                 seed: 42,
+                progress_secs: 300,
             })
         );
     }

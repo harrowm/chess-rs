@@ -6,10 +6,10 @@
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::board::Position;
 use crate::board::moves::MoveList;
@@ -55,6 +55,16 @@ impl Default for DatagenConfig {
 pub struct DatagenStats {
     pub games_completed: usize,
     pub samples_written: usize,
+}
+
+/// Periodic progress snapshot reported during multi-threaded self-play datagen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DatagenProgress {
+    pub games_completed: usize,
+    pub delta_games: usize,
+    pub total_games: usize,
+    pub samples_written: usize,
+    pub elapsed: Duration,
 }
 
 /// A single quiet labeled self-play sample from White's perspective.
@@ -263,16 +273,66 @@ fn play_datagen_from_position<E: Evaluator>(
 
 /// Runs multi-threaded self-play data generation and writes `FEN | cp | wdl` lines to `output`.
 pub fn generate_dataset_to_file(config: &DatagenConfig, output: &Path) -> io::Result<DatagenStats> {
+    generate_dataset_to_file_with_progress(config, output, None, |_| {})
+}
+
+/// Runs multi-threaded self-play data generation, invoking `on_progress` every `report_interval`.
+///
+/// The heartbeat fires reliably on a dedicated `Condvar::wait_timeout` reporter thread so CI logs
+/// continue reporting progress (including `delta_games == 0` if workers ever stall) and exit
+/// immediately once all worker threads finish.
+pub fn generate_dataset_to_file_with_progress<F>(
+    config: &DatagenConfig,
+    output: &Path,
+    report_interval: Option<Duration>,
+    mut on_progress: F,
+) -> io::Result<DatagenStats>
+where
+    F: FnMut(DatagenProgress) + Send,
+{
     let file = File::create(output)?;
     let writer = Mutex::new(BufWriter::new(file));
     let next_game = AtomicUsize::new(0);
     let games_done = AtomicUsize::new(0);
     let samples_written = AtomicUsize::new(0);
     let num_threads = config.threads.max(1);
+    let start = Instant::now();
+    let done_signal = (Mutex::new(false), Condvar::new());
 
     let eval = NnueEvaluator::default();
 
     thread::scope(|scope| {
+        let reporter = report_interval.map(|interval| {
+            let games_done = &games_done;
+            let samples_written = &samples_written;
+            let done_signal = &done_signal;
+            let total_games = config.games;
+            scope.spawn(move || {
+                let mut last_games = 0usize;
+                let mut finished = done_signal.0.lock().expect("done mutex poisoned");
+                while !*finished {
+                    let (guard, timeout) = done_signal
+                        .1
+                        .wait_timeout(finished, interval)
+                        .expect("done mutex poisoned");
+                    finished = guard;
+                    if timeout.timed_out() && !*finished {
+                        let cur_games = games_done.load(Ordering::Relaxed);
+                        let cur_samples = samples_written.load(Ordering::Relaxed);
+                        on_progress(DatagenProgress {
+                            games_completed: cur_games,
+                            delta_games: cur_games.saturating_sub(last_games),
+                            total_games,
+                            samples_written: cur_samples,
+                            elapsed: start.elapsed(),
+                        });
+                        last_games = cur_games;
+                    }
+                }
+            })
+        });
+
+        let mut workers = Vec::with_capacity(num_threads);
         for tid in 0..num_threads {
             let next_game = &next_game;
             let games_done = &games_done;
@@ -283,7 +343,7 @@ pub fn generate_dataset_to_file(config: &DatagenConfig, output: &Path) -> io::Re
                 .seed
                 .wrapping_add((tid as u64).wrapping_mul(0xD1B5_4A32_D192_ED03));
 
-            scope.spawn(move || {
+            workers.push(scope.spawn(move || {
                 let tt = TranspositionTable::with_mb(4);
                 let mut heuristics = Some(HistoryTables::new());
                 let mut rng = SplitMix64::new(seed);
@@ -311,7 +371,19 @@ pub fn generate_dataset_to_file(config: &DatagenConfig, output: &Path) -> io::Re
                     }
                     games_done.fetch_add(1, Ordering::Relaxed);
                 }
-            });
+            }));
+        }
+
+        for h in workers {
+            h.join().expect("datagen worker panicked");
+        }
+        {
+            let mut finished = done_signal.0.lock().expect("done mutex poisoned");
+            *finished = true;
+            done_signal.1.notify_all();
+        }
+        if let Some(rep) = reporter {
+            rep.join().expect("datagen reporter panicked");
         }
     });
 
@@ -356,6 +428,22 @@ mod tests {
         let stats = generate_dataset_to_file(&cfg, &tmp).expect("datagen should succeed");
         assert_eq!(stats.games_completed, 4);
         assert!(stats.samples_written > 10);
+
+        // Also exercise the periodic progress reporter thread.
+        let mut reports = 0usize;
+        let pstats = generate_dataset_to_file_with_progress(
+            &cfg,
+            &tmp,
+            Some(Duration::from_millis(1)),
+            |p| {
+                assert_eq!(p.total_games, 4);
+                assert!(p.games_completed <= 4);
+                reports += 1;
+            },
+        )
+        .expect("datagen with progress should succeed");
+        assert_eq!(pstats.games_completed, 4);
+        assert!(reports >= 1);
 
         let contents = std::fs::read_to_string(&tmp).expect("readable datagen output");
         let parsed: Vec<_> = contents

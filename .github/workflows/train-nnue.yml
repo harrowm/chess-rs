@@ -1,11 +1,16 @@
 # Manual x86-64 AVX2 workflow for sharded NNUE self-play datagen + pure-Rust AdamW training.
+# Scales from 1..=20 parallel runners with 5-minute heartbeat reporting on every job.
 name: Train NNUE
 
 on:
   workflow_dispatch:
     inputs:
+      shards:
+        description: "Number of parallel datagen runners (1..=20)"
+        required: false
+        default: "20"
       games_per_shard:
-        description: "Self-play games per shard (4 parallel shards total)"
+        description: "Self-play games per shard (e.g. 25000 x 20 shards = 500k games)"
         required: false
         default: "25000"
       nodes:
@@ -20,19 +25,52 @@ on:
         description: "Search-eval blend percentage (0..100; 70 = 70% search / 30% outcome)"
         required: false
         default: "70"
+      lr_e4:
+        description: "Initial learning rate in 1e-4 units (5 = 0.0005, effective 0.0010 factorized)"
+        required: false
+        default: "5"
+      seed_offset:
+        description: "Base PRNG seed offset (change between runs for fresh independent games)"
+        required: false
+        default: "20270000"
+      progress_secs:
+        description: "Heartbeat progress log interval in seconds (300 = every 5 minutes)"
+        required: false
+        default: "300"
 
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-C target-feature=+avx2"
 
 jobs:
+  plan:
+    name: Plan shard matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.make_matrix.outputs.shards }}
+    steps:
+      - name: Validate shard count (1..=20)
+        id: make_matrix
+        run: |
+          n="${{ inputs.shards }}"
+          if ! [[ "$n" =~ ^[0-9]+$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt 20 ]; then
+            echo "Invalid shards=$n (must be integer 1..=20)" >&2
+            exit 1
+          fi
+          json=$(jq -cn --argjson n "$n" '[range(1; $n + 1)]')
+          echo "shards=$json" >> "$GITHUB_OUTPUT"
+          echo "Planned $n parallel datagen shards: $json"
+
   datagen:
     name: Datagen shard ${{ matrix.shard }}
+    needs: plan
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -43,10 +81,11 @@ jobs:
       - name: Build release binary (AVX2)
         run: cargo build --release
 
-      - name: Generate self-play shard
+      - name: Generate self-play shard (5-min heartbeat)
         run: |
           threads=$(nproc)
-          seed=$((20270000 + ${{ matrix.shard }} * 10007))
+          seed=$((${{ inputs.seed_offset }} + ${{ matrix.shard }} * 10007))
+          echo "[shard ${{ matrix.shard }}] starting: games=${{ inputs.games_per_shard }} nodes=${{ inputs.nodes }} threads=$threads seed=$seed progress=${{ inputs.progress_secs }}s"
           ./target/release/chess-rs datagen \
             --output "shard-${{ matrix.shard }}.txt" \
             --games "${{ inputs.games_per_shard }}" \
@@ -54,19 +93,23 @@ jobs:
             --nodes "${{ inputs.nodes }}" \
             --random-plies 8 \
             --max-per-game 28 \
-            --seed "$seed"
+            --seed "$seed" \
+            --progress-secs "${{ inputs.progress_secs }}"
           wc -l "shard-${{ matrix.shard }}.txt"
+          gzip -1 "shard-${{ matrix.shard }}.txt"
+          ls -lh "shard-${{ matrix.shard }}.txt.gz"
 
       - uses: actions/upload-artifact@v7
         with:
           name: datagen-shard-${{ matrix.shard }}
-          path: shard-${{ matrix.shard }}.txt
+          path: shard-${{ matrix.shard }}.txt.gz
           retention-days: 7
 
   train:
     name: Train CNUE v3 (AVX2)
     needs: datagen
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -80,24 +123,33 @@ jobs:
           path: shards
           merge-multiple: true
 
+      - name: Decompress shards
+        run: |
+          gunzip -f shards/shard-*.txt.gz
+          wc -l shards/shard-*.txt
+
       - name: Build release binary (AVX2)
         run: cargo build --release
 
-      - name: Train (4x768 -> 256)x2 -> 8 NNUE
+      - name: Train (4x768 -> 256)x2 -> 8 NNUE (5-min heartbeat)
         run: |
+          set -o pipefail
           threads=$(nproc)
-          ./target/release/chess-rs train-nnue \
-            --dataset shards/shard-1.txt \
-            --dataset shards/shard-2.txt \
-            --dataset shards/shard-3.txt \
-            --dataset shards/shard-4.txt \
+          dataset_args=()
+          for f in shards/shard-*.txt; do
+            dataset_args+=(--dataset "$f")
+          done
+          echo "[train] starting with ${#dataset_args[@]} dataset flags on $threads threads (progress=${{ inputs.progress_secs }}s)"
+          stdbuf -oL ./target/release/chess-rs train-nnue \
+            "${dataset_args[@]}" \
             --output nnue_trained.cnue \
             --epochs "${{ inputs.epochs }}" \
             --batch-size 16384 \
             --threads "$threads" \
             --blend-pct "${{ inputs.blend_pct }}" \
-            --lr-e4 5 \
-            --seed 20270101 | tee train.log
+            --lr-e4 "${{ inputs.lr_e4 }}" \
+            --seed "$((${{ inputs.seed_offset }} + 101))" \
+            --progress-secs "${{ inputs.progress_secs }}" | tee train.log
           ls -lh nnue_trained.cnue
 
       - uses: actions/upload-artifact@v7
