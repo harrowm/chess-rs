@@ -580,8 +580,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 right[0].apply_delta_from(&left[p], &self.nnue_deltas[p + 1], net);
                 self.nnue_computed_ply = p + 1;
             }
+            let bucket = crate::eval::nnue::output_bucket(pos.occupied().count());
             crate::eval::nnue::apply_fifty_move_decay(
-                self.nnue_stack[ply].evaluate(pos.side_to_move(), net),
+                self.nnue_stack[ply].evaluate_bucket(pos.side_to_move(), bucket, net),
                 pos.halfmove_clock(),
             )
         } else {

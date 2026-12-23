@@ -99,3 +99,21 @@ Numbered log of design decisions and their rationale.
   games (`+54 =34 -32`, 59.2%), cuts `bench 10` nodes by `-7.4%` (`1,083,783`), and is embedded via
   `include_bytes!("nnue_default.cnue")` as the default evaluator (`UseNNUE = true`, with HCE still
   selectable via `UseNNUE = false`).
+- **D19 — Portable Auto-Vectorized `i16->i32` SCReLU, Lazy Accumulators, Tuned Lazy SMP & Gen-2
+  8-Output-Bucket NNUE:**
+  1. Kept `#![forbid(unsafe_code)]` and zero CPU-architecture lock-in while replacing `i64` SCReLU
+     widening with 64-byte-aligned `i16 -> i32` `screlu_dot_i16` (`|w| <= 127` guarantees no `i16`
+     or `i32` overflow across 256 neurons) + single-pass fused `apply_move_from` (`sub1_add1` /
+     `sub2_add1` / `sub2_add2`) + lazy deferred `NnueMoveDelta` evaluation and QSearch TT static-eval
+     reuse. Verified LLVM emits 4x-unrolled ARM64 NEON `smax.8h`/`smin.8h`/`mul.8h`/`smlal.4s`/
+     `smlal2.4s`, lifting `bench 11` from `2.11M` to **`2.82M NPS` (+33.6%)** with bit-for-bit
+     identical node counts.
+  2. Added Stockfish-style Lazy SMP helper depth-skip and aspiration window diversity in
+     `src/search/mod.rs` and `src/search/smp.rs` (`+161.2 Elo` 4-CPU vs 1-CPU H2H).
+  3. Upgraded NNUE to **8 material-count output buckets** (`(768->256)x2->8`, `CNUE` v2 with
+     backward-compatible v1 loading, `401,946` bytes), switched `datagen` to NNUE self-play, and
+     generated 60,000 Gen-2 NNUE games (`1,594,496` quiet samples at `nodes=4000`). Training on all
+     **3,171,041** combined Gen-1 + Gen-2 samples (`35` epochs, `92.6s`, `blend=0.70`) beat NNUE
+     v1.1 by **`+147.2 Elo` H2H** (`+31 =22 -7`, 60g), cut `bench 10` nodes by another `-15.6%`
+     (`914,377` nodes in `0.392s`), lifted 1-CPU to **~2970–2990**, and lifted 4-CPU to
+     **~3075–3090 Stockfish 19 `UCI_Elo`** (`3100: 44.4%`, `3190: 36.1%`).

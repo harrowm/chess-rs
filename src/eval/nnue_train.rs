@@ -14,7 +14,8 @@ use crate::board::Position;
 use crate::board::types::{Color, Piece};
 use crate::engine::datagen::DatagenSample;
 use crate::eval::nnue::{
-    EVAL_SCALE, HIDDEN_SIZE, INPUT_FEATURES, NnueNetwork, QA, QB, feature_indices,
+    EVAL_SCALE, HIDDEN_SIZE, INPUT_FEATURES, NnueNetwork, OUTPUT_BUCKETS, QA, QB, feature_indices,
+    output_bucket,
 };
 
 /// Compact sparse training sample (~136 bytes, side-to-move perspective target).
@@ -24,6 +25,7 @@ pub struct NnueSample {
     pub black_feats: [u16; 32],
     pub len: u8,
     pub side: u8,
+    pub bucket: u8,
     pub target: f32,
 }
 
@@ -135,6 +137,7 @@ pub fn extract_nnue_sample(
         black_feats,
         len: len as u8,
         side: side.index() as u8,
+        bucket: output_bucket(len as u32) as u8,
         target,
     }
 }
@@ -181,12 +184,12 @@ pub fn load_nnue_datasets(
     Ok(samples)
 }
 
-/// Floating-point training representation of `(768 -> HIDDEN_SIZE)x2 -> 1` SCReLU NNUE.
+/// Floating-point training representation of `(768 -> HIDDEN_SIZE)x2 -> OUTPUT_BUCKETS` SCReLU NNUE.
 struct FloatNnue {
     ft_weights: Vec<[f32; HIDDEN_SIZE]>,
     ft_bias: [f32; HIDDEN_SIZE],
-    out_weights: [f32; HIDDEN_SIZE * 2],
-    out_bias: f32,
+    out_weights: [[f32; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS],
+    out_bias: [f32; OUTPUT_BUCKETS],
 }
 
 impl FloatNnue {
@@ -202,8 +205,8 @@ impl FloatNnue {
         Self {
             ft_weights,
             ft_bias: [0.0f32; HIDDEN_SIZE],
-            out_weights: [0.0f32; HIDDEN_SIZE * 2],
-            out_bias: 0.0,
+            out_weights: [[0.0f32; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS],
+            out_bias: [0.0f32; OUTPUT_BUCKETS],
         }
     }
 
@@ -229,11 +232,13 @@ impl FloatNnue {
                 nstm_pre[j] += row[j];
             }
         }
-        let mut raw = self.out_bias;
+        let b = usize::from(sample.bucket).min(OUTPUT_BUCKETS - 1);
+        let ow = &self.out_weights[b];
+        let mut raw = self.out_bias[b];
         for j in 0..HIDDEN_SIZE {
             let a1 = stm_pre[j].clamp(0.0, 1.0);
             let a2 = nstm_pre[j].clamp(0.0, 1.0);
-            raw += a1 * a1 * self.out_weights[j] + a2 * a2 * self.out_weights[HIDDEN_SIZE + j];
+            raw += a1 * a1 * ow[j] + a2 * a2 * ow[HIDDEN_SIZE + j];
         }
         (stm_pre, nstm_pre, raw)
     }
@@ -276,12 +281,17 @@ impl FloatNnue {
         for (d, &s) in ft_bias.iter_mut().zip(&self.ft_bias) {
             *d = (s.clamp(-1.98, 1.98) * qa).round() as i16;
         }
-        let mut out_weights = [0i16; HIDDEN_SIZE * 2];
-        for (d, &s) in out_weights.iter_mut().zip(&self.out_weights) {
-            // Keep |w| <= 127 so QA * |w| = 255 * 127 = 32,385 <= i16::MAX for SIMD i16 SCReLU.
-            *d = (s.clamp(-1.98, 1.98) * qb).round() as i16;
+        let mut out_weights = [[0i16; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS];
+        for (dst_b, src_b) in out_weights.iter_mut().zip(&self.out_weights) {
+            for (d, &s) in dst_b.iter_mut().zip(src_b) {
+                // Keep |w| <= 127 so QA * |w| = 255 * 127 = 32,385 <= i16::MAX for SIMD i16 SCReLU.
+                *d = (s.clamp(-1.98, 1.98) * qb).round() as i16;
+            }
         }
-        let out_bias = (self.out_bias.clamp(-3.98, 3.98) * qb).round() as i16;
+        let mut out_bias = [0i16; OUTPUT_BUCKETS];
+        for (d, &s) in out_bias.iter_mut().zip(&self.out_bias) {
+            *d = (s.clamp(-3.98, 3.98) * qb).round() as i16;
+        }
         NnueNetwork::from_parts(ft_weights, ft_bias, out_weights, out_bias)
     }
 }
@@ -310,14 +320,16 @@ pub fn quantized_mse(net: &NnueNetwork, samples: &[NnueSample]) -> f32 {
         } else {
             (&black, &white)
         };
+        let b = usize::from(s.bucket).min(OUTPUT_BUCKETS - 1);
+        let ow = &net.out_weights[b];
         let mut acc_sum: i64 = 0;
         for j in 0..HIDDEN_SIZE {
             let v1 = i32::from(stm[j]).clamp(0, QA);
-            acc_sum += i64::from(v1 * v1) * i64::from(net.out_weights[j]);
+            acc_sum += i64::from(v1 * v1) * i64::from(ow[j]);
             let v2 = i32::from(nstm[j]).clamp(0, QA);
-            acc_sum += i64::from(v2 * v2) * i64::from(net.out_weights[HIDDEN_SIZE + j]);
+            acc_sum += i64::from(v2 * v2) * i64::from(ow[HIDDEN_SIZE + j]);
         }
-        let scaled = acc_sum / i64::from(QA) + i64::from(net.out_bias) * i64::from(QA);
+        let scaled = acc_sum / i64::from(QA) + i64::from(net.out_bias[b]) * i64::from(QA);
         let cp = ((scaled * i64::from(EVAL_SCALE)) / (i64::from(QA) * i64::from(QB))) as f32;
         let pred = sigmoid_cp(cp);
         let diff = f64::from(pred - s.target);
@@ -366,10 +378,10 @@ where
     let mut v_ft = vec![[0.0f32; HIDDEN_SIZE]; INPUT_FEATURES];
     let mut m_fb = [0.0f32; HIDDEN_SIZE];
     let mut v_fb = [0.0f32; HIDDEN_SIZE];
-    let mut m_ow = [0.0f32; HIDDEN_SIZE * 2];
-    let mut v_ow = [0.0f32; HIDDEN_SIZE * 2];
-    let mut m_ob = 0.0f32;
-    let mut v_ob = 0.0f32;
+    let mut m_ow = [[0.0f32; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS];
+    let mut v_ow = [[0.0f32; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS];
+    let mut m_ob = [0.0f32; OUTPUT_BUCKETS];
+    let mut v_ob = [0.0f32; OUTPUT_BUCKETS];
 
     let batch_size = config.batch_size.max(1);
     let threads = config.threads.max(1);
@@ -413,8 +425,8 @@ where
                         let mut l_sq = 0.0f64;
                         let mut l_ft = vec![[0.0f32; HIDDEN_SIZE]; INPUT_FEATURES];
                         let mut l_fb = [0.0f32; HIDDEN_SIZE];
-                        let mut l_ow = [0.0f32; HIDDEN_SIZE * 2];
-                        let mut l_ob = 0.0f32;
+                        let mut l_ow = [[0.0f32; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS];
+                        let mut l_ob = [0.0f32; OUTPUT_BUCKETS];
 
                         for &idx in sub {
                             let s = &samples[idx];
@@ -423,23 +435,27 @@ where
                             let err = pred - s.target;
                             l_sq += f64::from(err * err);
 
+                            let b = usize::from(s.bucket).min(OUTPUT_BUCKETS - 1);
+                            let ow_ref = &net_ref.out_weights[b];
+                            let ow_grad = &mut l_ow[b];
+
                             let d_raw = 2.0 * err * pred * (1.0 - pred) * RAW_TO_LOGIT;
-                            l_ob += d_raw;
+                            l_ob[b] += d_raw;
 
                             let mut d_stm = [0.0f32; HIDDEN_SIZE];
                             let mut d_nstm = [0.0f32; HIDDEN_SIZE];
                             for j in 0..HIDDEN_SIZE {
                                 let a1 = stm_pre[j].clamp(0.0, 1.0);
                                 let a2 = nstm_pre[j].clamp(0.0, 1.0);
-                                l_ow[j] += d_raw * a1 * a1;
-                                l_ow[HIDDEN_SIZE + j] += d_raw * a2 * a2;
+                                ow_grad[j] += d_raw * a1 * a1;
+                                ow_grad[HIDDEN_SIZE + j] += d_raw * a2 * a2;
                                 let g1 = if stm_pre[j] > 0.0 && stm_pre[j] < 1.0 {
-                                    d_raw * net_ref.out_weights[j] * 2.0 * stm_pre[j]
+                                    d_raw * ow_ref[j] * 2.0 * stm_pre[j]
                                 } else {
                                     0.0
                                 };
                                 let g2 = if nstm_pre[j] > 0.0 && nstm_pre[j] < 1.0 {
-                                    d_raw * net_ref.out_weights[HIDDEN_SIZE + j] * 2.0 * nstm_pre[j]
+                                    d_raw * ow_ref[HIDDEN_SIZE + j] * 2.0 * nstm_pre[j]
                                 } else {
                                     0.0
                                 };
@@ -474,17 +490,19 @@ where
                 let mut tot_sq = 0.0f64;
                 let mut acc_ft = vec![[0.0f32; HIDDEN_SIZE]; INPUT_FEATURES];
                 let mut acc_fb = [0.0f32; HIDDEN_SIZE];
-                let mut acc_ow = [0.0f32; HIDDEN_SIZE * 2];
-                let mut acc_ob = 0.0f32;
+                let mut acc_ow = [[0.0f32; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS];
+                let mut acc_ob = [0.0f32; OUTPUT_BUCKETS];
                 for h in handles {
                     let (sq, ft, fb, ow, ob) = h.join().unwrap();
                     tot_sq += sq;
-                    acc_ob += ob;
+                    for b in 0..OUTPUT_BUCKETS {
+                        acc_ob[b] += ob[b];
+                        for j in 0..HIDDEN_SIZE * 2 {
+                            acc_ow[b][j] += ow[b][j];
+                        }
+                    }
                     for j in 0..HIDDEN_SIZE {
                         acc_fb[j] += fb[j];
-                    }
-                    for j in 0..HIDDEN_SIZE * 2 {
-                        acc_ow[j] += ow[j];
                     }
                     for f in 0..INPUT_FEATURES {
                         let dst = &mut acc_ft[f];
@@ -521,19 +539,22 @@ where
                     - lr * (m_fb[j] / bc1) / ((v_fb[j] / bc2).sqrt() + eps))
                     .clamp(-1.98, 1.98);
             }
-            for j in 0..HIDDEN_SIZE * 2 {
-                let g = g_ow[j] * inv_b;
-                m_ow[j] = beta1 * m_ow[j] + (1.0 - beta1) * g;
-                v_ow[j] = beta2 * v_ow[j] + (1.0 - beta2) * g * g;
-                net.out_weights[j] = (net.out_weights[j] * decay
-                    - lr * (m_ow[j] / bc1) / ((v_ow[j] / bc2).sqrt() + eps))
+            for b in 0..OUTPUT_BUCKETS {
+                for j in 0..HIDDEN_SIZE * 2 {
+                    let g = g_ow[b][j] * inv_b;
+                    m_ow[b][j] = beta1 * m_ow[b][j] + (1.0 - beta1) * g;
+                    v_ow[b][j] = beta2 * v_ow[b][j] + (1.0 - beta2) * g * g;
+                    net.out_weights[b][j] = (net.out_weights[b][j] * decay
+                        - lr * (m_ow[b][j] / bc1) / ((v_ow[b][j] / bc2).sqrt() + eps))
+                        .clamp(-1.98, 1.98);
+                }
+                let g = g_ob[b] * inv_b;
+                m_ob[b] = beta1 * m_ob[b] + (1.0 - beta1) * g;
+                v_ob[b] = beta2 * v_ob[b] + (1.0 - beta2) * g * g;
+                net.out_bias[b] = (net.out_bias[b]
+                    - lr * (m_ob[b] / bc1) / ((v_ob[b] / bc2).sqrt() + eps))
                     .clamp(-3.98, 3.98);
             }
-            let g = g_ob * inv_b;
-            m_ob = beta1 * m_ob + (1.0 - beta1) * g;
-            v_ob = beta2 * v_ob + (1.0 - beta2) * g * g;
-            net.out_bias =
-                (net.out_bias - lr * (m_ob / bc1) / ((v_ob / bc2).sqrt() + eps)).clamp(-3.98, 3.98);
         }
 
         let train_mse = (epoch_sq / indices.len() as f64) as f32;

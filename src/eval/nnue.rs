@@ -25,14 +25,30 @@ pub const INPUT_FEATURES: usize = 768;
 /// Hidden layer width per perspective (power-of-two for NEON/AVX2 auto-vectorization).
 pub const HIDDEN_SIZE: usize = 256;
 
+/// Number of material-count output buckets (`0` = deep endgame 2..=5 pieces .. `7` = opening 30..=32).
+pub const OUTPUT_BUCKETS: usize = 8;
+
 /// Activation quantization factor (`QA`) and output weight quantization (`QB`).
 pub const QA: i32 = 255;
 pub const QB: i32 = 64;
 pub const EVAL_SCALE: i32 = 400;
 
-/// Binary file header magic and version.
+/// Binary file header magic and versions (`v1` = single output head, `v2` = 8 output buckets).
 const MAGIC: &[u8; 4] = b"CNUE";
-const FORMAT_VERSION: u16 = 1;
+const FORMAT_VERSION_V1: u16 = 1;
+const FORMAT_VERSION: u16 = 2;
+
+/// Maps total piece count (`2..=32`) into one of `OUTPUT_BUCKETS` material-phase buckets.
+#[inline]
+#[must_use]
+pub const fn output_bucket(piece_count: u32) -> usize {
+    let idx = (piece_count.saturating_sub(2) / 4) as usize;
+    if idx < OUTPUT_BUCKETS {
+        idx
+    } else {
+        OUTPUT_BUCKETS - 1
+    }
+}
 
 /// Embedded self-play-trained default `(768 -> 256)x2 -> 1` SCReLU network (`CNUE` v1).
 const DEFAULT_CNUE_BYTES: &[u8] = include_bytes!("nnue_default.cnue");
@@ -61,18 +77,18 @@ pub const fn feature_indices(color: Color, piece: Piece, sq: Square) -> (usize, 
     (w_idx, b_idx)
 }
 
-/// Quantized NNUE weights (`(768 -> HIDDEN_SIZE)x2 -> 1`), 64-byte aligned for SIMD loads.
+/// Quantized NNUE weights (`(768 -> HIDDEN_SIZE)x2 -> OUTPUT_BUCKETS`), 64-byte aligned for SIMD.
 #[repr(align(64))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NnueNetwork {
-    /// Output weights `[2 * HIDDEN_SIZE]` (`[0..HL]` = side-to-move, `[HL..2*HL]` = opponent).
-    pub out_weights: [i16; HIDDEN_SIZE * 2],
+    /// Output weights `[OUTPUT_BUCKETS][2 * HIDDEN_SIZE]` (`[0..HL]` = stm, `[HL..2*HL]` = nstm).
+    pub out_weights: [[i16; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS],
     /// Feature transformer bias `[HIDDEN_SIZE]`.
     pub ft_bias: [i16; HIDDEN_SIZE],
     /// Feature transformer weights `[INPUT_FEATURES][HIDDEN_SIZE]`.
     pub ft_weights: Vec<[i16; HIDDEN_SIZE]>,
-    /// Output bias.
-    pub out_bias: i16,
+    /// Output biases `[OUTPUT_BUCKETS]`.
+    pub out_bias: [i16; OUTPUT_BUCKETS],
     /// True when every output weight satisfies `|w| <= 127`, guaranteeing `c * w` fits in `i16`
     /// (`255 * 127 = 32,385 < i16::MAX`) and a 256-wide SCReLU dot product fits in `i32`
     /// (`256 * 255^2 * 127 = 2,114,092,800 < i32::MAX`) for portable NEON/AVX2 auto-vectorization.
@@ -92,10 +108,13 @@ impl NnueNetwork {
     pub fn from_parts(
         ft_weights: Vec<[i16; HIDDEN_SIZE]>,
         ft_bias: [i16; HIDDEN_SIZE],
-        out_weights: [i16; HIDDEN_SIZE * 2],
-        out_bias: i16,
+        out_weights: [[i16; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS],
+        out_bias: [i16; OUTPUT_BUCKETS],
     ) -> Self {
-        let fast_screlu = out_weights.iter().all(|&w| (-127..=127).contains(&w));
+        let fast_screlu = out_weights
+            .iter()
+            .flatten()
+            .all(|&w| (-127..=127).contains(&w));
         Self {
             out_weights,
             ft_bias,
@@ -111,19 +130,19 @@ impl NnueNetwork {
     pub fn from_pesto_distilled() -> Self {
         let mut ft_weights = vec![[0i16; HIDDEN_SIZE]; INPUT_FEATURES];
         let mut ft_bias = [0i16; HIDDEN_SIZE];
-        let mut out_weights = [0i16; HIDDEN_SIZE * 2];
+        let mut single_out = [0i16; HIDDEN_SIZE * 2];
 
         // Channels 0..8 encode positive perspective score, channels 8..16 encode negative score
         // around a centered bias so SCReLU remains strictly monotonic across typical centipawns.
         let center_bias: i16 = 128;
         ft_bias[..16].fill(center_bias);
         for c in 0..8 {
-            out_weights[c] = 8;
-            out_weights[HIDDEN_SIZE + c] = -8;
+            single_out[c] = 8;
+            single_out[HIDDEN_SIZE + c] = -8;
         }
         for c in 8..16 {
-            out_weights[c] = -8;
-            out_weights[HIDDEN_SIZE + c] = 8;
+            single_out[c] = -8;
+            single_out[HIDDEN_SIZE + c] = 8;
         }
 
         // Populate feature weights symmetrically for White and Black relative pieces.
@@ -150,18 +169,28 @@ impl NnueNetwork {
             }
         }
 
-        Self::from_parts(ft_weights, ft_bias, out_weights, 0)
+        Self::from_parts(
+            ft_weights,
+            ft_bias,
+            [single_out; OUTPUT_BUCKETS],
+            [0; OUTPUT_BUCKETS],
+        )
     }
 
-    /// Serializes network weights into the portable `CNUE` binary format.
+    /// Serializes network weights into the portable `CNUE` v2 binary format (8 output buckets).
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let total =
-            4 + 2 + 2 + (INPUT_FEATURES * HIDDEN_SIZE + HIDDEN_SIZE + HIDDEN_SIZE * 2 + 1) * 2;
+        let total = 4
+            + 2
+            + 2
+            + 2
+            + (INPUT_FEATURES * HIDDEN_SIZE + HIDDEN_SIZE + OUTPUT_BUCKETS * (HIDDEN_SIZE * 2 + 1))
+                * 2;
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&(HIDDEN_SIZE as u16).to_le_bytes());
+        out.extend_from_slice(&(OUTPUT_BUCKETS as u16).to_le_bytes());
         for row in &self.ft_weights {
             for &w in row {
                 out.extend_from_slice(&w.to_le_bytes());
@@ -170,20 +199,23 @@ impl NnueNetwork {
         for &b in &self.ft_bias {
             out.extend_from_slice(&b.to_le_bytes());
         }
-        for &w in &self.out_weights {
-            out.extend_from_slice(&w.to_le_bytes());
+        for bucket in &self.out_weights {
+            for &w in bucket {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
         }
-        out.extend_from_slice(&self.out_bias.to_le_bytes());
+        for &b in &self.out_bias {
+            out.extend_from_slice(&b.to_le_bytes());
+        }
         out
     }
 
-    /// Deserializes network weights from the `CNUE` binary format.
+    /// Deserializes network weights from either `CNUE` v2 (8 output buckets) or legacy `CNUE` v1
+    /// (single output head broadcast across all 8 buckets).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ChessError> {
-        let expected_len =
-            4 + 2 + 2 + (INPUT_FEATURES * HIDDEN_SIZE + HIDDEN_SIZE + HIDDEN_SIZE * 2 + 1) * 2;
-        if bytes.len() != expected_len {
+        if bytes.len() < 8 {
             return Err(ChessError::InvalidUci(format!(
-                "invalid NNUE file size: expected {expected_len}, got {}",
+                "invalid NNUE file size: {} bytes is too short",
                 bytes.len()
             )));
         }
@@ -191,11 +223,6 @@ impl NnueNetwork {
             return Err(ChessError::InvalidUci("invalid NNUE magic header".into()));
         }
         let ver = u16::from_le_bytes([bytes[4], bytes[5]]);
-        if ver != FORMAT_VERSION {
-            return Err(ChessError::InvalidUci(format!(
-                "unsupported NNUE version {ver}"
-            )));
-        }
         let hl = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
         if hl != HIDDEN_SIZE {
             return Err(ChessError::InvalidUci(format!(
@@ -203,7 +230,37 @@ impl NnueNetwork {
             )));
         }
 
-        let mut cursor = 8usize;
+        let (buckets, header_len) = match ver {
+            FORMAT_VERSION_V1 => (1usize, 8usize),
+            FORMAT_VERSION => {
+                if bytes.len() < 10 {
+                    return Err(ChessError::InvalidUci("truncated CNUE v2 header".into()));
+                }
+                let b = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+                if b != OUTPUT_BUCKETS {
+                    return Err(ChessError::InvalidUci(format!(
+                        "NNUE bucket count mismatch: expected {OUTPUT_BUCKETS}, got {b}"
+                    )));
+                }
+                (b, 10usize)
+            }
+            _ => {
+                return Err(ChessError::InvalidUci(format!(
+                    "unsupported NNUE version {ver}"
+                )));
+            }
+        };
+
+        let expected_len = header_len
+            + (INPUT_FEATURES * HIDDEN_SIZE + HIDDEN_SIZE + buckets * (HIDDEN_SIZE * 2 + 1)) * 2;
+        if bytes.len() != expected_len {
+            return Err(ChessError::InvalidUci(format!(
+                "invalid NNUE file size: expected {expected_len}, got {}",
+                bytes.len()
+            )));
+        }
+
+        let mut cursor = header_len;
         let mut next_i16 = || {
             let v = i16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]);
             cursor += 2;
@@ -220,13 +277,32 @@ impl NnueNetwork {
         for b in &mut ft_bias {
             *b = next_i16();
         }
-        let mut out_weights = [0i16; HIDDEN_SIZE * 2];
-        for w in &mut out_weights {
-            *w = next_i16();
-        }
-        let out_bias = next_i16();
 
-        Ok(Self::from_parts(ft_weights, ft_bias, out_weights, out_bias))
+        if buckets == 1 {
+            let mut single_w = [0i16; HIDDEN_SIZE * 2];
+            for w in &mut single_w {
+                *w = next_i16();
+            }
+            let single_b = next_i16();
+            Ok(Self::from_parts(
+                ft_weights,
+                ft_bias,
+                [single_w; OUTPUT_BUCKETS],
+                [single_b; OUTPUT_BUCKETS],
+            ))
+        } else {
+            let mut out_weights = [[0i16; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS];
+            for bucket in &mut out_weights {
+                for w in bucket.iter_mut() {
+                    *w = next_i16();
+                }
+            }
+            let mut out_bias = [0i16; OUTPUT_BUCKETS];
+            for b in &mut out_bias {
+                *b = next_i16();
+            }
+            Ok(Self::from_parts(ft_weights, ft_bias, out_weights, out_bias))
+        }
     }
 
     /// Loads network weights from disk.
@@ -619,25 +695,33 @@ impl Accumulator {
         }
     }
 
-    /// Evaluates the SCReLU output head from `side_to_move`'s perspective (centipawns).
+    /// Evaluates the SCReLU output head for material `bucket` (`0..OUTPUT_BUCKETS`) from
+    /// `side_to_move`'s perspective (centipawns).
     #[must_use]
-    pub fn evaluate(&self, side: Color, net: &NnueNetwork) -> i32 {
+    pub fn evaluate_bucket(&self, side: Color, bucket: usize, net: &NnueNetwork) -> i32 {
         let (stm, nstm) = match side {
             Color::White => (&self.white, &self.black),
             Color::Black => (&self.black, &self.white),
         };
+        let b = bucket.min(OUTPUT_BUCKETS - 1);
+        let ow = &net.out_weights[b];
 
         let acc_sum: i64 = if net.fast_screlu {
-            let s1 = screlu_dot_i16(stm, &net.out_weights[..HIDDEN_SIZE]);
-            let s2 = screlu_dot_i16(nstm, &net.out_weights[HIDDEN_SIZE..]);
+            let s1 = screlu_dot_i16(stm, &ow[..HIDDEN_SIZE]);
+            let s2 = screlu_dot_i16(nstm, &ow[HIDDEN_SIZE..]);
             i64::from(s1) + i64::from(s2)
         } else {
-            screlu_dot_i64(stm, &net.out_weights[..HIDDEN_SIZE])
-                + screlu_dot_i64(nstm, &net.out_weights[HIDDEN_SIZE..])
+            screlu_dot_i64(stm, &ow[..HIDDEN_SIZE]) + screlu_dot_i64(nstm, &ow[HIDDEN_SIZE..])
         };
 
-        let scaled = acc_sum / i64::from(QA) + i64::from(net.out_bias) * i64::from(QA);
+        let scaled = acc_sum / i64::from(QA) + i64::from(net.out_bias[b]) * i64::from(QA);
         ((scaled * i64::from(EVAL_SCALE)) / (i64::from(QA) * i64::from(QB))) as i32
+    }
+
+    /// Evaluates the SCReLU output head using bucket `0` (convenience wrapper).
+    #[must_use]
+    pub fn evaluate(&self, side: Color, net: &NnueNetwork) -> i32 {
+        self.evaluate_bucket(side, 0, net)
     }
 }
 
@@ -670,8 +754,9 @@ impl Evaluator for NnueEvaluator {
     #[inline]
     fn evaluate(&self, pos: &Position) -> i32 {
         let acc = Accumulator::refresh(pos, &self.network);
+        let bucket = output_bucket(pos.occupied().count());
         apply_fifty_move_decay(
-            acc.evaluate(pos.side_to_move(), &self.network),
+            acc.evaluate_bucket(pos.side_to_move(), bucket, &self.network),
             pos.halfmove_clock(),
         )
     }
@@ -693,7 +778,9 @@ mod tests {
         let decoded = NnueNetwork::from_bytes(&bytes).expect("valid CNUE bytes");
         assert_eq!(net, decoded);
 
-        assert!(NnueNetwork::from_bytes(&bytes[..10]).is_err());
+        assert!(NnueNetwork::from_bytes(&bytes[..6]).is_err());
+        assert!(NnueNetwork::from_bytes(&bytes[..9]).is_err());
+        assert!(NnueNetwork::from_bytes(&bytes[..12]).is_err());
         let mut bad_magic = bytes.clone();
         bad_magic[0] = b'X';
         assert!(NnueNetwork::from_bytes(&bad_magic).is_err());
@@ -705,6 +792,32 @@ mod tests {
         let mut bad_hl = bytes.clone();
         bad_hl[6] = 16;
         assert!(NnueNetwork::from_bytes(&bad_hl).is_err());
+
+        let mut bad_buckets = bytes.clone();
+        bad_buckets[8] = 3;
+        assert!(NnueNetwork::from_bytes(&bad_buckets).is_err());
+
+        assert_eq!(output_bucket(2), 0);
+        assert_eq!(output_bucket(5), 0);
+        assert_eq!(output_bucket(6), 1);
+        assert_eq!(output_bucket(32), OUTPUT_BUCKETS - 1);
+        assert_eq!(output_bucket(40), OUTPUT_BUCKETS - 1);
+
+        // Verify backward-compatible loading of legacy CNUE v1 (single output head).
+        let mut v1 = Vec::with_capacity(
+            8 + (INPUT_FEATURES * HIDDEN_SIZE + HIDDEN_SIZE + HIDDEN_SIZE * 2 + 1) * 2,
+        );
+        v1.extend_from_slice(MAGIC);
+        v1.extend_from_slice(&FORMAT_VERSION_V1.to_le_bytes());
+        v1.extend_from_slice(&(HIDDEN_SIZE as u16).to_le_bytes());
+        v1.extend_from_slice(&bytes[10..10 + (INPUT_FEATURES * HIDDEN_SIZE + HIDDEN_SIZE) * 2]);
+        for &w in &net.out_weights[0] {
+            v1.extend_from_slice(&w.to_le_bytes());
+        }
+        v1.extend_from_slice(&net.out_bias[0].to_le_bytes());
+        let decoded_v1 = NnueNetwork::from_bytes(&v1).expect("legacy CNUE v1 should load");
+        assert_eq!(decoded_v1.out_weights[0], decoded_v1.out_weights[7]);
+        assert_eq!(decoded_v1.out_bias[0], decoded_v1.out_bias[7]);
 
         assert!(NnueEvaluator::from_file(Path::new("/nonexistent/model.cnue")).is_err());
 
@@ -752,12 +865,15 @@ mod tests {
         .unwrap();
         let acc = Accumulator::refresh(&pos, &net);
         assert_eq!(
-            i64::from(screlu_dot_i16(&acc.white, &net.out_weights[..HIDDEN_SIZE])),
-            screlu_dot_i64(&acc.white, &net.out_weights[..HIDDEN_SIZE])
+            i64::from(screlu_dot_i16(
+                &acc.white,
+                &net.out_weights[0][..HIDDEN_SIZE]
+            )),
+            screlu_dot_i64(&acc.white, &net.out_weights[0][..HIDDEN_SIZE])
         );
 
         let mut wide = net.clone();
-        wide.out_weights[0] = 200;
+        wide.out_weights[0][0] = 200;
         let wide = NnueNetwork::from_parts(
             wide.ft_weights,
             wide.ft_bias,

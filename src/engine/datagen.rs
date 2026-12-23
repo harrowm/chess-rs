@@ -14,7 +14,8 @@ use std::thread;
 use crate::board::Position;
 use crate::board::moves::MoveList;
 use crate::board::types::Color;
-use crate::eval::hce::HceEvaluator;
+use crate::eval::Evaluator;
+use crate::eval::nnue::NnueEvaluator;
 use crate::search::history::HistoryTables;
 use crate::search::tt::TranspositionTable;
 use crate::search::{MATE_BOUND, SearchConfig, SearchLimits, Searcher};
@@ -107,8 +108,8 @@ impl SplitMix64 {
 }
 
 /// Plays a single randomized self-play game from `startpos` and returns its filtered quiet samples.
-fn play_datagen_game(
-    eval: &HceEvaluator,
+fn play_datagen_game<E: Evaluator>(
+    eval: &E,
     tt: &TranspositionTable,
     heuristics: &mut Option<HistoryTables>,
     rng: &mut SplitMix64,
@@ -147,10 +148,10 @@ fn play_datagen_game(
 }
 
 /// Continues a self-play game from `pos`, returning filtered quiet samples labeled with the outcome.
-fn play_datagen_from_position(
+fn play_datagen_from_position<E: Evaluator>(
     mut pos: Position,
     mut history: Vec<u64>,
-    eval: &HceEvaluator,
+    eval: &E,
     tt: &TranspositionTable,
     heuristics: &mut Option<HistoryTables>,
     nodes_per_move: u64,
@@ -269,18 +270,20 @@ pub fn generate_dataset_to_file(config: &DatagenConfig, output: &Path) -> io::Re
     let samples_written = AtomicUsize::new(0);
     let num_threads = config.threads.max(1);
 
+    let eval = NnueEvaluator::default();
+
     thread::scope(|scope| {
         for tid in 0..num_threads {
             let next_game = &next_game;
             let games_done = &games_done;
             let samples_written = &samples_written;
             let writer = &writer;
+            let eval = &eval;
             let seed = config
                 .seed
                 .wrapping_add((tid as u64).wrapping_mul(0xD1B5_4A32_D192_ED03));
 
             scope.spawn(move || {
-                let eval = HceEvaluator::default();
                 let tt = TranspositionTable::with_mb(4);
                 let mut heuristics = Some(HistoryTables::new());
                 let mut rng = SplitMix64::new(seed);
@@ -291,7 +294,7 @@ pub fn generate_dataset_to_file(config: &DatagenConfig, output: &Path) -> io::Re
                         break;
                     }
                     let samples = play_datagen_game(
-                        &eval,
+                        eval,
                         &tt,
                         &mut heuristics,
                         &mut rng,
@@ -371,7 +374,7 @@ mod tests {
     fn datagen_handles_terminal_and_adjudicated_positions() {
         let def = DatagenConfig::default();
         assert_eq!(def.games, 1000);
-        let eval = HceEvaluator::default();
+        let eval = NnueEvaluator::default();
         let tt = TranspositionTable::with_mb(1);
         let mut h = Some(HistoryTables::new());
 
