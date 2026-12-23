@@ -226,6 +226,7 @@ pub struct Searcher<'a, E: Evaluator> {
     stop: Arc<AtomicBool>,
     external_stop: Option<Arc<AtomicBool>>,
     start_depth: u8,
+    thread_id: usize,
     is_helper: bool,
     nodes: u64,
     aborted: bool,
@@ -300,6 +301,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             stop,
             external_stop: None,
             start_depth: 1,
+            thread_id: 0,
             is_helper: false,
             nodes: 0,
             aborted: false,
@@ -345,9 +347,15 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 .is_some_and(|f| f.load(Ordering::Relaxed))
     }
 
-    /// Marks this searcher as a Lazy SMP helper (skips bumping shared TT generation).
+    /// Marks this searcher as a Lazy SMP helper with its 1-based worker ID (skips bumping
+    /// shared TT generation and enables Stockfish-style depth-skip and aspiration diversity).
     pub fn set_helper(&mut self, is_helper: bool) {
         self.is_helper = is_helper;
+    }
+
+    /// Assigns the worker thread index (`0` = main thread, `1..` = Lazy SMP helpers).
+    pub fn set_thread_id(&mut self, tid: usize) {
+        self.thread_id = tid;
     }
 
     /// Runs iterative deepening with aspiration windows from `pos` under `limits`.
@@ -404,6 +412,16 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         for depth in first_depth..=max_depth {
             if depth > first_depth && self.is_stopped() {
                 break;
+            }
+            // Stockfish-style Lazy SMP helper depth-skip diversity: spread helper workers
+            // across complementary depths so they populate distinct TT subtrees.
+            if self.thread_id > 0 && depth >= 4 && depth < max_depth {
+                const SKIP_SIZE: [usize; 8] = [1, 1, 2, 2, 2, 2, 3, 3];
+                const SKIP_PHASE: [usize; 8] = [0, 1, 0, 1, 2, 3, 0, 1];
+                let idx = (self.thread_id - 1) & 7;
+                if ((usize::from(depth) + SKIP_PHASE[idx]) / SKIP_SIZE[idx]).is_multiple_of(2) {
+                    continue;
+                }
             }
 
             let score = if self.config.use_aspiration && depth >= 4 && best_score.abs() < MATE_BOUND
@@ -475,7 +493,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
     }
 
     fn aspiration_search(&mut self, pos: &mut Position, depth: u8, prev_score: i32) -> i32 {
-        let mut delta = 25i32;
+        let mut delta = 25i32 + ((self.thread_id % 3) as i32) * 10;
         let mut alpha = (prev_score - delta).max(-INFINITY);
         let mut beta = (prev_score + delta).min(INFINITY);
 

@@ -108,6 +108,7 @@ where
                 let mut worker = Searcher::with_config(eval, tt, config, h_stop, game_history);
                 worker.set_external_stop(ext_stop);
                 worker.set_start_depth(start_depth);
+                worker.set_thread_id(tid);
                 worker.set_helper(true);
                 let res = worker.search(&mut worker_pos, helper_limits, |_| {});
                 h_nodes.fetch_add(res.nodes, Ordering::Relaxed);

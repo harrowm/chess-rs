@@ -29,15 +29,17 @@ All single-threaded `bench` numbers are measured with `Threads = 1` in `--releas
 | Stage 2 | Multi-threaded `datagen` (1,740 samples/s) + parallel `tune` CLI (`286k` samples, 18s/run) | 1,339,115 (d10) | 2.37M | 47-param scalar Texel on frozen PeSTO PSTs tested ~2785–2806 vs SF 19; kept proven ~2865 defaults (D16) |
 | Stage 2A | Joint 818-param L2-regularized Adam Texel tune (PST + HCE jointly on 16k decorrelated games / 185k samples) | 1,169,695 (d10, -12.7%) | 2.16M | **+35 Elo H2H** vs. Stage 1C (`+13=18-9`); **~2900 SF 19 `UCI_Elo`** (`2800: 57.5%`, `2950: 45.0%`, `3100: 25.0%`) |
 | Stage 3 | Embedded `(768->256)x2->1` SCReLU NNUE (`nnue_default.cnue`, 385 KB) + zero-alloc per-ply incremental accumulators + pure-Rust AdamW trainer (1.58M quiet samples, 40 epochs, `blend=0.70`) | 1,083,783 (d10, -7.4%) | 2.57M *(2.81M d11)* | **+64.5 Elo H2H** vs. Stage 2A HCE (`+54=34-32`, 120g); **+29–34% NPS** via portable `i16->i32` auto-vectorized SCReLU (`smlal`) + single-pass fused accumulator updates |
+| Stage 3+ | Lazy deferred NNUE accumulator updates + QSearch TT eval reuse + Stockfish-style Lazy SMP helper depth-skip & aspiration diversity | 1,083,783 (d10) / 1,898,225 (d11) | **2.82M** (d11, 1T) / Kiwipete d18 in 626ms (4T) | **+161 Elo** 4-CPU vs 1-CPU H2H (`+17=9-4`, 30g); **~3020–3050 SF 19 `UCI_Elo` (4-CPU)**: `2950: 53.1%`, `3100: 37.5%`, `3190: 37.5%` |
 
-## Stockfish 19 `UCI_Elo` Gauntlet (Single-Threaded, 64 MB Hash, No Book, `3s + 0.04s`)
+## Stockfish 19 `UCI_Elo` Gauntlet (64–128 MB Hash, No Book, `3s + 0.04s`)
 
-| Build | vs. SF 2600 | vs. SF 2800 | vs. SF 2950 | vs. SF 3100 | Estimated Elo |
-|---|---|---|---|---|---|
-| Baseline (`108b814`) | `+9 =0 -3` (75.0%, ~2791) | `+5 =0 -7` (41.7%, ~2742) | `+1 =2 -9` (16.7%, ~2670) | — | **~2720–2750** |
-| Endgame conversion (`75eb034`, 60g) | `+15 =0 -5` (75.0%, ~2791) | `+8 =3 -9` (47.5%, ~2783) | `+4 =5 -11` (32.5%, ~2823) | — | **~2795–2800** |
-| Stage 1A search (`c134318`, 40g) | — | `+11 =4 -5` (65.0%, ~2908) | `+4 =5 -11` (32.5%, ~2823) | — | **~2860–2870** |
-| Stage 1B search (`fb310ad`, 40g) | — | `+7 =6 -7` (50.0%, ~2800) | `+3 =6 -11` (30.0%, ~2803) | — | **~2800–2870** |
-| Stage 1C Phase 1 complete (`f985026`, 60g) | — | `+10 =3 -7` (57.5%, ~2853) | `+6 =4 -10` (40.0%, ~2880) | `+2 =4 -14` (20.0%, ~2859) | **~2865** |
-| Stage 2A Joint 818-param Adam Texel HCE (60g) | — | `+8 =7 -5` (57.5%, ~2853) | `+8 =2 -10` (45.0%, ~2915) | `+4 =2 -14` (25.0%, ~2909) | **~2900** |
-| **Stage 3 Embedded `(768->256)x2->1` NNUE v1.1 (60g / 120g)** | — | **`+8 =5 -7` (52.5%) / `+13 =11 -16` (46.3%)** | **`+7 =6 -7` (50.0%) / `+13 =10 -17` (45.0%)** | **`+2 =5 -13` (22.5%) / `+3 =10 -27` (20.0%)** | **~2900–2950** *(+64.5 H2H vs Stage 2A HCE)* |
+| Build | Threads | vs. SF 2800 | vs. SF 2950 | vs. SF 3100 | vs. SF 3190 | Estimated Elo |
+|---|---:|---|---|---|---|---|
+| Baseline (`108b814`) | 1T | `+5 =0 -7` (41.7%) | `+1 =2 -9` (16.7%) | — | — | **~2720–2750** |
+| Endgame conversion (`75eb034`, 60g) | 1T | `+8 =3 -9` (47.5%) | `+4 =5 -11` (32.5%) | — | — | **~2795–2800** |
+| Stage 1A search (`c134318`, 40g) | 1T | `+11 =4 -5` (65.0%) | `+4 =5 -11` (32.5%) | — | — | **~2860–2870** |
+| Stage 1B search (`fb310ad`, 40g) | 1T | `+7 =6 -7` (50.0%) | `+3 =6 -11` (30.0%) | — | — | **~2800–2870** |
+| Stage 1C Phase 1 complete (`f985026`, 60g) | 1T | `+10 =3 -7` (57.5%) | `+6 =4 -10` (40.0%) | `+2 =4 -14` (20.0%) | — | **~2865** |
+| Stage 2A Joint 818-param Adam Texel HCE (60g) | 1T | `+8 =7 -5` (57.5%) | `+8 =2 -10` (45.0%) | `+4 =2 -14` (25.0%) | — | **~2900** |
+| Stage 3 Embedded `(768->256)x2->1` NNUE v1.1 (120g) | 1T | `+13 =11 -16` (46.3%) | `+13 =10 -17` (45.0%) | `+3 =10 -27` (20.0%) | — | **~2900–2950** *(+64.5 H2H vs HCE)* |
+| **Stage 3+ Lazy NNUE + Tuned Lazy SMP (48g)** | **4T** | — | **`+5 =7 -4` (53.1%, ~2972)** | **`+4 =4 -8` (37.5%, ~3011)** | **`+3 =6 -7` (37.5%, ~3101)** | **~3020–3050** *(+161 H2H vs 1T)* |
