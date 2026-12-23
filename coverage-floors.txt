@@ -27,3 +27,4 @@ src/engine/time.rs     97
 src/eval/pawn_table.rs 99
 src/eval/hce.rs        99
 src/eval/texel.rs      95
+src/search/smp.rs      96

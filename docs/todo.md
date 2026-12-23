@@ -9,6 +9,6 @@ Track active milestone progress against `plan.md`:
 - [x] **M4:** Pruning & extensions (check ext, RFP, NMP, IIR, LMR, futility, razoring, LMP) + SPRT
 - [x] **M5:** Time management, stop responsiveness, draw edge cases, 500-game fast-TC stress test
 - [x] **M6:** Tapered HCE (pawn hash, mobility, king safety, outposts, scaling) + Texel tuning
-- [ ] **M7:** Lazy SMP multi-threaded search + concurrency stress tests
+- [x] **M7:** Lazy SMP multi-threaded search + concurrency stress tests
 - [ ] **M8:** Quantized NNUE evaluator + Syzygy tablebase probing interface
 - [ ] **M9:** Mutation testing sweep, profiling, release packaging

@@ -30,3 +30,8 @@ Numbered log of design decisions and their rationale.
   that give check; never apply IIR while in check (so check extensions are never cancelled); limit
   Razoring to depth 1. Prevents horizon blindness on queen sacrifices and quiet checkmates while
   achieving >20x node reduction at depth 6.
+- **D9 — Lazy SMP TT generation & coverage scaling (M7):** Only the main thread increments the
+  shared TT generation counter (`tt.new_search()`) so Lazy SMP helper threads share a single
+  generation without invalidating each other's entries. Multi-core wall-clock NPS scaling is
+  asserted under `#[cfg(not(coverage))]` because `cargo-llvm-cov` global profile counters cause
+  cross-thread cache-line contention.

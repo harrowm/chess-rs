@@ -19,3 +19,4 @@ All single-threaded `bench` numbers are measured with `Threads = 1` in `--releas
 | M4 | Check Ext + RFP + Razoring + NMP + IIR + LMR + LMP + Futility + SEE Pruning (d5/d6/d8) | 50,940 / 98,096 / 353,473 | 0.9M* | **21.8x** d6 reduction vs. M3; beats M3 in equal-node match |
 | M5 | Adaptive `TimeManager` + 50-move mate precedence + 2/3-fold repetition (d8) | 337,733 | 1.74M | Zero flags across ultrabullet clock stress suite; <25ms `stop` |
 | M6 | Full Tapered HCE (`PawnTable` + mobility + king safety + outposts + OCB scaling) + Texel tuner (d8) | 375,321 | 1.72M | 100% symmetric; beats PeSTO in equal-node match |
+| M7 | Lazy SMP multi-threaded search (`Threads = 1..64`, lockless shared TT) | Kiwipete d12 (1T, 151ms) -> d13 (4T, 75ms) | ~4.0M+ (1T) | Verified 4T scaling & concurrency safety |

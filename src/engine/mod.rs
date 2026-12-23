@@ -11,8 +11,9 @@ use crate::ChessError;
 use crate::board::Position;
 use crate::board::moves::Move;
 use crate::eval::hce::HceEvaluator;
+use crate::search::smp::search_smp;
 use crate::search::tt::TranspositionTable;
-use crate::search::{IterationInfo, SearchConfig, SearchLimits, SearchResult, Searcher};
+use crate::search::{IterationInfo, SearchConfig, SearchLimits, SearchResult};
 
 /// Stateful chess engine combining current `Position`, repetition history, TT, and search control.
 #[derive(Debug)]
@@ -112,14 +113,17 @@ impl Engine {
     {
         self.stop.store(false, Ordering::Relaxed);
         let eval = HceEvaluator::default();
-        let mut searcher = Searcher::with_config(
+        search_smp(
+            &mut self.pos,
             &eval,
             &self.tt,
             self.config,
             Arc::clone(&self.stop),
             &self.history,
-        );
-        searcher.search(&mut self.pos, limits, on_info)
+            limits,
+            self.threads,
+            on_info,
+        )
     }
 
     /// Applies a legal move directly to the engine's board and history.

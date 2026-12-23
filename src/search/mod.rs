@@ -5,6 +5,7 @@ pub mod history;
 pub mod ordering;
 pub mod params;
 pub mod see;
+pub mod smp;
 pub mod tt;
 
 use std::sync::Arc;
@@ -212,6 +213,9 @@ pub struct Searcher<'a, E: Evaluator> {
     tt: &'a TranspositionTable,
     config: SearchConfig,
     stop: Arc<AtomicBool>,
+    external_stop: Option<Arc<AtomicBool>>,
+    start_depth: u8,
+    is_helper: bool,
     nodes: u64,
     aborted: bool,
     start_time: Instant,
@@ -249,6 +253,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             tt,
             config,
             stop,
+            external_stop: None,
+            start_depth: 1,
+            is_helper: false,
             nodes: 0,
             aborted: false,
             start_time: Instant::now(),
@@ -259,6 +266,30 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             static_evals: [0; MAX_PLY],
             pv: PvTable::new(),
         }
+    }
+
+    /// Attaches a secondary cooperative stop flag (used by Lazy SMP helpers).
+    pub fn set_external_stop(&mut self, flag: Arc<AtomicBool>) {
+        self.external_stop = Some(flag);
+    }
+
+    /// Sets the starting iterative-deepening depth (used by Lazy SMP helpers for diversity).
+    pub fn set_start_depth(&mut self, depth: u8) {
+        self.start_depth = depth.max(1);
+    }
+
+    #[inline]
+    fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+            || self
+                .external_stop
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Relaxed))
+    }
+
+    /// Marks this searcher as a Lazy SMP helper (skips bumping shared TT generation).
+    pub fn set_helper(&mut self, is_helper: bool) {
+        self.is_helper = is_helper;
     }
 
     /// Runs iterative deepening with aspiration windows from `pos` under `limits`.
@@ -276,7 +307,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         self.start_time = Instant::now();
         self.limits = limits;
         self.heuristics.age();
-        if self.config.use_tt {
+        if self.config.use_tt && !self.is_helper {
             self.tt.new_search();
         }
 
@@ -304,8 +335,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         let mut completed_depth = 0u8;
         let mut best_pv = vec![best_move];
 
-        for depth in 1..=max_depth {
-            if depth > 1 && self.stop.load(Ordering::Relaxed) {
+        let first_depth = self.start_depth.min(max_depth);
+        for depth in first_depth..=max_depth {
+            if depth > first_depth && self.is_stopped() {
                 break;
             }
 
@@ -409,7 +441,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             return true;
         }
         if (self.nodes & STOP_CHECK_MASK) == 0 {
-            if self.stop.load(Ordering::Relaxed) {
+            if self.is_stopped() {
                 self.aborted = true;
                 return true;
             }
