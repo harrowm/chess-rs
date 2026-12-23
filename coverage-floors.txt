@@ -18,7 +18,7 @@ src/uci/options.rs      99
 src/uci/parser.rs       96
 src/uci/mod.rs          96
 src/search/tt.rs        94
-src/search/see.rs       96
+src/search/see.rs       97
 src/search/history.rs   99
 src/search/ordering.rs  99
 src/engine/sprt.rs      98
@@ -32,3 +32,4 @@ src/eval/nnue.rs        98
 src/engine/tablebase.rs 95
 src/engine/book.rs      96
 src/engine/polyglot.rs  97
+src/engine/datagen.rs   95

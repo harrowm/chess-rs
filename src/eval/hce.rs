@@ -81,6 +81,10 @@ pub struct HceWeights {
     pub isolated_pawn: Score,
     pub connected_pawn: Score,
     pub passed_pawn: [Score; 8],
+    pub passer_unblocked_eg: i16,
+    pub passer_connected: Score,
+    pub rook_behind_passer: Score,
+    pub enemy_rook_behind_passer: Score,
     pub knight_mobility: Score,
     pub bishop_mobility: Score,
     pub rook_mobility: Score,
@@ -112,6 +116,10 @@ impl Default for HceWeights {
                 Score::new(120, 185),
                 Score::ZERO,
             ],
+            passer_unblocked_eg: 12,
+            passer_connected: Score::new(8, 18),
+            rook_behind_passer: Score::new(10, 26),
+            enemy_rook_behind_passer: Score::new(-8, -22),
             knight_mobility: Score::new(4, 4),
             bishop_mobility: Score::new(5, 5),
             rook_mobility: Score::new(3, 4),
@@ -130,10 +138,10 @@ impl Default for HceWeights {
 }
 
 impl HceWeights {
-    /// Flattens key scalar weights into a vector for Texel tuning.
+    /// Flattens all tunable scalar weights into a vector for Texel tuning.
     #[must_use]
     pub fn to_vec(&self) -> Vec<i32> {
-        let mut v = Vec::with_capacity(32);
+        let mut v = Vec::with_capacity(48);
         let push_score = |v: &mut Vec<i32>, s: Score| {
             v.push(i32::from(s.mg()));
             v.push(i32::from(s.eg()));
@@ -144,6 +152,9 @@ impl HceWeights {
         for &p in &self.passed_pawn[1..=6] {
             push_score(&mut v, p);
         }
+        push_score(&mut v, self.passer_connected);
+        push_score(&mut v, self.rook_behind_passer);
+        push_score(&mut v, self.enemy_rook_behind_passer);
         push_score(&mut v, self.knight_mobility);
         push_score(&mut v, self.bishop_mobility);
         push_score(&mut v, self.rook_mobility);
@@ -153,6 +164,7 @@ impl HceWeights {
         push_score(&mut v, self.rook_semi_open_file);
         push_score(&mut v, self.rook_on_seventh);
         push_score(&mut v, self.knight_outpost);
+        v.push(i32::from(self.passer_unblocked_eg));
         v.push(i32::from(self.king_shield_close));
         v.push(i32::from(self.king_shield_far));
         v.push(i32::from(self.king_open_file_penalty));
@@ -177,6 +189,9 @@ impl HceWeights {
         for slot in &mut passed_pawn[1..=6] {
             *slot = next_score();
         }
+        let passer_connected = next_score();
+        let rook_behind_passer = next_score();
+        let enemy_rook_behind_passer = next_score();
         let knight_mobility = next_score();
         let bishop_mobility = next_score();
         let rook_mobility = next_score();
@@ -186,15 +201,20 @@ impl HceWeights {
         let rook_semi_open_file = next_score();
         let rook_on_seventh = next_score();
         let knight_outpost = next_score();
-        let king_shield_close = v[idx].clamp(-200, 200) as i16;
-        let king_shield_far = v[idx + 1].clamp(-200, 200) as i16;
-        let king_open_file_penalty = v[idx + 2].clamp(-200, 200) as i16;
-        let tempo = v[idx + 3].clamp(-100, 100);
+        let passer_unblocked_eg = v[idx].clamp(-100, 100) as i16;
+        let king_shield_close = v[idx + 1].clamp(-200, 200) as i16;
+        let king_shield_far = v[idx + 2].clamp(-200, 200) as i16;
+        let king_open_file_penalty = v[idx + 3].clamp(-200, 200) as i16;
+        let tempo = v[idx + 4].clamp(-100, 100);
         Self {
             doubled_pawn,
             isolated_pawn,
             connected_pawn,
             passed_pawn,
+            passer_unblocked_eg,
+            passer_connected,
+            rook_behind_passer,
+            enemy_rook_behind_passer,
             knight_mobility,
             bishop_mobility,
             rook_mobility,
@@ -387,25 +407,25 @@ impl HceEvaluator {
 
                 // Free / unblocked passed pawn bonus when the stop square is empty and safe.
                 if !occ.contains(stop_sq) && !their_pawn_attacks.contains(stop_sq) {
-                    eg_bonus += weight * 12;
+                    eg_bonus += weight * i32::from(self.weights.passer_unblocked_eg);
                 }
 
                 // Tarrasch's rule: friendly rook behind passer (+), enemy rook behind passer (-).
                 let rear = PAWN_MASKS.rear_file_span[us.index()][sq.index()];
                 if (our_rooks & rear).is_non_empty() {
-                    mg_bonus += 10;
-                    eg_bonus += 26;
+                    mg_bonus += i32::from(self.weights.rook_behind_passer.mg());
+                    eg_bonus += i32::from(self.weights.rook_behind_passer.eg());
                 }
                 if (their_rooks & rear).is_non_empty() {
-                    mg_bonus -= 8;
-                    eg_bonus -= 22;
+                    mg_bonus += i32::from(self.weights.enemy_rook_behind_passer.mg());
+                    eg_bonus += i32::from(self.weights.enemy_rook_behind_passer.eg());
                 }
 
                 // Connected or pawn-protected passed pawns are devastating in endgames.
                 let adj = PAWN_MASKS.adjacent_files[sq.file() as usize];
                 if our_pawn_attacks.contains(sq) || (passed_bb & adj).is_non_empty() {
-                    mg_bonus += 8;
-                    eg_bonus += 18 * weight;
+                    mg_bonus += i32::from(self.weights.passer_connected.mg());
+                    eg_bonus += i32::from(self.weights.passer_connected.eg()) * weight;
                 }
             }
         }

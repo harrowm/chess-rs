@@ -3,12 +3,17 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, BufReader};
+use std::path::Path;
 use std::time::Instant;
 
 use chess_rs::board::Position;
 use chess_rs::cli::{Cli, Command};
 use chess_rs::engine::bench::run_bench;
-use chess_rs::eval::hce::HceEvaluator;
+use chess_rs::engine::datagen::{DatagenConfig, generate_dataset_to_file};
+use chess_rs::eval::hce::{HceEvaluator, HceWeights};
+use chess_rs::eval::texel::{
+    load_dataset_file, mean_squared_error_par, optimize_k, tune_weights_par,
+};
 use chess_rs::uci::UciSession;
 use clap::Parser;
 
@@ -62,6 +67,73 @@ fn main() {
                 res.elapsed.as_secs_f64(),
                 res.nps()
             );
+        }
+        Some(Command::Datagen {
+            output,
+            games,
+            threads,
+            nodes,
+            random_plies,
+            seed,
+        }) => {
+            let start = Instant::now();
+            let cfg = DatagenConfig {
+                games,
+                threads,
+                nodes_per_move: nodes,
+                random_plies,
+                seed,
+            };
+            let stats = generate_dataset_to_file(&cfg, Path::new(&output)).unwrap_or_else(|e| {
+                eprintln!("datagen error: {e}");
+                std::process::exit(2);
+            });
+            let secs = start.elapsed().as_secs_f64().max(1e-9);
+            println!(
+                "Datagen complete: {} games, {} quiet samples in {:.2}s ({:.0} samples/s) -> {}",
+                stats.games_completed,
+                stats.samples_written,
+                secs,
+                stats.samples_written as f64 / secs,
+                output
+            );
+        }
+        Some(Command::Tune {
+            dataset,
+            epochs,
+            threads,
+            blend_pct,
+        }) => {
+            let start = Instant::now();
+            let blend = f64::from(blend_pct.min(100)) / 100.0;
+            let raw = load_dataset_file(Path::new(&dataset), 0.0, 1.0).unwrap_or_else(|e| {
+                eprintln!("tune load error: {e}");
+                std::process::exit(2);
+            });
+            let init = HceWeights::default();
+            let k = optimize_k(&raw[..raw.len().min(50_000)], &init);
+            let full = load_dataset_file(Path::new(&dataset), blend, k).unwrap_or_else(|e| {
+                eprintln!("tune load error: {e}");
+                std::process::exit(2);
+            });
+            let split = (full.len() * 85) / 100;
+            let (train, val) = full.split_at(split);
+            let train_before = mean_squared_error_par(train, &init, k, threads);
+            let val_before = mean_squared_error_par(val, &init, k, threads);
+            let (tuned, train_after) =
+                tune_weights_par(train, &init, k, epochs, &[8, 4, 2, 1], threads);
+            let val_after = mean_squared_error_par(val, &tuned, k, threads);
+            println!(
+                "Texel tune ({} train / {} val, K={:.4}, blend={:.2}) in {:.2}s:",
+                train.len(),
+                val.len(),
+                k,
+                blend,
+                start.elapsed().as_secs_f64()
+            );
+            println!("  Train MSE: {:.6} -> {:.6}", train_before, train_after);
+            println!("  Val   MSE: {:.6} -> {:.6}", val_before, val_after);
+            println!("Tuned weights:\n{:#?}", tuned);
         }
     }
 }

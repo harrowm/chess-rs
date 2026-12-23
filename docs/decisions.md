@@ -69,3 +69,11 @@ Numbered log of design decisions and their rationale.
   futility/ProbCut. Dropped NMP verification and sharper LMR after A/B testing showed -26 Elo.
   Stage 1C gained **+43.7 Elo H2H** over Stage 1B (`+16 =13 -11`) and converged tightly at
   **~2865 Stockfish 19 `UCI_Elo`** across 60 games (`2800: 57.5%`, `2950: 40.0%`, `3100: 20.0%`).
+- **D16 — Stage 2 Self-Play Datagen & Parallel Texel Infrastructure:** Added multi-threaded
+  `chess-rs datagen` (zero dependencies, ~1,740 quiet `FEN | score_cp | wdl` samples/sec on 8
+  cores — reusable for both Texel tuning and NNUE training) and parallel `chess-rs tune`. A/B
+  testing on 286,362 self-play samples showed that tuning only the 47 scalar HCE weights on top of
+  frozen PeSTO PSTs lowers MSE (-3.5% to -5.2%) yet regresses vs. Stockfish 19 (~2785–2806 vs.
+  ~2865) due to PeSTO PST / HCE feature overlap and eval-scale shift. Per Fishtest discipline,
+  kept the proven ~2865 Stage 1C weights as defaults until full joint PST+HCE Adam tuning or NNUE
+  training is run.

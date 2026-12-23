@@ -2,6 +2,7 @@
 
 pub mod bench;
 pub mod book;
+pub mod datagen;
 pub mod polyglot;
 pub mod sprt;
 pub mod tablebase;

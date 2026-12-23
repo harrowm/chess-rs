@@ -26,6 +26,7 @@ All single-threaded `bench` numbers are measured with `Threads = 1` in `--releas
 | Stage 1A | 1-ply & 2-ply Continuation History + Capture History Malus + Quiet SEE Pruning + TT-Adjusted Eval | 1,096,188 (d10, -7.4%) | 2.51M | **+35 Elo H2H** vs. `75eb034` (`+14=16-10`); **~2860–2870 SF 19 `UCI_Elo`** (`2800: +11=4-5`) |
 | Stage 1B | Per-line-capped Singular Extensions + Multi-Cut + ProbCut + History Leaf Pruning | 1,219,523 (d10) | 2.49M | **+44 Elo H2H** vs. Stage 1A (`+12=21-7`); SF 19: `2800: +7=6-7` (50%), `2950: +3=6-11` (30%) |
 | Stage 1C | Persistent `HistoryTables`/`HceEvaluator` + Pawn-Structure Correction History (`CorrHist`) | 1,339,115 (d10) | 2.37M | **+44 Elo H2H** vs. Stage 1B (`+16=13-11`); **~2865 SF 19 `UCI_Elo`** (`2800: 57.5%`, `2950: 40.0%`, `3100: 20.0%`) |
+| Stage 2 | Multi-threaded `datagen` (1,740 samples/s) + parallel `tune` CLI (`286k` samples, 18s/run) | 1,339,115 (d10) | 2.37M | 47-param scalar Texel on frozen PeSTO PSTs tested ~2785–2806 vs SF 19; kept proven ~2865 defaults (D16) |
 
 ## Stockfish 19 `UCI_Elo` Gauntlet (Single-Threaded HCE, 64 MB Hash, No Book, `3s + 0.04s`)
 
