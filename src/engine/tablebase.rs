@@ -123,8 +123,9 @@ mod tests {
         assert_eq!(tb.max_pieces(), 3);
         assert_eq!(tb.syzygy_path(), None);
         assert!(!tb.set_syzygy_path(Path::new("/nonexistent/syzygy")));
-        assert!(tb.set_syzygy_path(Path::new("/tmp")));
-        assert_eq!(tb.syzygy_path(), Some(Path::new("/tmp")));
+        let tmp = std::env::temp_dir();
+        assert!(tb.set_syzygy_path(&tmp));
+        assert_eq!(tb.syzygy_path(), Some(tmp.as_path()));
 
         let kvk = Position::from_fen("4k3/8/8/8/8/8/8/4K3 w - - 0 1").unwrap();
         assert_eq!(tb.probe_wdl(&kvk), Some(Wdl::Draw));
