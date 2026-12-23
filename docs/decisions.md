@@ -46,5 +46,7 @@ Numbered log of design decisions and their rationale.
   selection and silent `UCI_Chess960` handling. Downloaded `.bin` books stay git-ignored in
   `testdata/` via `scripts/fetch_book.sh`.
 - **D12 — Endgame conversion evaluation:** Add Tarrasch's rook-behind-passer, unblocked/connected
-  passed pawn bonuses, pawnless leading-side drawishness scaling, mop-up king-to-edge drive, and
-  50-move rule urgency decay (`halfmove_clock > 20`) to convert won rook/pawn endgames cleanly.
+  passed pawn bonuses, structural pawnless leading-side drawishness scaling (`npm_lead < 400`),
+  smoothly ramped mop-up king-to-edge drive (200..400cp), and smooth linear 50-move urgency decay
+  after ply 20 (`(220 - hmc) / 200`). Avoiding hard score cliffs proved essential for RFP,
+  aspiration windows, and Stockfish 19 gauntlet performance (~2795–2800 Elo vs. ~2720–2750 base).

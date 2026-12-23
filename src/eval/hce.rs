@@ -250,22 +250,26 @@ impl HceEvaluator {
             total = (total * 3) / 5;
         }
 
-        // Pawnless leading-side endgame drawishness: without pawns, small advantages rarely win,
-        // motivating the stronger side to preserve its pawns instead of trading into drawn KRvKR.
-        if phase <= 8 && total.abs() < 450 {
+        // Pawnless leading-side endgame drawishness: without pawns and without a clear rook+ lead,
+        // small material edges rarely win, motivating the stronger side to preserve its pawns.
+        if phase <= 8 && total != 0 {
             let leading = if total > 0 {
                 Color::White
             } else {
                 Color::Black
             };
             if pos.piece_bb(leading, Piece::Pawn).is_empty() {
-                total /= 4;
+                let npm_lead =
+                    non_pawn_material(pos, leading) - non_pawn_material(pos, leading.flip());
+                if npm_lead < 400 {
+                    total /= 4;
+                }
             }
         }
 
-        // Mop-up endgame bonus: drive a lone/pawnless defending king to the edge/corner and
-        // bring the winning king close to deliver checkmate cleanly.
-        if phase <= 6 && total.abs() >= 250 {
+        // Smooth mop-up endgame bonus: drive a lone/pawnless defending king to the edge/corner and
+        // bring the winning king close to deliver checkmate cleanly (ramps smoothly over 200..400cp).
+        if phase <= 6 && total.abs() > 200 {
             let (winning, losing) = if total > 0 {
                 (Color::White, Color::Black)
             } else {
@@ -274,8 +278,10 @@ impl HceEvaluator {
             if pos.piece_bb(losing, Piece::Pawn).is_empty() {
                 let win_k = pos.king_square(winning);
                 let lose_k = pos.king_square(losing);
-                let mop_up =
+                let raw_mop =
                     center_manhattan_dist(lose_k) * 10 + (14 - manhattan_dist(win_k, lose_k)) * 4;
+                let ramp = (total.abs() - 200).min(200);
+                let mop_up = (raw_mop * ramp) / 200;
                 if winning == Color::White {
                     total += mop_up;
                 } else {
@@ -284,12 +290,11 @@ impl HceEvaluator {
             }
         }
 
-        // 50-move rule urgency decay: gently scale down evaluations once halfmove_clock > 20 so
-        // the winning side pushes a pawn or forces progress instead of shuffling into a draw.
-        let hmc = i32::from(pos.halfmove_clock());
+        // Smooth 50-move rule urgency decay: linearly damp scores after halfmove_clock > 20 so
+        // middlegame TT lookups stay clean while quiet endgames push pawns / force progress.
+        let hmc = i32::from(pos.halfmove_clock()).min(100);
         if hmc > 20 {
-            let scale = (120 - hmc).clamp(10, 100);
-            total = (total * scale) / 100;
+            total = (total * (220 - hmc)) / 200;
         }
 
         total
@@ -606,6 +611,15 @@ const fn center_manhattan_dist(sq: Square) -> i32 {
         0
     };
     df + dr
+}
+
+/// Non-pawn material for one side (used for structural endgame drawishness scaling).
+#[inline]
+fn non_pawn_material(pos: &Position, color: Color) -> i32 {
+    pos.piece_bb(color, Piece::Knight).count() as i32 * 320
+        + pos.piece_bb(color, Piece::Bishop).count() as i32 * 330
+        + pos.piece_bb(color, Piece::Rook).count() as i32 * 500
+        + pos.piece_bb(color, Piece::Queen).count() as i32 * 950
 }
 
 /// True when the only non-pawn, non-king pieces are one opposite-colored bishop per side.

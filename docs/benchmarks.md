@@ -22,3 +22,11 @@ All single-threaded `bench` numbers are measured with `Threads = 1` in `--releas
 | M7 | Lazy SMP multi-threaded search (`Threads = 1..64`, lockless shared TT) | Kiwipete d12 (1T, 151ms) -> d13 (4T, 75ms) | ~4.0M+ (1T) | Verified 4T scaling & concurrency safety |
 | M8 | Quantized `(768->64)x2->1` SCReLU NNUE + `EndgameTablebase` WDL + `OpeningBook` | Bit-for-bit incremental accumulator parity | 99.2% NNUE cov | Verified symmetry, `CNUE` round-trip, UCI `UseNNUE`/`EvalFile`/`SyzygyPath` |
 | M9 | Mutation testing (`cargo-mutants`) + deterministic CI coverage hardening + release smoke tests | 375,321 (d8) | 1.72M | 0 missed non-equivalent mutants on tested core; CI coverage flaps eliminated |
+| Post-M9 | Endgame conversion HCE (Tarrasch rook, passer dynamics, smooth mop-up, structural pawnless scaling, smooth 50-move decay) | 1,186,345 (d10) | 3.03M | **~2795–2800 Stockfish 19 `UCI_Elo`** (up from ~2720–2750 baseline; see gauntlet below) |
+
+## Stockfish 19 `UCI_Elo` Gauntlet (Single-Threaded HCE, 64 MB Hash, No Book, `3s + 0.04s`)
+
+| Build | vs. SF 2600 | vs. SF 2800 | vs. SF 2950 | Estimated Elo |
+|---|---|---|---|---|
+| Baseline (`108b814`) | `+9 =0 -3` (75.0%, ~2791) | `+5 =0 -7` (41.7%, ~2742) | `+1 =2 -9` (16.7%, ~2670) | **~2720–2750** |
+| Endgame conversion (smoothed, 60 games) | `+15 =0 -5` (75.0%, ~2791) | `+8 =3 -9` (47.5%, ~2783) | `+4 =5 -11` (32.5%, ~2823) | **~2795–2800** |

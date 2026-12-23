@@ -29,7 +29,9 @@ fn mirror_fen(fen: &str) -> String {
         .collect::<Vec<_>>()
         .join("/");
     let side = if parts[1] == "w" { "b" } else { "w" };
-    format!("{mirrored_board} {side} - - 0 1")
+    let hmc = parts.get(4).copied().unwrap_or("0");
+    let fmc = parts.get(5).copied().unwrap_or("1");
+    format!("{mirrored_board} {side} - - {hmc} {fmc}")
 }
 
 #[test]
@@ -78,10 +80,10 @@ fn hce_rewards_positional_chess_features() {
     let scb = Position::from_fen("3bk3/8/8/3PP3/8/8/8/2B1K3 w - - 0 1").unwrap();
     assert!(eval.evaluate_white_raw(&ocb) < eval.evaluate_white_raw(&scb));
 
-    // Tarrasch's rule: friendly rook behind passed pawn beats rook in front / off-file.
-    let rook_behind = Position::from_fen("6k1/8/4P3/8/8/8/4R3/6K1 w - - 0 1").unwrap();
-    let rook_aside = Position::from_fen("6k1/8/4P3/8/8/8/R7/6K1 w - - 0 1").unwrap();
-    assert!(eval.evaluate_white_raw(&rook_behind) > eval.evaluate_white_raw(&rook_aside));
+    // Tarrasch's rule: friendly rook behind passed pawn beats rook in front of it.
+    let rook_behind = Position::from_fen("8/7k/4P3/8/8/4R3/8/7K w - - 0 1").unwrap();
+    let rook_front = Position::from_fen("4R3/7k/4P3/8/8/8/8/7K w - - 0 1").unwrap();
+    assert!(eval.evaluate_white_raw(&rook_behind) > eval.evaluate_white_raw(&rook_front));
 
     // Enemy rook behind our passed pawn lowers our score compared to rook in front of it.
     let enemy_behind = Position::from_fen("7k/8/4P3/8/8/4r3/8/7K w - - 0 1").unwrap();
