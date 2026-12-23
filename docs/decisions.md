@@ -56,3 +56,9 @@ Numbered log of design decisions and their rationale.
   malus on all failed captures, main-search quiet SEE pruning (`-20 * d^2`), and TT-bound-refined
   static evaluation. Cut `bench 10` nodes by 7.4%, gained +35 Elo H2H over `75eb034`, and lifted
   Stockfish 19 gauntlet performance to ~2860–2870 Elo (`2800: +11 =4 -5`).
+- **D14 — Stage 1B Search (Singular Extensions, Multi-Cut, ProbCut, History Leaf Pruning):** Add
+  ProbCut (`depth >= 5`, `+200cp` margin), shallow history leaf pruning (`depth <= 3`,
+  `combined_hist < -2048 * d`), and per-line-capped Singular Extensions (`depth >= 8`,
+  `3 * depth` margin, max 2 cumulative SEs per line) with Multi-Cut. Keeping full move/node
+  pruning enabled inside singular verification searches and capping per-line SE depth turned an
+  initial -52 Elo tree explosion into a **+43.7 Elo H2H** gain (`+12 =21 -7`) over Stage 1A.

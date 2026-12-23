@@ -19,10 +19,11 @@ use crate::eval::Evaluator;
 use crate::search::history::{ContKey, HistoryTables, history_bonus};
 use crate::search::ordering::{pick_next, score_main_moves, score_qsearch_moves};
 use crate::search::params::{
-    FUTILITY_BASE, FUTILITY_MAX_DEPTH, FUTILITY_PER_DEPTH, IIR_MIN_DEPTH, LMP_MAX_DEPTH,
-    NMP_MIN_DEPTH, RAZOR_MARGIN, RAZOR_MAX_DEPTH, RFP_MARGIN_PER_DEPTH, RFP_MAX_DEPTH,
-    SEE_CAPTURE_MARGIN_PER_DEPTH, SEE_PRUNE_MAX_DEPTH, SEE_QUIET_MARGIN_SQ, lmp_threshold,
-    lmr_reduction,
+    FUTILITY_BASE, FUTILITY_MAX_DEPTH, FUTILITY_PER_DEPTH, HISTORY_PRUNE_MARGIN,
+    HISTORY_PRUNE_MAX_DEPTH, IIR_MIN_DEPTH, LMP_MAX_DEPTH, NMP_MIN_DEPTH, PROBCUT_MARGIN,
+    PROBCUT_MIN_DEPTH, RAZOR_MARGIN, RAZOR_MAX_DEPTH, RFP_MARGIN_PER_DEPTH, RFP_MAX_DEPTH,
+    SEE_CAPTURE_MARGIN_PER_DEPTH, SEE_PRUNE_MAX_DEPTH, SEE_QUIET_MARGIN_SQ,
+    SINGULAR_MARGIN_PER_DEPTH, SINGULAR_MIN_DEPTH, lmp_threshold, lmr_reduction,
 };
 use crate::search::see::{SEE_VALUE, see_ge};
 use crate::search::tt::{Bound, TranspositionTable};
@@ -53,6 +54,8 @@ pub struct SearchConfig {
     pub use_lmp: bool,
     pub use_futility: bool,
     pub use_see_pruning: bool,
+    pub use_singular_ext: bool,
+    pub use_probcut: bool,
 }
 
 impl Default for SearchConfig {
@@ -72,6 +75,8 @@ impl Default for SearchConfig {
             use_lmp: true,
             use_futility: true,
             use_see_pruning: true,
+            use_singular_ext: true,
+            use_probcut: true,
         }
     }
 }
@@ -95,6 +100,8 @@ impl SearchConfig {
             use_lmp: false,
             use_futility: false,
             use_see_pruning: false,
+            use_singular_ext: false,
+            use_probcut: false,
         }
     }
 
@@ -116,6 +123,8 @@ impl SearchConfig {
             use_lmp: false,
             use_futility: false,
             use_see_pruning: false,
+            use_singular_ext: false,
+            use_probcut: false,
         }
     }
 }
@@ -227,6 +236,8 @@ pub struct Searcher<'a, E: Evaluator> {
     heuristics_dirty: bool,
     static_evals: [i32; MAX_PLY],
     cont_keys: [ContKey; MAX_PLY],
+    excluded_moves: [Move; MAX_PLY],
+    se_counts: [u8; MAX_PLY],
     pv: PvTable,
 }
 
@@ -269,6 +280,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             heuristics_dirty: false,
             static_evals: [0; MAX_PLY],
             cont_keys: [ContKey::NONE; MAX_PLY],
+            excluded_moves: [Move::NONE; MAX_PLY],
+            se_counts: [0; MAX_PLY],
             pv: PvTable::new(),
         }
     }
@@ -557,15 +570,23 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
 
         let orig_alpha = alpha;
         let hash = pos.hash();
+        let excluded = self.excluded_moves[ply];
         let mut tt_move = Move::NONE;
         let mut tt_eval = None;
         let mut tt_hit_score = None;
+        let mut tt_depth = 0u8;
+        let mut tt_bound = None;
+        let mut tt_score = 0i32;
 
         if self.config.use_tt
+            && excluded.is_none()
             && let Some(hit) = self.tt.probe(hash, ply)
         {
             tt_move = hit.best_move;
             tt_eval = hit.static_eval;
+            tt_depth = hit.depth;
+            tt_bound = Some(hit.bound);
+            tt_score = hit.score;
             if hit.score.abs() < MATE_BOUND {
                 tt_hit_score = Some((hit.score, hit.bound));
             }
@@ -599,7 +620,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             }
         }
 
-        // Whole-node pruning (only on non-PV nodes outside check and non-mate windows).
+        // Whole-node pruning (only on non-PV nodes outside check and mate bounds).
         if !is_pv && !in_check && beta.abs() < MATE_BOUND {
             // 1. Reverse Futility Pruning (Static Null Move Pruning).
             if self.config.use_rfp && depth <= RFP_MAX_DEPTH {
@@ -624,6 +645,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             // 3. Null Move Pruning (guarded against zugzwang by requiring non-pawn material).
             if self.config.use_nmp
                 && allow_null
+                && excluded.is_none()
                 && depth >= NMP_MIN_DEPTH
                 && static_eval >= beta
                 && pos.has_non_pawn_material(pos.side_to_move())
@@ -650,10 +672,71 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     return beta;
                 }
             }
+
+            // 3b. ProbCut: shallow verification of winning captures that exceed beta + margin.
+            if self.config.use_probcut && excluded.is_none() && depth >= PROBCUT_MIN_DEPTH {
+                let pc_beta = (beta + PROBCUT_MARGIN).min(MATE_BOUND - 1);
+                let pc_depth = depth - 4;
+                let tt_blocks_pc = tt_depth >= pc_depth
+                    && tt_score < pc_beta
+                    && matches!(tt_bound, Some(Bound::Upper | Bound::Exact));
+                if !tt_blocks_pc {
+                    let mut pc_moves = MoveList::new();
+                    pos.generate_captures(&mut pc_moves);
+                    let mut pc_scores = [0i32; MAX_MOVES];
+                    score_qsearch_moves(pos, &pc_moves, &mut pc_scores, tt_move);
+                    let us_pc = pos.side_to_move();
+                    let pc_see_thresh = (pc_beta - static_eval).max(1);
+                    self.history_hashes.push(hash);
+
+                    for idx in 0..pc_moves.len() {
+                        let (mv, _) = pick_next(pc_moves.as_mut_slice(), &mut pc_scores, idx);
+                        if !see_ge(pos, mv, pc_see_thresh) {
+                            continue;
+                        }
+                        let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
+                        let moved_piece = mv.promotion().unwrap_or(attacker);
+                        let undo = pos.make_move(mv);
+                        self.cont_keys[ply] = ContKey::new(us_pc, moved_piece, mv.to());
+                        let mut pc_score = -self.quiescence(pos, ply + 1, -pc_beta, -pc_beta + 1);
+                        if pc_score >= pc_beta && !self.aborted {
+                            pc_score =
+                                -self.pvs(pos, pc_depth, ply + 1, -pc_beta, -pc_beta + 1, mv, true);
+                        }
+                        pos.unmake_move(mv, undo);
+
+                        if self.aborted {
+                            self.history_hashes.pop();
+                            return 0;
+                        }
+                        if pc_score >= pc_beta {
+                            self.history_hashes.pop();
+                            if self.config.use_tt {
+                                self.tt.store(
+                                    hash,
+                                    ply,
+                                    mv,
+                                    pc_score,
+                                    Some(raw_eval),
+                                    pc_depth + 1,
+                                    Bound::Lower,
+                                );
+                            }
+                            return pc_score;
+                        }
+                    }
+                    self.history_hashes.pop();
+                }
+            }
         }
 
         // 4. Internal Iterative Reductions (IIR): reduce unordered high-depth non-check nodes.
-        if self.config.use_iir && !in_check && depth >= IIR_MIN_DEPTH && tt_move.is_none() {
+        if self.config.use_iir
+            && !in_check
+            && excluded.is_none()
+            && depth >= IIR_MIN_DEPTH
+            && tt_move.is_none()
+        {
             depth -= 1;
         }
 
@@ -706,8 +789,18 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
 
         for i in 0..count {
             let (mv, _) = pick_next(moves.as_mut_slice(), &mut scores, i);
+            if mv == excluded {
+                continue;
+            }
             let is_quiet = !mv.is_capture() && !mv.is_promotion();
             let is_killer_or_counter = mv == killers[0] || mv == killers[1] || mv == counter;
+            let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
+            let quiet_hist = if is_quiet {
+                self.heuristics
+                    .combined_quiet_score(us, mv, attacker, prev1, prev2)
+            } else {
+                0
+            };
 
             let can_prune_candidate = !is_root && !is_pv && !in_check && best_score > -MATE_BOUND;
             let mut prune_if_not_check = false;
@@ -725,6 +818,15 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         && depth <= FUTILITY_MAX_DEPTH
                         && static_eval + FUTILITY_BASE + FUTILITY_PER_DEPTH * i32::from(depth)
                             <= alpha
+                    {
+                        prune_if_not_check = true;
+                    }
+                    // 6b. History leaf pruning for deeply negative quiet moves at shallow depth.
+                    if !prune_if_not_check
+                        && !is_killer_or_counter
+                        && depth <= HISTORY_PRUNE_MAX_DEPTH
+                        && quiet_count > 0
+                        && quiet_hist < HISTORY_PRUNE_MARGIN * i32::from(depth)
                     {
                         prune_if_not_check = true;
                     }
@@ -751,7 +853,6 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 }
             }
 
-            let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
             let victim = if mv.is_en_passant() {
                 Some(Piece::Pawn)
             } else if mv.is_capture() {
@@ -759,6 +860,54 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             } else {
                 None
             };
+
+            // 7c. Singular Extensions + Multi-Cut on promising TT moves (strictly capped per line).
+            let mut extension = 0i8;
+            let parent_se = if ply > 0 { self.se_counts[ply - 1] } else { 0 };
+            if self.config.use_singular_ext
+                && !is_root
+                && !in_check
+                && depth >= SINGULAR_MIN_DEPTH
+                && mv == tt_move
+                && excluded.is_none()
+                && tt_depth >= depth - 3
+                && matches!(tt_bound, Some(Bound::Lower | Bound::Exact))
+                && tt_score.abs() < MATE_BOUND
+                && parent_se < 2
+                && ply < MAX_PLY - 8
+            {
+                let singular_beta =
+                    (tt_score - SINGULAR_MARGIN_PER_DEPTH * i32::from(depth)).max(-MATE_BOUND + 1);
+                let singular_depth = (depth - 1) / 2;
+                self.history_hashes.pop();
+                self.excluded_moves[ply] = mv;
+                let singular_score = self.pvs(
+                    pos,
+                    singular_depth,
+                    ply,
+                    singular_beta - 1,
+                    singular_beta,
+                    prev_move,
+                    false,
+                );
+                self.excluded_moves[ply] = Move::NONE;
+                self.history_hashes.push(hash);
+
+                if self.aborted {
+                    self.history_hashes.pop();
+                    return 0;
+                }
+                if singular_score < singular_beta {
+                    extension = 1;
+                } else if singular_beta >= beta {
+                    // Multi-Cut: at least one alternative move already beats beta.
+                    self.history_hashes.pop();
+                    return singular_beta;
+                } else if tt_score >= beta {
+                    extension = -1;
+                }
+            }
+            self.se_counts[ply] = parent_se + u8::from(extension > 0);
 
             let undo = pos.make_move(mv);
             let gives_check = pos.in_check();
@@ -768,7 +917,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             }
             let moved_piece = mv.promotion().unwrap_or(attacker);
             self.cont_keys[ply] = ContKey::new(us, moved_piece, mv.to());
-            let new_depth = depth - 1;
+            let new_depth =
+                (i32::from(depth) - 1 + i32::from(extension)).clamp(0, (MAX_PLY - 2) as i32) as u8;
 
             let score = if !self.config.use_pvs || i == 0 {
                 -self.pvs(pos, new_depth, ply + 1, -beta, -alpha, mv, true)
@@ -792,10 +942,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     if is_killer_or_counter {
                         reduction -= 1;
                     }
-                    let hist = self
-                        .heuristics
-                        .combined_quiet_score(us, mv, attacker, prev1, prev2);
-                    reduction -= hist / 8192;
+                    reduction -= quiet_hist / 8192;
                     reduction = reduction.clamp(0, i32::from(new_depth.saturating_sub(1)));
                 }
 
@@ -859,7 +1006,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
 
         self.history_hashes.pop();
 
-        if self.config.use_tt && !self.aborted {
+        if self.config.use_tt && excluded.is_none() && !self.aborted {
             let bound = if best_score <= orig_alpha {
                 Bound::Upper
             } else if best_score >= beta {

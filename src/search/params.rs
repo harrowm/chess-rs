@@ -29,6 +29,18 @@ pub const SEE_QUIET_MARGIN_SQ: i32 = 20;
 /// Late Move Pruning thresholds by depth `0..=5`.
 pub const LMP_MAX_DEPTH: u8 = 5;
 
+/// Singular extension minimum depth and beta margin per depth ply.
+pub const SINGULAR_MIN_DEPTH: u8 = 8;
+pub const SINGULAR_MARGIN_PER_DEPTH: i32 = 3;
+
+/// ProbCut minimum depth and beta margin (centipawns).
+pub const PROBCUT_MIN_DEPTH: u8 = 5;
+pub const PROBCUT_MARGIN: i32 = 200;
+
+/// History leaf pruning thresholds for quiet moves at shallow depths.
+pub const HISTORY_PRUNE_MAX_DEPTH: u8 = 3;
+pub const HISTORY_PRUNE_MARGIN: i32 = -2048;
+
 /// Precomputed LMR base reduction table indexed by `[depth.min(63)][move_index.min(63)]`.
 static LMR_TABLE: LazyLock<[[u8; 64]; 64]> = LazyLock::new(|| {
     let mut table = [[0u8; 64]; 64];

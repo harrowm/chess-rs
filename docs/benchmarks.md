@@ -24,6 +24,7 @@ All single-threaded `bench` numbers are measured with `Threads = 1` in `--releas
 | M9 | Mutation testing (`cargo-mutants`) + deterministic CI coverage hardening + release smoke tests | 375,321 (d8) | 1.72M | 0 missed non-equivalent mutants on tested core; CI coverage flaps eliminated |
 | Post-M9 | Endgame conversion HCE (Tarrasch rook, passer dynamics, smooth mop-up, structural pawnless scaling, smooth 50-move decay) | 1,186,345 (d10) | 3.03M | **~2795–2800 Stockfish 19 `UCI_Elo`** (up from ~2720–2750 baseline; see gauntlet below) |
 | Stage 1A | 1-ply & 2-ply Continuation History + Capture History Malus + Quiet SEE Pruning + TT-Adjusted Eval | 1,096,188 (d10, -7.4%) | 2.51M | **+35 Elo H2H** vs. `75eb034` (`+14=16-10`); **~2860–2870 SF 19 `UCI_Elo`** (`2800: +11=4-5`) |
+| Stage 1B | Per-line-capped Singular Extensions + Multi-Cut + ProbCut + History Leaf Pruning | 1,219,523 (d10) | 2.49M | **+44 Elo H2H** vs. Stage 1A (`+12=21-7`); SF 19: `2800: +7=6-7` (50%), `2950: +3=6-11` (30%) |
 
 ## Stockfish 19 `UCI_Elo` Gauntlet (Single-Threaded HCE, 64 MB Hash, No Book, `3s + 0.04s`)
 
@@ -31,4 +32,5 @@ All single-threaded `bench` numbers are measured with `Threads = 1` in `--releas
 |---|---|---|---|---|
 | Baseline (`108b814`) | `+9 =0 -3` (75.0%, ~2791) | `+5 =0 -7` (41.7%, ~2742) | `+1 =2 -9` (16.7%, ~2670) | **~2720–2750** |
 | Endgame conversion (`75eb034`, 60g) | `+15 =0 -5` (75.0%, ~2791) | `+8 =3 -9` (47.5%, ~2783) | `+4 =5 -11` (32.5%, ~2823) | **~2795–2800** |
-| Stage 1A search (40g) | — | `+11 =4 -5` (65.0%, ~2908) | `+4 =5 -11` (32.5%, ~2823) | **~2860–2870** |
+| Stage 1A search (`c134318`, 40g) | — | `+11 =4 -5` (65.0%, ~2908) | `+4 =5 -11` (32.5%, ~2823) | **~2860–2870** |
+| Stage 1B search (40g) | — | `+7 =6 -7` (50.0%, ~2800) | `+3 =6 -11` (30.0%, ~2803) | **~2800–2870** (+44 H2H vs 1A) |
