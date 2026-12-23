@@ -14,14 +14,15 @@ use std::time::Instant;
 
 use crate::board::Position;
 use crate::board::moves::{MAX_MOVES, Move, MoveList};
-use crate::board::types::Piece;
+use crate::board::types::{Piece, Square};
 use crate::eval::Evaluator;
-use crate::search::history::{HistoryTables, history_bonus};
+use crate::search::history::{ContKey, HistoryTables, history_bonus};
 use crate::search::ordering::{pick_next, score_main_moves, score_qsearch_moves};
 use crate::search::params::{
     FUTILITY_BASE, FUTILITY_MAX_DEPTH, FUTILITY_PER_DEPTH, IIR_MIN_DEPTH, LMP_MAX_DEPTH,
     NMP_MIN_DEPTH, RAZOR_MARGIN, RAZOR_MAX_DEPTH, RFP_MARGIN_PER_DEPTH, RFP_MAX_DEPTH,
-    SEE_CAPTURE_MARGIN_PER_DEPTH, SEE_PRUNE_MAX_DEPTH, lmp_threshold, lmr_reduction,
+    SEE_CAPTURE_MARGIN_PER_DEPTH, SEE_PRUNE_MAX_DEPTH, SEE_QUIET_MARGIN_SQ, lmp_threshold,
+    lmr_reduction,
 };
 use crate::search::see::{SEE_VALUE, see_ge};
 use crate::search::tt::{Bound, TranspositionTable};
@@ -223,7 +224,9 @@ pub struct Searcher<'a, E: Evaluator> {
     history_hashes: Vec<u64>,
     game_history_len: usize,
     heuristics: HistoryTables,
+    heuristics_dirty: bool,
     static_evals: [i32; MAX_PLY],
+    cont_keys: [ContKey; MAX_PLY],
     pv: PvTable,
 }
 
@@ -263,7 +266,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             history_hashes: game_history.to_vec(),
             game_history_len: game_history.len(),
             heuristics: HistoryTables::new(),
+            heuristics_dirty: false,
             static_evals: [0; MAX_PLY],
+            cont_keys: [ContKey::NONE; MAX_PLY],
             pv: PvTable::new(),
         }
     }
@@ -306,7 +311,10 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         self.aborted = false;
         self.start_time = Instant::now();
         self.limits = limits;
-        self.heuristics.age();
+        if self.heuristics_dirty {
+            self.heuristics.age();
+        }
+        self.heuristics_dirty = true;
         if self.config.use_tt && !self.is_helper {
             self.tt.new_search();
         }
@@ -551,12 +559,16 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         let hash = pos.hash();
         let mut tt_move = Move::NONE;
         let mut tt_eval = None;
+        let mut tt_hit_score = None;
 
         if self.config.use_tt
             && let Some(hit) = self.tt.probe(hash, ply)
         {
             tt_move = hit.best_move;
             tt_eval = hit.static_eval;
+            if hit.score.abs() < MATE_BOUND {
+                tt_hit_score = Some((hit.score, hit.bound));
+            }
             if !is_pv && hit.depth >= depth {
                 match hit.bound {
                     Bound::Exact => return hit.score,
@@ -568,13 +580,24 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         }
 
         // Static evaluation & improving heuristic (used by RFP, razoring, NMP, LMR, LMP, futility).
-        let static_eval = if in_check {
+        let raw_eval = if in_check {
             -INFINITY
         } else {
             tt_eval.unwrap_or_else(|| self.eval.evaluate(pos))
         };
-        self.static_evals[ply] = static_eval;
-        let improving = !in_check && ply >= 2 && static_eval > self.static_evals[ply - 2];
+        self.static_evals[ply] = raw_eval;
+        let improving = !in_check && ply >= 2 && raw_eval > self.static_evals[ply - 2];
+
+        // Refine static eval using a tighter TT bound when available (improves pruning precision).
+        let mut static_eval = raw_eval;
+        if !in_check && let Some((score, bound)) = tt_hit_score {
+            match bound {
+                Bound::Exact => static_eval = score,
+                Bound::Lower if score > static_eval => static_eval = score,
+                Bound::Upper if score < static_eval => static_eval = score,
+                _ => {}
+            }
+        }
 
         // Whole-node pruning (only on non-PV nodes outside check and non-mate windows).
         if !is_pv && !in_check && beta.abs() < MATE_BOUND {
@@ -607,6 +630,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             {
                 let r = 3 + (depth / 4) + ((static_eval - beta) / 200).clamp(0, 2) as u8;
                 let null_depth = depth.saturating_sub(1 + r);
+                self.cont_keys[ply] = ContKey::NONE;
                 let undo = pos.make_null_move();
                 let null_score = -self.pvs(
                     pos,
@@ -643,6 +667,17 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             };
         }
 
+        let prev1 = if ply >= 1 {
+            self.cont_keys[ply - 1]
+        } else {
+            ContKey::NONE
+        };
+        let prev2 = if ply >= 2 {
+            self.cont_keys[ply - 2]
+        } else {
+            ContKey::NONE
+        };
+
         let mut scores = [0i32; MAX_MOVES];
         score_main_moves(
             pos,
@@ -651,6 +686,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             tt_move,
             ply,
             prev_move,
+            prev1,
+            prev2,
             &self.heuristics,
         );
 
@@ -659,8 +696,10 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         let counter = self.heuristics.countermove(prev_move);
         let mut best_score = -INFINITY;
         let mut best_move = Move::NONE;
-        let mut quiets_tried = [Move::NONE; MAX_MOVES];
+        let mut quiets_tried = [(Move::NONE, Piece::Pawn); MAX_MOVES];
         let mut quiet_count = 0usize;
+        let mut captures_tried = [(Piece::Pawn, Square::A1, Piece::Pawn); MAX_MOVES];
+        let mut capture_count = 0usize;
 
         self.history_hashes.push(hash);
         let count = moves.len();
@@ -689,13 +728,25 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     {
                         prune_if_not_check = true;
                     }
+                    // 7a. Main-search SEE quiet pruning (drops moves that immediately hang pieces).
+                    if !prune_if_not_check
+                        && self.config.use_see_pruning
+                        && depth <= SEE_PRUNE_MAX_DEPTH
+                        && !see_ge(
+                            pos,
+                            mv,
+                            -SEE_QUIET_MARGIN_SQ * i32::from(depth) * i32::from(depth),
+                        )
+                    {
+                        prune_if_not_check = true;
+                    }
                 } else if self.config.use_see_pruning
                     && mv.is_capture()
                     && !mv.is_promotion()
                     && depth <= SEE_PRUNE_MAX_DEPTH
                     && !see_ge(pos, mv, -SEE_CAPTURE_MARGIN_PER_DEPTH * i32::from(depth))
                 {
-                    // 7. Main-search SEE capture pruning.
+                    // 7b. Main-search SEE capture pruning.
                     prune_if_not_check = true;
                 }
             }
@@ -715,6 +766,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 pos.unmake_move(mv, undo);
                 continue;
             }
+            let moved_piece = mv.promotion().unwrap_or(attacker);
+            self.cont_keys[ply] = ContKey::new(us, moved_piece, mv.to());
             let new_depth = depth - 1;
 
             let score = if !self.config.use_pvs || i == 0 {
@@ -739,8 +792,10 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     if is_killer_or_counter {
                         reduction -= 1;
                     }
-                    let hist = self.heuristics.quiet_score(us, mv);
-                    reduction -= hist / 4096;
+                    let hist = self
+                        .heuristics
+                        .combined_quiet_score(us, mv, attacker, prev1, prev2);
+                    reduction -= hist / 8192;
                     reduction = reduction.clamp(0, i32::from(new_depth.saturating_sub(1)));
                 }
 
@@ -772,21 +827,33 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         if is_quiet {
                             self.heuristics.record_killer(ply, mv);
                             self.heuristics.record_countermove(prev_move, mv);
-                            self.heuristics.update_quiet(us, mv, bonus);
-                            for &failed_q in &quiets_tried[..quiet_count] {
-                                self.heuristics.update_quiet(us, failed_q, -bonus);
+                            self.heuristics
+                                .update_quiet_all(us, mv, attacker, prev1, prev2, bonus);
+                            for &(failed_q, failed_p) in &quiets_tried[..quiet_count] {
+                                self.heuristics
+                                    .update_quiet_all(us, failed_q, failed_p, prev1, prev2, -bonus);
                             }
                         } else if let Some(v) = victim {
                             self.heuristics.update_capture(attacker, mv.to(), v, bonus);
+                        }
+                        for &(fa, ft, fv) in &captures_tried[..capture_count] {
+                            self.heuristics.update_capture(fa, ft, fv, -bonus);
                         }
                         break;
                     }
                 }
             }
 
-            if is_quiet && quiet_count < MAX_MOVES {
-                quiets_tried[quiet_count] = mv;
-                quiet_count += 1;
+            if is_quiet {
+                if quiet_count < MAX_MOVES {
+                    quiets_tried[quiet_count] = (mv, attacker);
+                    quiet_count += 1;
+                }
+            } else if let Some(v) = victim
+                && capture_count < MAX_MOVES
+            {
+                captures_tried[capture_count] = (attacker, mv.to(), v);
+                capture_count += 1;
             }
         }
 
@@ -800,7 +867,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             } else {
                 Bound::Exact
             };
-            let stored_eval = if in_check { None } else { Some(static_eval) };
+            let stored_eval = if in_check { None } else { Some(raw_eval) };
             self.tt
                 .store(hash, ply, best_move, best_score, stored_eval, depth, bound);
         }

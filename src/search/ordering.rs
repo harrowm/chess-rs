@@ -12,7 +12,7 @@
 use crate::board::Position;
 use crate::board::moves::{MAX_MOVES, Move, MoveList};
 use crate::board::types::Piece;
-use crate::search::history::HistoryTables;
+use crate::search::history::{ContKey, HistoryTables};
 use crate::search::see::{SEE_VALUE, see_ge};
 
 const TT_SCORE: i32 = 10_000_000;
@@ -24,6 +24,7 @@ const COUNTERMOVE_SCORE: i32 = 800_000;
 const BAD_CAPTURE_BASE: i32 = -1_000_000;
 
 /// Scores all moves in `moves` into `scores[..moves.len()]` for main search ordering.
+#[allow(clippy::too_many_arguments)]
 pub fn score_main_moves(
     pos: &Position,
     moves: &MoveList,
@@ -31,6 +32,8 @@ pub fn score_main_moves(
     tt_move: Move,
     ply: usize,
     prev_move: Move,
+    prev1: ContKey,
+    prev2: ContKey,
     history: &HistoryTables,
 ) {
     let us = pos.side_to_move();
@@ -43,13 +46,13 @@ pub fn score_main_moves(
             continue;
         }
 
+        let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
         if mv.is_capture() {
             let victim = if mv.is_en_passant() {
                 Piece::Pawn
             } else {
                 pos.piece_on(mv.to()).map_or(Piece::Pawn, |(_, p)| p)
             };
-            let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
             let mvv_lva = SEE_VALUE[victim.index()] * 16 - SEE_VALUE[attacker.index()];
             let cap_hist = history.capture_score(attacker, mv.to(), victim);
             if see_ge(pos, mv, 0) {
@@ -66,7 +69,7 @@ pub fn score_main_moves(
         } else if mv == counter && !counter.is_none() {
             scores[i] = COUNTERMOVE_SCORE;
         } else {
-            scores[i] = history.quiet_score(us, mv);
+            scores[i] = history.combined_quiet_score(us, mv, attacker, prev1, prev2);
         }
     }
 }
@@ -138,7 +141,17 @@ mod tests {
         hist.record_killer(1, killer);
 
         let mut scores = [0i32; MAX_MOVES];
-        score_main_moves(&pos, &list, &mut scores, tt_mv, 1, Move::NONE, &hist);
+        score_main_moves(
+            &pos,
+            &list,
+            &mut scores,
+            tt_mv,
+            1,
+            Move::NONE,
+            ContKey::NONE,
+            ContKey::NONE,
+            &hist,
+        );
 
         let (m0, _) = pick_next(list.as_mut_slice(), &mut scores, 0);
         let (m1, _) = pick_next(list.as_mut_slice(), &mut scores, 1);

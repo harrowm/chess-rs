@@ -50,3 +50,9 @@ Numbered log of design decisions and their rationale.
   smoothly ramped mop-up king-to-edge drive (200..400cp), and smooth linear 50-move urgency decay
   after ply 20 (`(220 - hmc) / 200`). Avoiding hard score cliffs proved essential for RFP,
   aspiration windows, and Stockfish 19 gauntlet performance (~2795–2800 Elo vs. ~2720–2750 base).
+- **D13 — Stage 1A Search (Continuation & Capture History, Quiet SEE, TT-Adjusted Eval):** Add a
+  576 KB heap-allocated `(color, piece, to) -> (piece, to)` continuation history table covering
+  both 1-ply countermove and 2-ply followup history (disjoint color halves), capture history
+  malus on all failed captures, main-search quiet SEE pruning (`-20 * d^2`), and TT-bound-refined
+  static evaluation. Cut `bench 10` nodes by 7.4%, gained +35 Elo H2H over `75eb034`, and lifted
+  Stockfish 19 gauntlet performance to ~2860–2870 Elo (`2800: +11 =4 -5`).

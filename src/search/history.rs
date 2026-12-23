@@ -8,6 +8,36 @@ use crate::search::MAX_PLY;
 /// Maximum magnitude for gravity-dampened history scores.
 pub const MAX_HISTORY: i32 = 16_384;
 
+/// Number of `(color, piece, to)` slots for continuation history keys (`2 * 6 * 64 = 768`).
+const CONT_PREV_SLOTS: usize = 768;
+/// Number of `(piece, to)` slots for continuation history replies (`6 * 64 = 384`).
+const CONT_CURR_SLOTS: usize = 384;
+/// Total entries in the continuation history table (`768 * 384 = 294_912`, ~576 KB).
+const CONT_TABLE_LEN: usize = CONT_PREV_SLOTS * CONT_CURR_SLOTS;
+
+/// Compact key `(color, piece, to)` identifying a prior move for 1-ply / 2-ply continuation history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContKey(u16);
+
+impl ContKey {
+    /// Sentinel representing no prior move (root or after a null move).
+    pub const NONE: Self = Self(u16::MAX);
+
+    /// Encodes `(color, piece, to)` into a `0..768` continuation index.
+    #[inline]
+    #[must_use]
+    pub const fn new(color: Color, piece: Piece, to: Square) -> Self {
+        Self(((color.index() * 6 + piece.index()) * 64 + to.index()) as u16)
+    }
+
+    /// True if this key is `ContKey::NONE`.
+    #[inline]
+    #[must_use]
+    pub const fn is_none(self) -> bool {
+        self.0 == u16::MAX
+    }
+}
+
 /// Per-worker move ordering heuristic tables.
 pub struct HistoryTables {
     /// Two killer quiet moves per ply.
@@ -18,6 +48,9 @@ pub struct HistoryTables {
     butterfly: Box<[[[i16; 64]; 64]; 2]>,
     /// Capture history indexed by `[attacker_piece][to][victim_piece]`.
     capture: Box<[[[i16; 6]; 64]; 6]>,
+    /// Continuation history (1-ply countermove & 2-ply followup) indexed by
+    /// `[prev_color_piece_to][curr_piece_to]`.
+    continuation: Box<[i16]>,
 }
 
 impl Default for HistoryTables {
@@ -35,6 +68,7 @@ impl HistoryTables {
             countermoves: Box::new([[Move::NONE; 64]; 64]),
             butterfly: Box::new([[[0i16; 64]; 64]; 2]),
             capture: Box::new([[[0i16; 6]; 64]; 6]),
+            continuation: vec![0i16; CONT_TABLE_LEN].into_boxed_slice(),
         }
     }
 
@@ -54,6 +88,7 @@ impl HistoryTables {
                 *sq = [0; 6];
             }
         }
+        self.continuation.fill(0);
     }
 
     /// Halves history values to gently age prior search knowledge.
@@ -71,6 +106,9 @@ impl HistoryTables {
                     *v /= 2;
                 }
             }
+        }
+        for v in self.continuation.iter_mut() {
+            *v /= 2;
         }
     }
 
@@ -140,6 +178,59 @@ impl HistoryTables {
     pub fn capture_score(&self, attacker: Piece, to: Square, victim: Piece) -> i32 {
         i32::from(self.capture[attacker.index()][to.index()][victim.index()])
     }
+
+    /// Updates continuation history for a quiet reply `(piece, to)` following `prev`.
+    #[inline]
+    pub fn update_continuation(&mut self, prev: ContKey, piece: Piece, to: Square, bonus: i32) {
+        if !prev.is_none() {
+            let idx = usize::from(prev.0) * CONT_CURR_SLOTS + piece.index() * 64 + to.index();
+            apply_gravity(&mut self.continuation[idx], bonus);
+        }
+    }
+
+    /// Returns the continuation history score for `(piece, to)` following `prev`.
+    #[inline]
+    #[must_use]
+    pub fn continuation_score(&self, prev: ContKey, piece: Piece, to: Square) -> i32 {
+        if prev.is_none() {
+            0
+        } else {
+            let idx = usize::from(prev.0) * CONT_CURR_SLOTS + piece.index() * 64 + to.index();
+            i32::from(self.continuation[idx])
+        }
+    }
+
+    /// Updates butterfly + 1-ply & 2-ply continuation history together for a quiet move.
+    #[inline]
+    pub fn update_quiet_all(
+        &mut self,
+        color: Color,
+        mv: Move,
+        piece: Piece,
+        prev1: ContKey,
+        prev2: ContKey,
+        bonus: i32,
+    ) {
+        self.update_quiet(color, mv, bonus);
+        self.update_continuation(prev1, piece, mv.to(), bonus);
+        self.update_continuation(prev2, piece, mv.to(), bonus);
+    }
+
+    /// Combined quiet history score (butterfly + 1-ply countermove + 2-ply followup history).
+    #[inline]
+    #[must_use]
+    pub fn combined_quiet_score(
+        &self,
+        color: Color,
+        mv: Move,
+        piece: Piece,
+        prev1: ContKey,
+        prev2: ContKey,
+    ) -> i32 {
+        self.quiet_score(color, mv)
+            + self.continuation_score(prev1, piece, mv.to())
+            + self.continuation_score(prev2, piece, mv.to())
+    }
 }
 
 /// Gravity-dampened history update formula (keeps entries bounded within `[-MAX_HISTORY, MAX_HISTORY]`).
@@ -190,12 +281,32 @@ mod tests {
         h.update_capture(Piece::Knight, Square::E5, Piece::Pawn, history_bonus(6));
         assert!(h.capture_score(Piece::Knight, Square::E5, Piece::Pawn) > 0);
 
+        let p1 = ContKey::new(Color::Black, Piece::Pawn, Square::E5);
+        let p2 = ContKey::new(Color::White, Piece::Pawn, Square::E4);
+        assert_eq!(
+            h.continuation_score(ContKey::NONE, Piece::Knight, Square::F3),
+            0
+        );
+        h.update_quiet_all(Color::White, m1, Piece::Knight, p1, p2, history_bonus(5));
+        assert!(h.continuation_score(p1, Piece::Knight, Square::F3) > 0);
+        assert!(h.continuation_score(p2, Piece::Knight, Square::F3) > 0);
+        assert!(
+            h.combined_quiet_score(Color::White, m1, Piece::Knight, p1, p2)
+                > h.quiet_score(Color::White, m1)
+        );
+
         let before_age = h.quiet_score(Color::White, m1);
+        let before_cont = h.continuation_score(p1, Piece::Knight, Square::F3);
         h.age();
         assert_eq!(h.quiet_score(Color::White, m1), before_age / 2);
+        assert_eq!(
+            h.continuation_score(p1, Piece::Knight, Square::F3),
+            before_cont / 2
+        );
 
         h.clear();
         assert_eq!(h.quiet_score(Color::White, m1), 0);
+        assert_eq!(h.continuation_score(p1, Piece::Knight, Square::F3), 0);
         assert_eq!(h.killers(3), [Move::NONE; 2]);
     }
 }

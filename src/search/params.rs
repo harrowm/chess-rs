@@ -21,9 +21,10 @@ pub const FUTILITY_MAX_DEPTH: u8 = 5;
 pub const FUTILITY_BASE: i32 = 100;
 pub const FUTILITY_PER_DEPTH: i32 = 110;
 
-/// Main-search SEE capture pruning parameters.
+/// Main-search SEE pruning parameters (captures & quiet moves).
 pub const SEE_PRUNE_MAX_DEPTH: u8 = 4;
 pub const SEE_CAPTURE_MARGIN_PER_DEPTH: i32 = 100;
+pub const SEE_QUIET_MARGIN_SQ: i32 = 20;
 
 /// Late Move Pruning thresholds by depth `0..=5`.
 pub const LMP_MAX_DEPTH: u8 = 5;
