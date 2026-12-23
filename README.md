@@ -13,7 +13,7 @@ BanksiaGUI, Nibbler, or a Lichess bot.
 ## Estimated Playing Strength
 
 - **Current strength:** **~2900–2950 Stockfish 19 `UCI_Elo`** *(single-threaded embedded NNUE, 64 MB hash, no opening book, `3s + 0.04s` blitz)*
-- **Head-to-head vs Stage 2A HCE (~2900 Elo):** `+54 =34 -32` (**59.2%, +64.5 Elo** over 120 games; `bench 10` down `-7.4%` to `1,083,783` nodes at `1.77M NPS`)
+- **Head-to-head vs Stage 2A HCE (~2900 Elo):** `+54 =34 -32` (**59.2%, +64.5 Elo** over 120 games; `bench 10` down `-7.4%` to `1,083,783` nodes at `2.57M NPS`, `2.81M NPS` at depth 11)
 - **Stockfish 19 gauntlet:** `2800: 52.5%` · `2950: 50.0%` *(45.0% over 40g)* · `3100: 22.5%`
 - Multi-threaded play (`Threads > 1`, Lazy SMP) and a Polyglot opening book (`gm2001.bin`) push practical game strength higher still. See [docs/benchmarks.md](docs/benchmarks.md) for the full milestone-by-milestone progression.
 

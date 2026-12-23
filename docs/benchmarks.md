@@ -28,7 +28,7 @@ All single-threaded `bench` numbers are measured with `Threads = 1` in `--releas
 | Stage 1C | Persistent `HistoryTables`/`HceEvaluator` + Pawn-Structure Correction History (`CorrHist`) | 1,339,115 (d10) | 2.37M | **+44 Elo H2H** vs. Stage 1B (`+16=13-11`); **~2865 SF 19 `UCI_Elo`** (`2800: 57.5%`, `2950: 40.0%`, `3100: 20.0%`) |
 | Stage 2 | Multi-threaded `datagen` (1,740 samples/s) + parallel `tune` CLI (`286k` samples, 18s/run) | 1,339,115 (d10) | 2.37M | 47-param scalar Texel on frozen PeSTO PSTs tested ~2785–2806 vs SF 19; kept proven ~2865 defaults (D16) |
 | Stage 2A | Joint 818-param L2-regularized Adam Texel tune (PST + HCE jointly on 16k decorrelated games / 185k samples) | 1,169,695 (d10, -12.7%) | 2.16M | **+35 Elo H2H** vs. Stage 1C (`+13=18-9`); **~2900 SF 19 `UCI_Elo`** (`2800: 57.5%`, `2950: 45.0%`, `3100: 25.0%`) |
-| Stage 3 | Embedded `(768->256)x2->1` SCReLU NNUE (`nnue_default.cnue`, 385 KB) + zero-alloc per-ply incremental accumulators + pure-Rust AdamW trainer (1.58M quiet samples, 40 epochs, `blend=0.70`) | 1,083,783 (d10, -7.4%) | 1.77M | **+64.5 Elo H2H** vs. Stage 2A HCE (`+54=34-32`, 120g); **~2900–2950 SF 19 `UCI_Elo`** (`2950: 50.0%` / `45.0%` 40g) |
+| Stage 3 | Embedded `(768->256)x2->1` SCReLU NNUE (`nnue_default.cnue`, 385 KB) + zero-alloc per-ply incremental accumulators + pure-Rust AdamW trainer (1.58M quiet samples, 40 epochs, `blend=0.70`) | 1,083,783 (d10, -7.4%) | 2.57M *(2.81M d11)* | **+64.5 Elo H2H** vs. Stage 2A HCE (`+54=34-32`, 120g); **+29–34% NPS** via portable `i16->i32` auto-vectorized SCReLU (`smlal`) + single-pass fused accumulator updates |
 
 ## Stockfish 19 `UCI_Elo` Gauntlet (Single-Threaded, 64 MB Hash, No Book, `3s + 0.04s`)
 

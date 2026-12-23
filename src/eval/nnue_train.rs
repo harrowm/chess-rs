@@ -278,15 +278,11 @@ impl FloatNnue {
         }
         let mut out_weights = [0i16; HIDDEN_SIZE * 2];
         for (d, &s) in out_weights.iter_mut().zip(&self.out_weights) {
-            *d = (s.clamp(-3.98, 3.98) * qb).round() as i16;
+            // Keep |w| <= 127 so QA * |w| = 255 * 127 = 32,385 <= i16::MAX for SIMD i16 SCReLU.
+            *d = (s.clamp(-1.98, 1.98) * qb).round() as i16;
         }
         let out_bias = (self.out_bias.clamp(-3.98, 3.98) * qb).round() as i16;
-        NnueNetwork {
-            ft_weights,
-            ft_bias,
-            out_weights,
-            out_bias,
-        }
+        NnueNetwork::from_parts(ft_weights, ft_bias, out_weights, out_bias)
     }
 }
 

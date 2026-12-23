@@ -61,17 +61,22 @@ pub const fn feature_indices(color: Color, piece: Piece, sq: Square) -> (usize, 
     (w_idx, b_idx)
 }
 
-/// Quantized NNUE weights (`(768 -> HIDDEN_SIZE)x2 -> 1`).
+/// Quantized NNUE weights (`(768 -> HIDDEN_SIZE)x2 -> 1`), 64-byte aligned for SIMD loads.
+#[repr(align(64))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NnueNetwork {
-    /// Feature transformer weights `[INPUT_FEATURES][HIDDEN_SIZE]`.
-    pub ft_weights: Vec<[i16; HIDDEN_SIZE]>,
-    /// Feature transformer bias `[HIDDEN_SIZE]`.
-    pub ft_bias: [i16; HIDDEN_SIZE],
     /// Output weights `[2 * HIDDEN_SIZE]` (`[0..HL]` = side-to-move, `[HL..2*HL]` = opponent).
     pub out_weights: [i16; HIDDEN_SIZE * 2],
+    /// Feature transformer bias `[HIDDEN_SIZE]`.
+    pub ft_bias: [i16; HIDDEN_SIZE],
+    /// Feature transformer weights `[INPUT_FEATURES][HIDDEN_SIZE]`.
+    pub ft_weights: Vec<[i16; HIDDEN_SIZE]>,
     /// Output bias.
     pub out_bias: i16,
+    /// True when every output weight satisfies `|w| <= 127`, guaranteeing `c * w` fits in `i16`
+    /// (`255 * 127 = 32,385 < i16::MAX`) and a 256-wide SCReLU dot product fits in `i32`
+    /// (`256 * 255^2 * 127 = 2,114,092,800 < i32::MAX`) for portable NEON/AVX2 auto-vectorization.
+    fast_screlu: bool,
 }
 
 impl Default for NnueNetwork {
@@ -81,6 +86,24 @@ impl Default for NnueNetwork {
 }
 
 impl NnueNetwork {
+    /// Constructs a network from raw quantized arrays, detecting whether the `i16 -> i32`
+    /// auto-vectorized SCReLU fast path is provably overflow-free.
+    #[must_use]
+    pub fn from_parts(
+        ft_weights: Vec<[i16; HIDDEN_SIZE]>,
+        ft_bias: [i16; HIDDEN_SIZE],
+        out_weights: [i16; HIDDEN_SIZE * 2],
+        out_bias: i16,
+    ) -> Self {
+        let fast_screlu = out_weights.iter().all(|&w| (-127..=127).contains(&w));
+        Self {
+            out_weights,
+            ft_bias,
+            ft_weights,
+            out_bias,
+            fast_screlu,
+        }
+    }
     /// Constructs a deterministic, clean-room quantized network aligned with PeSTO piece-square
     /// values (positive and negative linear channels so inference produces calibrated centipawn
     /// evaluations immediately without requiring an external file).
@@ -127,12 +150,7 @@ impl NnueNetwork {
             }
         }
 
-        Self {
-            ft_weights,
-            ft_bias,
-            out_weights,
-            out_bias: 0,
-        }
+        Self::from_parts(ft_weights, ft_bias, out_weights, 0)
     }
 
     /// Serializes network weights into the portable `CNUE` binary format.
@@ -208,12 +226,7 @@ impl NnueNetwork {
         }
         let out_bias = next_i16();
 
-        Ok(Self {
-            ft_weights,
-            ft_bias,
-            out_weights,
-            out_bias,
-        })
+        Ok(Self::from_parts(ft_weights, ft_bias, out_weights, out_bias))
     }
 
     /// Loads network weights from disk.
@@ -224,11 +237,85 @@ impl NnueNetwork {
     }
 }
 
-/// Dual-perspective hidden-layer accumulator updated incrementally on moves.
+/// Dual-perspective hidden-layer accumulator updated incrementally on moves (64-byte aligned).
+#[repr(align(64))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Accumulator {
     pub white: [i16; HIDDEN_SIZE],
     pub black: [i16; HIDDEN_SIZE],
+}
+
+#[inline]
+fn sub1_add1(
+    dst: &mut [i16; HIDDEN_SIZE],
+    src: &[i16; HIDDEN_SIZE],
+    sub: &[i16; HIDDEN_SIZE],
+    add: &[i16; HIDDEN_SIZE],
+) {
+    for i in 0..HIDDEN_SIZE {
+        dst[i] = src[i].wrapping_sub(sub[i]).wrapping_add(add[i]);
+    }
+}
+
+#[inline]
+fn sub2_add1(
+    dst: &mut [i16; HIDDEN_SIZE],
+    src: &[i16; HIDDEN_SIZE],
+    sub1: &[i16; HIDDEN_SIZE],
+    sub2: &[i16; HIDDEN_SIZE],
+    add: &[i16; HIDDEN_SIZE],
+) {
+    for i in 0..HIDDEN_SIZE {
+        dst[i] = src[i]
+            .wrapping_sub(sub1[i])
+            .wrapping_sub(sub2[i])
+            .wrapping_add(add[i]);
+    }
+}
+
+#[inline]
+fn sub2_add2(
+    dst: &mut [i16; HIDDEN_SIZE],
+    src: &[i16; HIDDEN_SIZE],
+    sub1: &[i16; HIDDEN_SIZE],
+    sub2: &[i16; HIDDEN_SIZE],
+    add1: &[i16; HIDDEN_SIZE],
+    add2: &[i16; HIDDEN_SIZE],
+) {
+    for i in 0..HIDDEN_SIZE {
+        dst[i] = src[i]
+            .wrapping_sub(sub1[i])
+            .wrapping_sub(sub2[i])
+            .wrapping_add(add1[i])
+            .wrapping_add(add2[i]);
+    }
+}
+
+/// Portable `i16 -> i32` SCReLU dot product (`sum(clamp(x, 0, QA)^2 * w)`).
+///
+/// When `|w| <= 127`, `c * w` fits in `i16` (`255 * 127 = 32,385 <= i16::MAX`), allowing LLVM to
+/// auto-vectorize directly to NEON `mul.8h` + `smlal.4s`/`smlal2.4s` on ARM64 and AVX2 `vpmullw` +
+/// `vpmaddwd` on x86-64 without any `unsafe` or architecture-specific intrinsics.
+#[inline]
+fn screlu_dot_i16(acc: &[i16; HIDDEN_SIZE], weights: &[i16]) -> i32 {
+    let mut sum = 0i32;
+    for (&x, &w) in acc.iter().zip(&weights[..HIDDEN_SIZE]) {
+        let c = x.clamp(0, QA as i16);
+        let cw = c.wrapping_mul(w);
+        sum += i32::from(c) * i32::from(cw);
+    }
+    sum
+}
+
+/// Exact `i64` fallback for external `.cnue` files whose output weights exceed `±127`.
+#[inline]
+fn screlu_dot_i64(acc: &[i16; HIDDEN_SIZE], weights: &[i16]) -> i64 {
+    let mut sum = 0i64;
+    for (&x, &w) in acc.iter().zip(&weights[..HIDDEN_SIZE]) {
+        let c = i32::from(x).clamp(0, QA);
+        sum += i64::from(c * c) * i64::from(w);
+    }
+    sum
 }
 
 impl Accumulator {
@@ -282,13 +369,96 @@ impl Accumulator {
         }
     }
 
-    /// Copies `src` into `self` and incrementally updates for legal move `mv` about to be played
-    /// on `pos` (used by `Searcher` to advance the per-ply accumulator stack with zero allocations).
+    /// Computes `self` directly from `src` in a single fused pass for legal move `mv` about to be
+    /// played on `pos` (zero allocations and 3-4x lower memory bandwidth than copy + add/sub).
     #[inline]
     pub fn apply_move_from(&mut self, src: &Self, pos: &Position, mv: Move, net: &NnueNetwork) {
-        self.white = src.white;
-        self.black = src.black;
-        self.apply_move(pos, mv, net);
+        let us = pos.side_to_move();
+        let them = us.flip();
+        let from = mv.from();
+        let to = mv.to();
+        let (_, moved_piece) = pos.piece_on(from).expect("piece on source square");
+        let placed = mv.promotion().unwrap_or(moved_piece);
+        let (sub_w, sub_b) = feature_indices(us, moved_piece, from);
+        let (add_w, add_b) = feature_indices(us, placed, to);
+
+        if mv.is_castle() {
+            let (rf, rt) = match (us, to.file()) {
+                (Color::White, 6) => (Square::H1, Square::F1),
+                (Color::White, _) => (Square::A1, Square::D1),
+                (Color::Black, 6) => (Square::H8, Square::F8),
+                (Color::Black, _) => (Square::A8, Square::D8),
+            };
+            let (rsub_w, rsub_b) = feature_indices(us, Piece::Rook, rf);
+            let (radd_w, radd_b) = feature_indices(us, Piece::Rook, rt);
+            sub2_add2(
+                &mut self.white,
+                &src.white,
+                &net.ft_weights[sub_w],
+                &net.ft_weights[rsub_w],
+                &net.ft_weights[add_w],
+                &net.ft_weights[radd_w],
+            );
+            sub2_add2(
+                &mut self.black,
+                &src.black,
+                &net.ft_weights[sub_b],
+                &net.ft_weights[rsub_b],
+                &net.ft_weights[add_b],
+                &net.ft_weights[radd_b],
+            );
+        } else if mv.is_en_passant() {
+            let cap_sq = match us {
+                Color::White => Square::new(to.raw() - 8),
+                Color::Black => Square::new(to.raw() + 8),
+            };
+            let (cap_w, cap_b) = feature_indices(them, Piece::Pawn, cap_sq);
+            sub2_add1(
+                &mut self.white,
+                &src.white,
+                &net.ft_weights[sub_w],
+                &net.ft_weights[cap_w],
+                &net.ft_weights[add_w],
+            );
+            sub2_add1(
+                &mut self.black,
+                &src.black,
+                &net.ft_weights[sub_b],
+                &net.ft_weights[cap_b],
+                &net.ft_weights[add_b],
+            );
+        } else if mv.is_capture()
+            && let Some((_, cap_piece)) = pos.piece_on(to)
+        {
+            let (cap_w, cap_b) = feature_indices(them, cap_piece, to);
+            sub2_add1(
+                &mut self.white,
+                &src.white,
+                &net.ft_weights[sub_w],
+                &net.ft_weights[cap_w],
+                &net.ft_weights[add_w],
+            );
+            sub2_add1(
+                &mut self.black,
+                &src.black,
+                &net.ft_weights[sub_b],
+                &net.ft_weights[cap_b],
+                &net.ft_weights[add_b],
+            );
+        } else {
+            sub1_add1(
+                &mut self.white,
+                &src.white,
+                &net.ft_weights[sub_w],
+                &net.ft_weights[add_w],
+            );
+            sub1_add1(
+                &mut self.black,
+                &src.black,
+                &net.ft_weights[sub_b],
+                &net.ft_weights[add_b],
+            );
+        }
     }
 
     /// Incrementally updates the accumulator for a legal move `mv` about to be played on `pos`.
@@ -338,13 +508,14 @@ impl Accumulator {
             Color::Black => (&self.black, &self.white),
         };
 
-        let mut acc_sum: i64 = 0;
-        for i in 0..HIDDEN_SIZE {
-            let v1 = i32::from(stm[i]).clamp(0, QA);
-            acc_sum += i64::from(v1 * v1) * i64::from(net.out_weights[i]);
-            let v2 = i32::from(nstm[i]).clamp(0, QA);
-            acc_sum += i64::from(v2 * v2) * i64::from(net.out_weights[HIDDEN_SIZE + i]);
-        }
+        let acc_sum: i64 = if net.fast_screlu {
+            let s1 = screlu_dot_i16(stm, &net.out_weights[..HIDDEN_SIZE]);
+            let s2 = screlu_dot_i16(nstm, &net.out_weights[HIDDEN_SIZE..]);
+            i64::from(s1) + i64::from(s2)
+        } else {
+            screlu_dot_i64(stm, &net.out_weights[..HIDDEN_SIZE])
+                + screlu_dot_i64(nstm, &net.out_weights[HIDDEN_SIZE..])
+        };
 
         let scaled = acc_sum / i64::from(QA) + i64::from(net.out_bias) * i64::from(QA);
         ((scaled * i64::from(EVAL_SCALE)) / (i64::from(QA) * i64::from(QB))) as i32
@@ -440,11 +611,42 @@ mod tests {
         for (fen, uci) in cases {
             let mut pos = Position::from_fen(fen).unwrap();
             let mv = pos.parse_uci_move(uci).unwrap();
-            let mut acc = Accumulator::refresh(&pos, &net);
+            let src = Accumulator::refresh(&pos, &net);
+            let mut acc = src.clone();
             acc.apply_move(&pos, mv, &net);
+            let mut fused = Accumulator::zeroed();
+            fused.apply_move_from(&src, &pos, mv, &net);
             let _ = pos.make_move(mv);
-            assert_eq!(acc, Accumulator::refresh(&pos, &net));
+            let expected = Accumulator::refresh(&pos, &net);
+            assert_eq!(acc, expected);
+            assert_eq!(fused, expected);
         }
+    }
+
+    #[test]
+    fn fast_screlu_matches_i64_and_fallback_handles_large_weights() {
+        let net = NnueNetwork::default();
+        assert!(net.fast_screlu);
+        let pos = Position::from_fen(
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        )
+        .unwrap();
+        let acc = Accumulator::refresh(&pos, &net);
+        assert_eq!(
+            i64::from(screlu_dot_i16(&acc.white, &net.out_weights[..HIDDEN_SIZE])),
+            screlu_dot_i64(&acc.white, &net.out_weights[..HIDDEN_SIZE])
+        );
+
+        let mut wide = net.clone();
+        wide.out_weights[0] = 200;
+        let wide = NnueNetwork::from_parts(
+            wide.ft_weights,
+            wide.ft_bias,
+            wide.out_weights,
+            wide.out_bias,
+        );
+        assert!(!wide.fast_screlu);
+        let _ = acc.evaluate(Color::White, &wide);
     }
 
     #[test]
