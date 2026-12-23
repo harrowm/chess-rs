@@ -12,8 +12,8 @@ BanksiaGUI, Nibbler, or a Lichess bot.
 
 ## Estimated Playing Strength
 
-- **4-CPU (`Threads = 4`, Lazy SMP):** **~3075–3090 Stockfish 19 `UCI_Elo`** *(128 MB hash, no book, `3s + 0.04s`: `3100: +6 =4 -8 (44.4%)` · `3190: +5 =3 -10 (36.1%)`)*
-- **1-CPU (`Threads = 1`, embedded Gen-2 8-bucket NNUE):** **~2970–2990 Stockfish 19 `UCI_Elo`** *(`+147.2 Elo` over NNUE v1.1 across 60 games; `bench 10` `914,377` nodes in `0.392s`, `2.80M NPS` at depth 11)*
+- **4-CPU (`Threads = 4`, Lazy SMP):** **~3085–3150 Stockfish 19 `UCI_Elo`** *(128 MB hash, no book, `3s + 0.04s`: `3100: +5 =7 -6 (47.2%)` · `3190: +5 =3 -10 (36.1%)`)*
+- **1-CPU (`Threads = 1`, embedded Gen-3 mirrored king-bucket NNUE):** **~3070–3100 Stockfish 19 `UCI_Elo`** *(`2950: 52.5%` · `3100: +9 =4 -7 (55.0%)` · `3190: +5 =6 -9 (40.0%)`; **`+52.5 Elo`** over `v0.1.0` across 80 games; `2.58M NPS` at depth 11)*
 - Adding a Polyglot opening book (`gm2001.bin`) pushes practical game strength higher still. See [docs/benchmarks.md](docs/benchmarks.md) for the full milestone-by-milestone progression.
 
 ## Playing in En Croissant
@@ -49,13 +49,15 @@ BanksiaGUI, Nibbler, or a Lichess bot.
   Extensions & Multi-Cut, ProbCut, RFP, razoring, NMP, IIR, LMR, LMP, history leaf pruning,
   futility & quiet/capture SEE pruning, and **Lazy SMP** multi-threading (`Threads` UCI option).
 - **Flexible evaluation (`src/eval/`):**
-  - Default quantized perspective **`(768 -> 256)x2 -> 8` SCReLU NNUE** (`UseNNUE = true`, 8
-    material-count output buckets) with lazy deferred per-ply incremental accumulators, portable
-    `i16 -> i32` auto-vectorized SCReLU (`smlal` on ARM64 NEON / `vpmaddwd` on x86-64 AVX2, zero
-    `unsafe`), 50-move urgency decay, an embedded Gen-2 self-play-trained network
-    ([nnue_default.cnue](src/eval/nnue_default.cnue), 392 KB `CNUE` v2, backward-compatible with
-    v1), runtime loading (`EvalFile`), and a pure-Rust multi-threaded **AdamW NNUE trainer**
-    (`chess-rs train-nnue`).
+  - Default quantized perspective **`(4×768 -> 256)x2 -> 8` SCReLU NNUE** (`UseNNUE = true`, 4
+    horizontally-mirrored king buckets × 8 material-count output buckets, `QB = 128`) with
+    per-perspective lazy deferred incremental accumulators, portable `i16 -> i32` auto-vectorized
+    SCReLU (`smlal` on ARM64 NEON / `vpmaddwd` on x86-64 AVX2, zero `unsafe`), 50-move urgency
+    decay, an embedded Gen-3 self-play-trained network
+    ([nnue_default.cnue](src/eval/nnue_default.cnue), `1.51 MiB` `CNUE` v3), runtime loading
+    (`EvalFile`), a pure-Rust multi-threaded **factorized AdamW NNUE trainer**
+    (`chess-rs train-nnue`), and a manual x86-64 AVX2 GitHub Actions training workflow
+    ([.github/workflows/train-nnue.yml](.github/workflows/train-nnue.yml)).
   - Selectable **Tapered HCE** (`UseNNUE = false`) with jointly 818-parameter Texel-tuned PST+HCE
     weights, lockless `PawnTable`, pawn structure, passed-pawn dynamics (Tarrasch rook-behind-passer,
     unblocked/connected passers, king proximity), safe mobility, king safety, bishop pair,

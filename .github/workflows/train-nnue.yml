@@ -1,0 +1,109 @@
+# Manual x86-64 AVX2 workflow for sharded NNUE self-play datagen + pure-Rust AdamW training.
+name: Train NNUE
+
+on:
+  workflow_dispatch:
+    inputs:
+      games_per_shard:
+        description: "Self-play games per shard (4 parallel shards total)"
+        required: false
+        default: "25000"
+      nodes:
+        description: "Search nodes per move during self-play datagen"
+        required: false
+        default: "4000"
+      epochs:
+        description: "AdamW training epochs"
+        required: false
+        default: "25"
+      blend_pct:
+        description: "Search-eval blend percentage (0..100; 70 = 70% search / 30% outcome)"
+        required: false
+        default: "70"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-C target-feature=+avx2"
+
+jobs:
+  datagen:
+    name: Datagen shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: train-nnue-avx2
+
+      - name: Build release binary (AVX2)
+        run: cargo build --release
+
+      - name: Generate self-play shard
+        run: |
+          threads=$(nproc)
+          seed=$((20270000 + ${{ matrix.shard }} * 10007))
+          ./target/release/chess-rs datagen \
+            --output "shard-${{ matrix.shard }}.txt" \
+            --games "${{ inputs.games_per_shard }}" \
+            --threads "$threads" \
+            --nodes "${{ inputs.nodes }}" \
+            --random-plies 8 \
+            --max-per-game 28 \
+            --seed "$seed"
+          wc -l "shard-${{ matrix.shard }}.txt"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: datagen-shard-${{ matrix.shard }}
+          path: shard-${{ matrix.shard }}.txt
+          retention-days: 7
+
+  train:
+    name: Train CNUE v3 (AVX2)
+    needs: datagen
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: train-nnue-avx2
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: datagen-shard-*
+          path: shards
+          merge-multiple: true
+
+      - name: Build release binary (AVX2)
+        run: cargo build --release
+
+      - name: Train (4x768 -> 256)x2 -> 8 NNUE
+        run: |
+          threads=$(nproc)
+          ./target/release/chess-rs train-nnue \
+            --dataset shards/shard-1.txt \
+            --dataset shards/shard-2.txt \
+            --dataset shards/shard-3.txt \
+            --dataset shards/shard-4.txt \
+            --output nnue_trained.cnue \
+            --epochs "${{ inputs.epochs }}" \
+            --batch-size 16384 \
+            --threads "$threads" \
+            --blend-pct "${{ inputs.blend_pct }}" \
+            --lr-e4 5 \
+            --seed 20270101 | tee train.log
+          ls -lh nnue_trained.cnue
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nnue-trained-v3
+          path: |
+            nnue_trained.cnue
+            train.log
+          retention-days: 30

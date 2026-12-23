@@ -117,3 +117,17 @@ Numbered log of design decisions and their rationale.
      v1.1 by **`+147.2 Elo` H2H** (`+31 =22 -7`, 60g), cut `bench 10` nodes by another `-15.6%`
      (`914,377` nodes in `0.392s`), lifted 1-CPU to **~2970–2990**, and lifted 4-CPU to
      **~3075–3090 Stockfish 19 `UCI_Elo`** (`3100: 44.4%`, `3190: 36.1%`).
+- **D20 — Stage 5 Horizontally-Mirrored 4-King-Bucket Factorized NNUE (`CNUE` v3) + AVX2 Training
+  Workflow:** Upgraded NNUE input representation to `4` mirrored king buckets (`a1..b2`, `c1..d2`,
+  `a3..d4`, `a5..d8`, mirroring piece files horizontally whenever the perspective king is on
+  `e..=h`) with per-perspective lazy valid-flag accumulator updates in `Searcher` (only refreshing
+  the moving side's perspective when its king crosses a bucket/mirror boundary) and bumped output
+  quantization `QB = 64 -> 128` (halving rounding error while keeping `|w| <= 127` for overflow-free
+  NEON `smlal` / AVX2 `vpmaddwd`). Fishtest A/B rejected unfactorized `HL = 512` (`-114 Elo` due to
+  overfitting + 25% NPS drop) and selected **factorized `HL = 256`** (`W_eff = ft_shared + ft_bucket`,
+  folded at quantization time for zero runtime cost, unseen-game block validation, `lr = 0.0005`
+  to account for the 2x factorized Adam step). Trained on **4,771,622** quiet samples (adding 60k
+  Gen-3 king-bucket NNUE games), it beats `v0.1.0` by **`+52.5 Elo` H2H** (`+33 =26 -21`, 80g),
+  cuts `bench 11` nodes by `-5.1%` (`1,740,564` in `0.675s`), and lifts **1-CPU** to **~3070–3100**
+  (`2950: 52.5%`, **`3100: 55.0%`**, **`3190: 40.0%`**). Added `.github/workflows/train-nnue.yml`
+  for manual 4-shard x86-64 AVX2 datagen and training on GitHub Actions.

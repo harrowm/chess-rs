@@ -21,13 +21,15 @@ dual-licensed `MIT OR Apache-2.0`.
   static-eval correction history (`CorrHist`), per-line-capped Singular Extensions + Multi-Cut,
   ProbCut, RFP, razoring, NMP, IIR, LMR, LMP, history leaf pruning, futility & quiet/capture SEE
   pruning, Lazy SMP (`Threads = 1..64`).
-- Current eval: Embedded quantized perspective `(768->256)x2->8` SCReLU NNUE (`src/eval/nnue.rs`,
-  `src/eval/nnue_default.cnue`, 8 material output buckets, `UseNNUE = true` by default) with lazy
-  deferred per-ply incremental accumulators in `Searcher`, portable `i16->i32` auto-vectorized
-  SCReLU (`smlal` / `vpmaddwd`), pure-Rust multi-threaded AdamW trainer (`src/eval/nnue_train.rs`,
-  `chess-rs train-nnue`), NNUE-powered self-play datagen (`src/engine/datagen.rs`), plus selectable
-  jointly 818-param Texel-tuned Tapered HCE (`src/eval/hce.rs`, `UseNNUE = false`), standard
-  Polyglot `.bin` opening books (`OwnBook` / `BookFile`), and elementary endgame WDL oracle.
+- Current eval: Embedded quantized perspective `(4x768->256)x2->8` SCReLU NNUE (`src/eval/nnue.rs`,
+  `src/eval/nnue_default.cnue`, 4 mirrored king buckets × 8 material output buckets, `QB = 128`,
+  `UseNNUE = true` by default) with per-perspective lazy deferred incremental accumulators in
+  `Searcher`, portable `i16->i32` auto-vectorized SCReLU (`smlal` / `vpmaddwd`), pure-Rust
+  multi-threaded factorized AdamW trainer (`src/eval/nnue_train.rs`, `chess-rs train-nnue`),
+  NNUE-powered self-play datagen (`src/engine/datagen.rs`), x86-64 AVX2 GitHub Actions training
+  workflow (`.github/workflows/train-nnue.yml`), plus selectable jointly 818-param Texel-tuned
+  Tapered HCE (`src/eval/hce.rs`, `UseNNUE = false`), standard Polyglot `.bin` opening books
+  (`OwnBook` / `BookFile`), and elementary endgame WDL oracle.
 
 ## Verification & Quality Gates
 

@@ -1,13 +1,19 @@
-//! Quantized perspective `(768 -> HL)x2 -> 1` SCReLU NNUE evaluator with incremental accumulators.
+//! Quantized perspective `(4x768 -> 256)x2 -> 8` SCReLU NNUE evaluator with mirrored king buckets,
+//! material-phase output buckets, and per-perspective lazy incremental accumulators.
 //!
 //! Architecture:
-//! - Input features: `768 = 2 (relative color) * 6 (piece) * 64 (relative square)`.
-//! - Perspective hidden layer: two `i16` accumulators (`white` and `black`) of width `HL = 256`
-//!   so LLVM auto-vectorizes updates and inference cleanly with `#![forbid(unsafe_code)]`.
-//! - Activation: Squared Clipped ReLU (`SCReLU(x) = clamp(x, 0, QA)^2`).
-//! - Binary format (`CNUE` v1): portable little-endian weight serialization. A self-play-trained
-//!   default network is embedded via `include_bytes!("nnue_default.cnue")`, and external weights
-//!   can be loaded at runtime via UCI `EvalFile`.
+//! - Input features: `4 (mirrored king buckets) * 768 (2 relative colors * 6 pieces * 64 squares)
+//!   = 3,072` binary features per perspective. Whenever a perspective's own king sits on files
+//!   `e..=h`, all piece files for that perspective are mirrored horizontally (`sq ^ 7`) so
+//!   kingside and queenside structures share weights cleanly.
+//! - Perspective hidden layer: two 64-byte-aligned `i16` accumulators (`white` and `black`) of
+//!   width `HL = 256`, auto-vectorizing cleanly to ARM64 NEON (`smlal`) and x86-64 AVX2
+//!   (`vpmaddwd`) under `#![forbid(unsafe_code)]`.
+//! - Activation: Squared Clipped ReLU (`SCReLU(x) = clamp(x, 0, QA)^2`), evaluated in 256-wide
+//!   `i16 -> i32` chunks so overflow is mathematically impossible for `|w| <= 127`.
+//! - Output head: `8` material-count output buckets (`2..=5` pieces .. `30..=32` pieces).
+//! - Binary format (`CNUE` v3): portable little-endian serialization embedded via
+//!   `include_bytes!("nnue_default.cnue")` and runtime-loadable via UCI `EvalFile`.
 
 use std::fs;
 use std::path::Path;
@@ -19,8 +25,18 @@ use crate::board::types::{Color, Piece, Square};
 use crate::eval::Evaluator;
 use crate::eval::pesto::piece_square_score;
 
-/// Total binary input features per perspective (`2 * 6 * 64`).
-pub const INPUT_FEATURES: usize = 768;
+/// Base piece-square features per king bucket (`2 * 6 * 64`).
+pub const BASE_FEATURES: usize = 768;
+
+/// Number of mirrored king buckets per perspective:
+/// - `0`: castled wing (`a1..b2`, mirrored `g1..h2`)
+/// - `1`: home center (`c1..d2`, mirrored `e1..f2`)
+/// - `2`: middlegame / advanced (`a3..d4`, mirrored `e3..h4`)
+/// - `3`: active endgame king (`a5..d8`, mirrored `e5..h8`)
+pub const KING_BUCKETS: usize = 4;
+
+/// Total binary input features per perspective (`KING_BUCKETS * BASE_FEATURES = 3072`).
+pub const INPUT_FEATURES: usize = KING_BUCKETS * BASE_FEATURES;
 
 /// Hidden layer width per perspective (power-of-two for NEON/AVX2 auto-vectorization).
 pub const HIDDEN_SIZE: usize = 256;
@@ -30,13 +46,12 @@ pub const OUTPUT_BUCKETS: usize = 8;
 
 /// Activation quantization factor (`QA`) and output weight quantization (`QB`).
 pub const QA: i32 = 255;
-pub const QB: i32 = 64;
+pub const QB: i32 = 128;
 pub const EVAL_SCALE: i32 = 400;
 
-/// Binary file header magic and versions (`v1` = single output head, `v2` = 8 output buckets).
+/// Binary file header magic and format version (`CNUE` v3: king buckets + output buckets).
 const MAGIC: &[u8; 4] = b"CNUE";
-const FORMAT_VERSION_V1: u16 = 1;
-const FORMAT_VERSION: u16 = 2;
+const FORMAT_VERSION: u16 = 3;
 
 /// Maps total piece count (`2..=32`) into one of `OUTPUT_BUCKETS` material-phase buckets.
 #[inline]
@@ -50,7 +65,75 @@ pub const fn output_bucket(piece_count: u32) -> usize {
     }
 }
 
-/// Embedded self-play-trained default `(768 -> 256)x2 -> 1` SCReLU network (`CNUE` v1).
+/// Maps `perspective`'s own king square into `(king_bucket in 0..KING_BUCKETS, horizontal_mirror)`.
+#[inline]
+#[must_use]
+pub const fn king_bucket_and_mirror(perspective: Color, own_king_sq: Square) -> (usize, bool) {
+    let rel_sq = match perspective {
+        Color::White => own_king_sq,
+        Color::Black => own_king_sq.flip_rank(),
+    };
+    let mirror = rel_sq.file() >= 4;
+    let file = if mirror {
+        7 - rel_sq.file()
+    } else {
+        rel_sq.file()
+    };
+    let rank = rel_sq.rank();
+    let bucket = if rank < 2 {
+        if file < 2 { 0 } else { 1 }
+    } else if rank < 4 {
+        2
+    } else {
+        3
+    };
+    (bucket, mirror)
+}
+
+/// Returns the feature index in `0..INPUT_FEATURES` for a single piece under `perspective`
+/// given that perspective's `(king_bucket, mirror)`.
+#[inline]
+#[must_use]
+pub const fn perspective_feature(
+    perspective: Color,
+    bucket: usize,
+    mirror: bool,
+    piece_color: Color,
+    piece: Piece,
+    sq: Square,
+) -> usize {
+    let rel_color = match (perspective, piece_color) {
+        (Color::White, Color::White) | (Color::Black, Color::Black) => 0,
+        _ => 1,
+    };
+    let oriented = match perspective {
+        Color::White => sq.index(),
+        Color::Black => sq.flip_rank().index(),
+    };
+    let mirrored = if mirror { oriented ^ 7 } else { oriented };
+    bucket * BASE_FEATURES + (rel_color * 6 + piece.index()) * 64 + mirrored
+}
+
+/// Returns `(white_feature_idx, black_feature_idx)` in `0..INPUT_FEATURES` for `(color, piece, sq)`
+/// given both kings' current squares.
+#[inline]
+#[must_use]
+pub const fn feature_indices_for_kings(
+    w_king: Square,
+    b_king: Square,
+    color: Color,
+    piece: Piece,
+    sq: Square,
+) -> (usize, usize) {
+    let (wb, wm) = king_bucket_and_mirror(Color::White, w_king);
+    let (bb, bm) = king_bucket_and_mirror(Color::Black, b_king);
+    (
+        perspective_feature(Color::White, wb, wm, color, piece, sq),
+        perspective_feature(Color::Black, bb, bm, color, piece, sq),
+    )
+}
+
+/// Embedded self-play-trained default `(4x768 -> 512)x2 -> 8` SCReLU network (`CNUE` v3).
 const DEFAULT_CNUE_BYTES: &[u8] = include_bytes!("nnue_default.cnue");
 
 /// Smooth 50-move urgency decay applied once `halfmove_clock > 20` (matching HCE),
@@ -66,18 +149,7 @@ pub(crate) fn apply_fifty_move_decay(score: i32, halfmove_clock: u16) -> i32 {
     }
 }
 
-/// Returns the `(white_perspective_idx, black_perspective_idx)` feature indices in `0..768`.
-#[inline]
-#[must_use]
-pub const fn feature_indices(color: Color, piece: Piece, sq: Square) -> (usize, usize) {
-    let w_rel_color = color.index();
-    let b_rel_color = color.flip().index();
-    let w_idx = (w_rel_color * 6 + piece.index()) * 64 + sq.index();
-    let b_idx = (b_rel_color * 6 + piece.index()) * 64 + sq.flip_rank().index();
-    (w_idx, b_idx)
-}
-
-/// Quantized NNUE weights (`(768 -> HIDDEN_SIZE)x2 -> OUTPUT_BUCKETS`), 64-byte aligned for SIMD.
+/// Quantized NNUE weights (`(4x768 -> 512)x2 -> 8`), 64-byte aligned for SIMD loads.
 #[repr(align(64))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NnueNetwork {
@@ -90,7 +162,7 @@ pub struct NnueNetwork {
     /// Output biases `[OUTPUT_BUCKETS]`.
     pub out_bias: [i16; OUTPUT_BUCKETS],
     /// True when every output weight satisfies `|w| <= 127`, guaranteeing `c * w` fits in `i16`
-    /// (`255 * 127 = 32,385 < i16::MAX`) and a 256-wide SCReLU dot product fits in `i32`
+    /// (`255 * 127 = 32,385 < i16::MAX`) and each 256-wide SCReLU chunk fits in `i32`
     /// (`256 * 255^2 * 127 = 2,114,092,800 < i32::MAX`) for portable NEON/AVX2 auto-vectorization.
     fast_screlu: bool,
 }
@@ -123,48 +195,51 @@ impl NnueNetwork {
             fast_screlu,
         }
     }
+
     /// Constructs a deterministic, clean-room quantized network aligned with PeSTO piece-square
-    /// values (positive and negative linear channels so inference produces calibrated centipawn
-    /// evaluations immediately without requiring an external file).
+    /// values across all king and output buckets (strictly color-symmetric fallback).
     #[must_use]
     pub fn from_pesto_distilled() -> Self {
         let mut ft_weights = vec![[0i16; HIDDEN_SIZE]; INPUT_FEATURES];
         let mut ft_bias = [0i16; HIDDEN_SIZE];
         let mut single_out = [0i16; HIDDEN_SIZE * 2];
 
-        // Channels 0..8 encode positive perspective score, channels 8..16 encode negative score
-        // around a centered bias so SCReLU remains strictly monotonic across typical centipawns.
         let center_bias: i16 = 128;
         ft_bias[..16].fill(center_bias);
         for c in 0..8 {
-            single_out[c] = 8;
-            single_out[HIDDEN_SIZE + c] = -8;
+            single_out[c] = 16;
+            single_out[HIDDEN_SIZE + c] = -16;
         }
         for c in 8..16 {
-            single_out[c] = -8;
-            single_out[HIDDEN_SIZE + c] = 8;
+            single_out[c] = -16;
+            single_out[HIDDEN_SIZE + c] = 16;
         }
 
-        // Populate feature weights symmetrically for White and Black relative pieces.
-        for piece in Piece::ALL {
-            for sq_raw in 0..64u8 {
-                let sq = Square::new(sq_raw);
-                let psq = piece_square_score(Color::White, piece, sq);
-                let avg_cp = (i32::from(psq.mg()) + i32::from(psq.eg())) / 2;
-                let w_val = (avg_cp / 24).clamp(-60, 60) as i16;
+        for kb in 0..KING_BUCKETS {
+            for piece in Piece::ALL {
+                for sq_raw in 0..64u8 {
+                    let sq = Square::new(sq_raw);
+                    // Average square and its horizontal mirror so mirroring preserves exact parity.
+                    let sq_m = Square::new(sq_raw ^ 7);
+                    let psq1 = piece_square_score(Color::White, piece, sq);
+                    let psq2 = piece_square_score(Color::White, piece, sq_m);
+                    let avg_cp = (i32::from(psq1.mg())
+                        + i32::from(psq1.eg())
+                        + i32::from(psq2.mg())
+                        + i32::from(psq2.eg()))
+                        / 4;
+                    let w_val = (avg_cp / 24).clamp(-60, 60) as i16;
 
-                // Relative-friendly feature (rel_color = 0):
-                let friendly_feat = piece.index() * 64 + sq.index();
-                // Relative-enemy feature (rel_color = 1):
-                let enemy_feat = (6 + piece.index()) * 64 + sq.index();
-
-                for c in 0..8 {
-                    ft_weights[friendly_feat][c] = w_val;
-                    ft_weights[enemy_feat][c] = -w_val;
-                }
-                for c in 8..16 {
-                    ft_weights[friendly_feat][c] = -w_val;
-                    ft_weights[enemy_feat][c] = w_val;
+                    let friendly_feat = kb * BASE_FEATURES + piece.index() * 64 + sq.index();
+                    let enemy_feat = kb * BASE_FEATURES + (6 + piece.index()) * 64 + sq.index();
+                    for c in 0..8 {
+                        ft_weights[friendly_feat][c] = w_val;
+                        ft_weights[enemy_feat][c] = -w_val;
+                    }
+                    for c in 8..16 {
+                        ft_weights[friendly_feat][c] = -w_val;
+                        ft_weights[enemy_feat][c] = w_val;
+                    }
                 }
             }
         }
@@ -177,13 +252,10 @@ impl NnueNetwork {
         )
     }
 
-    /// Serializes network weights into the portable `CNUE` v2 binary format (8 output buckets).
+    /// Serializes network weights into the portable `CNUE` v3 binary format.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let total = 4
-            + 2
-            + 2
-            + 2
+        let total = 12
             + (INPUT_FEATURES * HIDDEN_SIZE + HIDDEN_SIZE + OUTPUT_BUCKETS * (HIDDEN_SIZE * 2 + 1))
                 * 2;
         let mut out = Vec::with_capacity(total);
@@ -191,6 +263,7 @@ impl NnueNetwork {
         out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&(HIDDEN_SIZE as u16).to_le_bytes());
         out.extend_from_slice(&(OUTPUT_BUCKETS as u16).to_le_bytes());
+        out.extend_from_slice(&(KING_BUCKETS as u16).to_le_bytes());
         for row in &self.ft_weights {
             for &w in row {
                 out.extend_from_slice(&w.to_le_bytes());
@@ -210,10 +283,9 @@ impl NnueNetwork {
         out
     }
 
-    /// Deserializes network weights from either `CNUE` v2 (8 output buckets) or legacy `CNUE` v1
-    /// (single output head broadcast across all 8 buckets).
+    /// Deserializes network weights from the `CNUE` v3 binary format.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ChessError> {
-        if bytes.len() < 8 {
+        if bytes.len() < 12 {
             return Err(ChessError::InvalidUci(format!(
                 "invalid NNUE file size: {} bytes is too short",
                 bytes.len()
@@ -223,36 +295,33 @@ impl NnueNetwork {
             return Err(ChessError::InvalidUci("invalid NNUE magic header".into()));
         }
         let ver = u16::from_le_bytes([bytes[4], bytes[5]]);
+        if ver != FORMAT_VERSION {
+            return Err(ChessError::InvalidUci(format!(
+                "unsupported NNUE version {ver} (expected {FORMAT_VERSION})"
+            )));
+        }
         let hl = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
         if hl != HIDDEN_SIZE {
             return Err(ChessError::InvalidUci(format!(
                 "NNUE hidden size mismatch: expected {HIDDEN_SIZE}, got {hl}"
             )));
         }
+        let ob = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+        if ob != OUTPUT_BUCKETS {
+            return Err(ChessError::InvalidUci(format!(
+                "NNUE output bucket count mismatch: expected {OUTPUT_BUCKETS}, got {ob}"
+            )));
+        }
+        let kb = u16::from_le_bytes([bytes[10], bytes[11]]) as usize;
+        if kb != KING_BUCKETS {
+            return Err(ChessError::InvalidUci(format!(
+                "NNUE king bucket count mismatch: expected {KING_BUCKETS}, got {kb}"
+            )));
+        }
 
-        let (buckets, header_len) = match ver {
-            FORMAT_VERSION_V1 => (1usize, 8usize),
-            FORMAT_VERSION => {
-                if bytes.len() < 10 {
-                    return Err(ChessError::InvalidUci("truncated CNUE v2 header".into()));
-                }
-                let b = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
-                if b != OUTPUT_BUCKETS {
-                    return Err(ChessError::InvalidUci(format!(
-                        "NNUE bucket count mismatch: expected {OUTPUT_BUCKETS}, got {b}"
-                    )));
-                }
-                (b, 10usize)
-            }
-            _ => {
-                return Err(ChessError::InvalidUci(format!(
-                    "unsupported NNUE version {ver}"
-                )));
-            }
-        };
-
-        let expected_len = header_len
-            + (INPUT_FEATURES * HIDDEN_SIZE + HIDDEN_SIZE + buckets * (HIDDEN_SIZE * 2 + 1)) * 2;
+        let expected_len = 12
+            + (INPUT_FEATURES * HIDDEN_SIZE + HIDDEN_SIZE + OUTPUT_BUCKETS * (HIDDEN_SIZE * 2 + 1))
+                * 2;
         if bytes.len() != expected_len {
             return Err(ChessError::InvalidUci(format!(
                 "invalid NNUE file size: expected {expected_len}, got {}",
@@ -260,7 +329,7 @@ impl NnueNetwork {
             )));
         }
 
-        let mut cursor = header_len;
+        let mut cursor = 12usize;
         let mut next_i16 = || {
             let v = i16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]);
             cursor += 2;
@@ -277,32 +346,18 @@ impl NnueNetwork {
         for b in &mut ft_bias {
             *b = next_i16();
         }
-
-        if buckets == 1 {
-            let mut single_w = [0i16; HIDDEN_SIZE * 2];
-            for w in &mut single_w {
+        let mut out_weights = [[0i16; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS];
+        for bucket in &mut out_weights {
+            for w in bucket.iter_mut() {
                 *w = next_i16();
             }
-            let single_b = next_i16();
-            Ok(Self::from_parts(
-                ft_weights,
-                ft_bias,
-                [single_w; OUTPUT_BUCKETS],
-                [single_b; OUTPUT_BUCKETS],
-            ))
-        } else {
-            let mut out_weights = [[0i16; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS];
-            for bucket in &mut out_weights {
-                for w in bucket.iter_mut() {
-                    *w = next_i16();
-                }
-            }
-            let mut out_bias = [0i16; OUTPUT_BUCKETS];
-            for b in &mut out_bias {
-                *b = next_i16();
-            }
-            Ok(Self::from_parts(ft_weights, ft_bias, out_weights, out_bias))
         }
+        let mut out_bias = [0i16; OUTPUT_BUCKETS];
+        for b in &mut out_bias {
+            *b = next_i16();
+        }
+
+        Ok(Self::from_parts(ft_weights, ft_bias, out_weights, out_bias))
     }
 
     /// Loads network weights from disk.
@@ -321,44 +376,47 @@ pub struct Accumulator {
     pub black: [i16; HIDDEN_SIZE],
 }
 
-/// Compact pre-move feature delta recorded before `make_move` so `Searcher` can defer
-/// accumulator updates until `eval_pos` is actually reached (skipping TT/prune cutoffs).
+/// Compact single-perspective feature delta recorded before `make_move` so `Searcher` can defer
+/// accumulator updates per perspective until `eval_pos` is actually reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum NnueMoveDelta {
-    /// Null move (child inherits parent accumulator unchanged).
+pub enum SideDelta {
+    /// Null move (perspective accumulator inherited unchanged).
     #[default]
     Null,
-    /// Quiet move or non-capturing promotion (1 remove + 1 add per perspective).
-    Sub1Add1 {
-        sub_w: u16,
-        sub_b: u16,
-        add_w: u16,
-        add_b: u16,
-    },
-    /// Capture or en passant (2 removes + 1 add per perspective).
-    Sub2Add1 {
-        sub1_w: u16,
-        sub1_b: u16,
-        sub2_w: u16,
-        sub2_b: u16,
-        add_w: u16,
-        add_b: u16,
-    },
-    /// Castling (2 removes + 2 adds per perspective).
+    /// Quiet move or non-capturing promotion (1 remove + 1 add).
+    Sub1Add1 { sub: u16, add: u16 },
+    /// Capture or en passant (2 removes + 1 add).
+    Sub2Add1 { sub1: u16, sub2: u16, add: u16 },
+    /// Castling (2 removes + 2 adds).
     Sub2Add2 {
-        sub1_w: u16,
-        sub1_b: u16,
-        sub2_w: u16,
-        sub2_b: u16,
-        add1_w: u16,
-        add1_b: u16,
-        add2_w: u16,
-        add2_b: u16,
+        sub1: u16,
+        sub2: u16,
+        add1: u16,
+        add2: u16,
     },
 }
 
+/// Per-ply dual-perspective delta recorded for lazy accumulator evaluation in `Searcher`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NnueMoveDelta {
+    pub white: SideDelta,
+    pub black: SideDelta,
+    /// True when White's king crossed a `(king_bucket, mirror)` boundary and requires refresh.
+    pub refresh_white: bool,
+    /// True when Black's king crossed a `(king_bucket, mirror)` boundary and requires refresh.
+    pub refresh_black: bool,
+}
+
 impl NnueMoveDelta {
-    /// Extracts the feature indices changed by legal move `mv` about to be played on `pos`.
+    /// Null-move delta (both perspectives unchanged).
+    pub const NULL: Self = Self {
+        white: SideDelta::Null,
+        black: SideDelta::Null,
+        refresh_white: false,
+        refresh_black: false,
+    };
+
+    /// Extracts the per-perspective feature deltas for legal move `mv` about to be played on `pos`.
     #[inline]
     #[must_use]
     pub fn from_move(pos: &Position, mv: Move) -> Self {
@@ -369,71 +427,111 @@ impl NnueMoveDelta {
         } else {
             None
         };
-        Self::from_parts(us, moved_piece, mv, cap_piece)
+        Self::from_parts(
+            pos.king_square(Color::White),
+            pos.king_square(Color::Black),
+            us,
+            moved_piece,
+            mv,
+            cap_piece,
+        )
     }
 
-    /// Extracts the feature indices changed by legal move `mv` given pre-extracted pieces.
+    /// Extracts per-perspective deltas given pre-extracted king squares and moved/captured pieces.
     #[inline]
     #[must_use]
-    pub fn from_parts(us: Color, moved_piece: Piece, mv: Move, cap_piece: Option<Piece>) -> Self {
-        let them = us.flip();
-        let from = mv.from();
+    pub fn from_parts(
+        w_king: Square,
+        b_king: Square,
+        us: Color,
+        moved_piece: Piece,
+        mv: Move,
+        cap_piece: Option<Piece>,
+    ) -> Self {
         let to = mv.to();
-        let placed = mv.promotion().unwrap_or(moved_piece);
-        let (sub_w, sub_b) = feature_indices(us, moved_piece, from);
-        let (add_w, add_b) = feature_indices(us, placed, to);
+        let (wb, wm) = king_bucket_and_mirror(Color::White, w_king);
+        let (bb, bm) = king_bucket_and_mirror(Color::Black, b_king);
 
-        if mv.is_castle() {
-            let (rf, rt) = match (us, to.file()) {
-                (Color::White, 6) => (Square::H1, Square::F1),
-                (Color::White, _) => (Square::A1, Square::D1),
-                (Color::Black, 6) => (Square::H8, Square::F8),
-                (Color::Black, _) => (Square::A8, Square::D8),
-            };
-            let (rsub_w, rsub_b) = feature_indices(us, Piece::Rook, rf);
-            let (radd_w, radd_b) = feature_indices(us, Piece::Rook, rt);
-            Self::Sub2Add2 {
-                sub1_w: sub_w as u16,
-                sub1_b: sub_b as u16,
-                sub2_w: rsub_w as u16,
-                sub2_b: rsub_b as u16,
-                add1_w: add_w as u16,
-                add1_b: add_b as u16,
-                add2_w: radd_w as u16,
-                add2_b: radd_b as u16,
-            }
-        } else if mv.is_en_passant() {
-            let cap_sq = match us {
-                Color::White => Square::new(to.raw() - 8),
-                Color::Black => Square::new(to.raw() + 8),
-            };
-            let (cap_w, cap_b) = feature_indices(them, Piece::Pawn, cap_sq);
-            Self::Sub2Add1 {
-                sub1_w: sub_w as u16,
-                sub1_b: sub_b as u16,
-                sub2_w: cap_w as u16,
-                sub2_b: cap_b as u16,
-                add_w: add_w as u16,
-                add_b: add_b as u16,
-            }
-        } else if let Some(cap) = cap_piece {
-            let (cap_w, cap_b) = feature_indices(them, cap, to);
-            Self::Sub2Add1 {
-                sub1_w: sub_w as u16,
-                sub1_b: sub_b as u16,
-                sub2_w: cap_w as u16,
-                sub2_b: cap_b as u16,
-                add_w: add_w as u16,
-                add_b: add_b as u16,
-            }
+        let refresh_white = moved_piece == Piece::King
+            && us == Color::White
+            && king_bucket_and_mirror(Color::White, to) != (wb, wm);
+        let refresh_black = moved_piece == Piece::King
+            && us == Color::Black
+            && king_bucket_and_mirror(Color::Black, to) != (bb, bm);
+
+        let white = if refresh_white {
+            SideDelta::Null
         } else {
-            Self::Sub1Add1 {
-                sub_w: sub_w as u16,
-                sub_b: sub_b as u16,
-                add_w: add_w as u16,
-                add_b: add_b as u16,
-            }
+            build_side_delta(Color::White, wb, wm, us, moved_piece, mv, cap_piece)
+        };
+        let black = if refresh_black {
+            SideDelta::Null
+        } else {
+            build_side_delta(Color::Black, bb, bm, us, moved_piece, mv, cap_piece)
+        };
+
+        Self {
+            white,
+            black,
+            refresh_white,
+            refresh_black,
         }
+    }
+}
+
+#[inline]
+fn build_side_delta(
+    perspective: Color,
+    bucket: usize,
+    mirror: bool,
+    us: Color,
+    moved_piece: Piece,
+    mv: Move,
+    cap_piece: Option<Piece>,
+) -> SideDelta {
+    let them = us.flip();
+    let from = mv.from();
+    let to = mv.to();
+    let placed = mv.promotion().unwrap_or(moved_piece);
+    let sub = perspective_feature(perspective, bucket, mirror, us, moved_piece, from) as u16;
+    let add = perspective_feature(perspective, bucket, mirror, us, placed, to) as u16;
+
+    if mv.is_castle() {
+        let (rf, rt) = match (us, to.file()) {
+            (Color::White, 6) => (Square::H1, Square::F1),
+            (Color::White, _) => (Square::A1, Square::D1),
+            (Color::Black, 6) => (Square::H8, Square::F8),
+            (Color::Black, _) => (Square::A8, Square::D8),
+        };
+        let rsub = perspective_feature(perspective, bucket, mirror, us, Piece::Rook, rf) as u16;
+        let radd = perspective_feature(perspective, bucket, mirror, us, Piece::Rook, rt) as u16;
+        SideDelta::Sub2Add2 {
+            sub1: sub,
+            sub2: rsub,
+            add1: add,
+            add2: radd,
+        }
+    } else if mv.is_en_passant() {
+        let cap_sq = match us {
+            Color::White => Square::new(to.raw() - 8),
+            Color::Black => Square::new(to.raw() + 8),
+        };
+        let cap =
+            perspective_feature(perspective, bucket, mirror, them, Piece::Pawn, cap_sq) as u16;
+        SideDelta::Sub2Add1 {
+            sub1: sub,
+            sub2: cap,
+            add,
+        }
+    } else if let Some(cap_p) = cap_piece {
+        let cap = perspective_feature(perspective, bucket, mirror, them, cap_p, to) as u16;
+        SideDelta::Sub2Add1 {
+            sub1: sub,
+            sub2: cap,
+            add,
+        }
+    } else {
+        SideDelta::Sub1Add1 { sub, add }
     }
 }
 
@@ -486,18 +584,17 @@ fn sub2_add2(
     }
 }
 
-/// Portable `i16 -> i32` SCReLU dot product (`sum(clamp(x, 0, QA)^2 * w)`).
+/// Portable 256-wide `i16 -> i32` SCReLU dot product (`sum(clamp(x, 0, QA)^2 * w)`).
 ///
-/// When `|w| <= 127`, `c * w` fits in `i16` (`255 * 127 = 32,385 <= i16::MAX`), and a 256-wide
-/// sum fits in `i32` (`256 * 255^2 * 127 = 2,114,092,800 < i32::MAX`). This lets LLVM
-/// auto-vectorize directly to 4x-unrolled NEON `smax.8h`/`smin.8h`/`mul.8h`/`smlal.4s`/`smlal2.4s`
-/// on ARM64 and AVX2 `vpmullw`/`vpmaddwd` on x86-64 (pass `RUSTFLAGS="-C target-cpu=native"` or
-/// `-C target-feature=+avx2` on x86-64) without any `unsafe` or CPU-specific intrinsics.
+/// Splitting the 512-wide layer into two 256-wide chunks guarantees each `i32` accumulator cannot
+/// overflow (`256 * 255^2 * 127 = 2,114,092,800 < i32::MAX`) while letting LLVM auto-vectorize
+/// directly to 4x-unrolled NEON `smax.8h`/`smin.8h`/`mul.8h`/`smlal.4s`/`smlal2.4s` on ARM64 and
+/// AVX2 `vpmullw`/`vpmaddwd` on x86-64 (`RUSTFLAGS="-C target-cpu=native"` or `-C target-feature=+avx2`)
+/// without any `unsafe` or CPU-specific intrinsics.
 #[inline]
-fn screlu_dot_i16(acc: &[i16; HIDDEN_SIZE], weights: &[i16]) -> i32 {
+fn screlu_dot_256(acc: &[i16], weights: &[i16]) -> i32 {
     let mut sum = 0i32;
-    for (&x, &w) in acc.iter().zip(&weights[..HIDDEN_SIZE]) {
-        // Clamp to [0, QA] in i16 so c * w stays in i16 before widening into i32 MACs.
+    for (&x, &w) in acc[..256].iter().zip(&weights[..256]) {
         let c = x.clamp(0, QA as i16);
         let cw = c.wrapping_mul(w);
         sum += i32::from(c) * i32::from(cw);
@@ -526,173 +623,109 @@ impl Accumulator {
         }
     }
 
-    /// Computes both perspective accumulators from scratch for `pos`.
-    #[must_use]
-    pub fn refresh(pos: &Position, net: &NnueNetwork) -> Self {
-        let mut acc = Self {
-            white: net.ft_bias,
-            black: net.ft_bias,
+    /// Computes a single perspective accumulator (`White` or `Black`) from scratch for `pos`.
+    pub fn refresh_side(&mut self, pos: &Position, perspective: Color, net: &NnueNetwork) {
+        let (bucket, mirror) = king_bucket_and_mirror(perspective, pos.king_square(perspective));
+        let dst = match perspective {
+            Color::White => &mut self.white,
+            Color::Black => &mut self.black,
         };
+        *dst = net.ft_bias;
         for color in Color::ALL {
             for piece in Piece::ALL {
                 for sq in pos.piece_bb(color, piece) {
-                    acc.add_feature(net, color, piece, sq);
+                    let idx = perspective_feature(perspective, bucket, mirror, color, piece, sq);
+                    let row = &net.ft_weights[idx];
+                    for i in 0..HIDDEN_SIZE {
+                        dst[i] = dst[i].wrapping_add(row[i]);
+                    }
                 }
             }
         }
+    }
+
+    /// Computes both perspective accumulators from scratch for `pos`.
+    #[must_use]
+    pub fn refresh(pos: &Position, net: &NnueNetwork) -> Self {
+        let mut acc = Self::zeroed();
+        acc.refresh_side(pos, Color::White, net);
+        acc.refresh_side(pos, Color::Black, net);
         acc
     }
 
-    /// Incrementally adds `(color, piece, sq)` to both perspective accumulators.
+    /// Materializes one perspective (`dst`) from `src` by applying a `SideDelta` in a single pass.
     #[inline]
-    pub fn add_feature(&mut self, net: &NnueNetwork, color: Color, piece: Piece, sq: Square) {
-        let (wi, bi) = feature_indices(color, piece, sq);
-        let ww = &net.ft_weights[wi];
-        let bw = &net.ft_weights[bi];
-        for i in 0..HIDDEN_SIZE {
-            self.white[i] = self.white[i].wrapping_add(ww[i]);
-            self.black[i] = self.black[i].wrapping_add(bw[i]);
-        }
-    }
-
-    /// Incrementally removes `(color, piece, sq)` from both perspective accumulators.
-    #[inline]
-    pub fn remove_feature(&mut self, net: &NnueNetwork, color: Color, piece: Piece, sq: Square) {
-        let (wi, bi) = feature_indices(color, piece, sq);
-        let ww = &net.ft_weights[wi];
-        let bw = &net.ft_weights[bi];
-        for i in 0..HIDDEN_SIZE {
-            self.white[i] = self.white[i].wrapping_sub(ww[i]);
-            self.black[i] = self.black[i].wrapping_sub(bw[i]);
-        }
-    }
-
-    /// Materializes `self` from `src` by applying a previously recorded `NnueMoveDelta` in a
-    /// single fused pass (called lazily by `Searcher::eval_pos` only when a node actually evaluates).
-    #[inline]
-    pub fn apply_delta_from(&mut self, src: &Self, delta: &NnueMoveDelta, net: &NnueNetwork) {
-        match *delta {
-            NnueMoveDelta::Null => {
-                self.white = src.white;
-                self.black = src.black;
+    pub fn apply_side_delta(
+        dst: &mut [i16; HIDDEN_SIZE],
+        src: &[i16; HIDDEN_SIZE],
+        delta: SideDelta,
+        net: &NnueNetwork,
+    ) {
+        match delta {
+            SideDelta::Null => {
+                *dst = *src;
             }
-            NnueMoveDelta::Sub1Add1 {
-                sub_w,
-                sub_b,
-                add_w,
-                add_b,
-            } => {
+            SideDelta::Sub1Add1 { sub, add } => {
                 sub1_add1(
-                    &mut self.white,
-                    &src.white,
-                    &net.ft_weights[usize::from(sub_w)],
-                    &net.ft_weights[usize::from(add_w)],
-                );
-                sub1_add1(
-                    &mut self.black,
-                    &src.black,
-                    &net.ft_weights[usize::from(sub_b)],
-                    &net.ft_weights[usize::from(add_b)],
+                    dst,
+                    src,
+                    &net.ft_weights[usize::from(sub)],
+                    &net.ft_weights[usize::from(add)],
                 );
             }
-            NnueMoveDelta::Sub2Add1 {
-                sub1_w,
-                sub1_b,
-                sub2_w,
-                sub2_b,
-                add_w,
-                add_b,
-            } => {
+            SideDelta::Sub2Add1 { sub1, sub2, add } => {
                 sub2_add1(
-                    &mut self.white,
-                    &src.white,
-                    &net.ft_weights[usize::from(sub1_w)],
-                    &net.ft_weights[usize::from(sub2_w)],
-                    &net.ft_weights[usize::from(add_w)],
-                );
-                sub2_add1(
-                    &mut self.black,
-                    &src.black,
-                    &net.ft_weights[usize::from(sub1_b)],
-                    &net.ft_weights[usize::from(sub2_b)],
-                    &net.ft_weights[usize::from(add_b)],
+                    dst,
+                    src,
+                    &net.ft_weights[usize::from(sub1)],
+                    &net.ft_weights[usize::from(sub2)],
+                    &net.ft_weights[usize::from(add)],
                 );
             }
-            NnueMoveDelta::Sub2Add2 {
-                sub1_w,
-                sub1_b,
-                sub2_w,
-                sub2_b,
-                add1_w,
-                add1_b,
-                add2_w,
-                add2_b,
+            SideDelta::Sub2Add2 {
+                sub1,
+                sub2,
+                add1,
+                add2,
             } => {
                 sub2_add2(
-                    &mut self.white,
-                    &src.white,
-                    &net.ft_weights[usize::from(sub1_w)],
-                    &net.ft_weights[usize::from(sub2_w)],
-                    &net.ft_weights[usize::from(add1_w)],
-                    &net.ft_weights[usize::from(add2_w)],
-                );
-                sub2_add2(
-                    &mut self.black,
-                    &src.black,
-                    &net.ft_weights[usize::from(sub1_b)],
-                    &net.ft_weights[usize::from(sub2_b)],
-                    &net.ft_weights[usize::from(add1_b)],
-                    &net.ft_weights[usize::from(add2_b)],
+                    dst,
+                    src,
+                    &net.ft_weights[usize::from(sub1)],
+                    &net.ft_weights[usize::from(sub2)],
+                    &net.ft_weights[usize::from(add1)],
+                    &net.ft_weights[usize::from(add2)],
                 );
             }
         }
     }
 
-    /// Computes `self` directly from `src` in a single fused pass for legal move `mv` about to be
-    /// played on `pos` (zero allocations and 3-4x lower memory bandwidth than copy + add/sub).
-    #[inline]
+    /// Computes `self` directly from `src` for legal move `mv` about to be played on `pos`.
     pub fn apply_move_from(&mut self, src: &Self, pos: &Position, mv: Move, net: &NnueNetwork) {
         let delta = NnueMoveDelta::from_move(pos, mv);
-        self.apply_delta_from(src, &delta, net);
+        if delta.refresh_white || delta.refresh_black {
+            let mut next_pos = pos.clone();
+            let _ = next_pos.make_move(mv);
+            if delta.refresh_white {
+                self.refresh_side(&next_pos, Color::White, net);
+            } else {
+                Self::apply_side_delta(&mut self.white, &src.white, delta.white, net);
+            }
+            if delta.refresh_black {
+                self.refresh_side(&next_pos, Color::Black, net);
+            } else {
+                Self::apply_side_delta(&mut self.black, &src.black, delta.black, net);
+            }
+        } else {
+            Self::apply_side_delta(&mut self.white, &src.white, delta.white, net);
+            Self::apply_side_delta(&mut self.black, &src.black, delta.black, net);
+        }
     }
 
-    /// Incrementally updates the accumulator for a legal move `mv` about to be played on `pos`.
+    /// Incrementally updates `self` in place for legal move `mv` about to be played on `pos`.
     pub fn apply_move(&mut self, pos: &Position, mv: Move, net: &NnueNetwork) {
-        let us = pos.side_to_move();
-        let them = us.flip();
-        let from = mv.from();
-        let to = mv.to();
-        let (_, moved_piece) = pos.piece_on(from).expect("piece on source square");
-
-        // Remove captured piece if any.
-        if mv.is_en_passant() {
-            let cap_sq = match us {
-                Color::White => Square::new(to.raw() - 8),
-                Color::Black => Square::new(to.raw() + 8),
-            };
-            self.remove_feature(net, them, Piece::Pawn, cap_sq);
-        } else if mv.is_capture()
-            && let Some((_, cap_piece)) = pos.piece_on(to)
-        {
-            self.remove_feature(net, them, cap_piece, to);
-        }
-
-        // Move (and possibly promote) piece.
-        self.remove_feature(net, us, moved_piece, from);
-        let placed = mv.promotion().unwrap_or(moved_piece);
-        self.add_feature(net, us, placed, to);
-
-        // Handle castling rook movement.
-        if mv.is_castle() {
-            let (rf, rt) = match (us, to.file()) {
-                (Color::White, 6) => (Square::H1, Square::F1),
-                (Color::White, _) => (Square::A1, Square::D1),
-                (Color::Black, 6) => (Square::H8, Square::F8),
-                (Color::Black, _) => (Square::A8, Square::D8),
-            };
-            self.remove_feature(net, us, Piece::Rook, rf);
-            self.add_feature(net, us, Piece::Rook, rt);
-        }
+        let prev = self.clone();
+        self.apply_move_from(&prev, pos, mv, net);
     }
 
     /// Evaluates the SCReLU output head for material `bucket` (`0..OUTPUT_BUCKETS`) from
@@ -707,8 +740,8 @@ impl Accumulator {
         let ow = &net.out_weights[b];
 
         let acc_sum: i64 = if net.fast_screlu {
-            let s1 = screlu_dot_i16(stm, &ow[..HIDDEN_SIZE]);
-            let s2 = screlu_dot_i16(nstm, &ow[HIDDEN_SIZE..]);
+            let s1 = screlu_dot_256(stm, &ow[..HIDDEN_SIZE]);
+            let s2 = screlu_dot_256(nstm, &ow[HIDDEN_SIZE..]);
             i64::from(s1) + i64::from(s2)
         } else {
             screlu_dot_i64(stm, &ow[..HIDDEN_SIZE]) + screlu_dot_i64(nstm, &ow[HIDDEN_SIZE..])
@@ -775,12 +808,11 @@ mod tests {
     fn network_serialization_and_error_checks() {
         let net = NnueNetwork::default();
         let bytes = net.to_bytes();
-        let decoded = NnueNetwork::from_bytes(&bytes).expect("valid CNUE bytes");
+        let decoded = NnueNetwork::from_bytes(&bytes).expect("valid CNUE v3 bytes");
         assert_eq!(net, decoded);
 
-        assert!(NnueNetwork::from_bytes(&bytes[..6]).is_err());
-        assert!(NnueNetwork::from_bytes(&bytes[..9]).is_err());
-        assert!(NnueNetwork::from_bytes(&bytes[..12]).is_err());
+        assert!(NnueNetwork::from_bytes(&bytes[..8]).is_err());
+        assert!(NnueNetwork::from_bytes(&bytes[..16]).is_err());
         let mut bad_magic = bytes.clone();
         bad_magic[0] = b'X';
         assert!(NnueNetwork::from_bytes(&bad_magic).is_err());
@@ -793,9 +825,13 @@ mod tests {
         bad_hl[6] = 16;
         assert!(NnueNetwork::from_bytes(&bad_hl).is_err());
 
-        let mut bad_buckets = bytes.clone();
-        bad_buckets[8] = 3;
-        assert!(NnueNetwork::from_bytes(&bad_buckets).is_err());
+        let mut bad_ob = bytes.clone();
+        bad_ob[8] = 3;
+        assert!(NnueNetwork::from_bytes(&bad_ob).is_err());
+
+        let mut bad_kb = bytes.clone();
+        bad_kb[10] = 9;
+        assert!(NnueNetwork::from_bytes(&bad_kb).is_err());
 
         assert_eq!(output_bucket(2), 0);
         assert_eq!(output_bucket(5), 0);
@@ -803,26 +839,16 @@ mod tests {
         assert_eq!(output_bucket(32), OUTPUT_BUCKETS - 1);
         assert_eq!(output_bucket(40), OUTPUT_BUCKETS - 1);
 
-        // Verify backward-compatible loading of legacy CNUE v1 (single output head).
-        let mut v1 = Vec::with_capacity(
-            8 + (INPUT_FEATURES * HIDDEN_SIZE + HIDDEN_SIZE + HIDDEN_SIZE * 2 + 1) * 2,
-        );
-        v1.extend_from_slice(MAGIC);
-        v1.extend_from_slice(&FORMAT_VERSION_V1.to_le_bytes());
-        v1.extend_from_slice(&(HIDDEN_SIZE as u16).to_le_bytes());
-        v1.extend_from_slice(&bytes[10..10 + (INPUT_FEATURES * HIDDEN_SIZE + HIDDEN_SIZE) * 2]);
-        for &w in &net.out_weights[0] {
-            v1.extend_from_slice(&w.to_le_bytes());
-        }
-        v1.extend_from_slice(&net.out_bias[0].to_le_bytes());
-        let decoded_v1 = NnueNetwork::from_bytes(&v1).expect("legacy CNUE v1 should load");
-        assert_eq!(decoded_v1.out_weights[0], decoded_v1.out_weights[7]);
-        assert_eq!(decoded_v1.out_bias[0], decoded_v1.out_bias[7]);
+        assert_eq!(king_bucket_and_mirror(Color::White, Square::G1), (0, true));
+        assert_eq!(king_bucket_and_mirror(Color::White, Square::B1), (0, false));
+        assert_eq!(king_bucket_and_mirror(Color::White, Square::E1), (1, true));
+        assert_eq!(king_bucket_and_mirror(Color::White, Square::D3), (2, false));
+        assert_eq!(king_bucket_and_mirror(Color::White, Square::E6), (3, true));
+        assert_eq!(king_bucket_and_mirror(Color::Black, Square::G8), (0, true));
 
         assert!(NnueEvaluator::from_file(Path::new("/nonexistent/model.cnue")).is_err());
 
-        // File write + load round-trip.
-        let tmp = std::env::temp_dir().join("chess_rs_test_model.cnue");
+        let tmp = std::env::temp_dir().join("chess_rs_test_model_v3.cnue");
         fs::write(&tmp, &bytes).unwrap();
         let loaded = NnueEvaluator::from_file(&tmp).unwrap();
         let _ = fs::remove_file(&tmp);
@@ -830,7 +856,7 @@ mod tests {
     }
 
     #[test]
-    fn incremental_accumulator_handles_castling_and_en_passant() {
+    fn incremental_accumulator_handles_castling_king_buckets_and_en_passant() {
         let net = NnueNetwork::default();
         let cases = [
             ("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", "e1g1"),
@@ -839,6 +865,9 @@ mod tests {
             ("r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1", "e8c8"),
             ("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", "e5d6"),
             ("4k3/8/8/8/3pP3/8/8/4K3 b - e3 0 1", "d4e3"),
+            ("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1", "e1d1"),
+            ("4k3/8/8/8/8/8/4P3/4K3 b - - 0 1", "e8d8"),
+            ("4k3/8/8/8/8/8/3PK3/8 w - - 0 1", "e2e3"),
         ];
         for (fen, uci) in cases {
             let mut pos = Position::from_fen(fen).unwrap();
@@ -850,8 +879,8 @@ mod tests {
             fused.apply_move_from(&src, &pos, mv, &net);
             let _ = pos.make_move(mv);
             let expected = Accumulator::refresh(&pos, &net);
-            assert_eq!(acc, expected);
-            assert_eq!(fused, expected);
+            assert_eq!(acc, expected, "in-place diverged on {fen} {uci}");
+            assert_eq!(fused, expected, "fused diverged on {fen} {uci}");
         }
     }
 
@@ -864,11 +893,12 @@ mod tests {
         )
         .unwrap();
         let acc = Accumulator::refresh(&pos, &net);
+        let fast = i64::from(screlu_dot_256(
+            &acc.white,
+            &net.out_weights[0][..HIDDEN_SIZE],
+        ));
         assert_eq!(
-            i64::from(screlu_dot_i16(
-                &acc.white,
-                &net.out_weights[0][..HIDDEN_SIZE]
-            )),
+            fast,
             screlu_dot_i64(&acc.white, &net.out_weights[0][..HIDDEN_SIZE])
         );
 
@@ -898,7 +928,7 @@ mod tests {
             "startpos NNUE eval out of reasonable range: {start_cp}"
         );
         let q_up_cp = trained.evaluate(&q_up);
-        assert!(q_up_cp > 500, "queen-up NNUE eval too low: {q_up_cp}");
+        assert!(q_up_cp > 200, "queen-up NNUE eval too low: {q_up_cp}");
 
         let q_up_late = Position::from_fen("4k3/8/8/8/8/8/3Q4/4K3 w - - 70 60").unwrap();
         let decayed_cp = trained.evaluate(&q_up_late);

@@ -14,8 +14,8 @@ use crate::board::Position;
 use crate::board::types::{Color, Piece};
 use crate::engine::datagen::DatagenSample;
 use crate::eval::nnue::{
-    EVAL_SCALE, HIDDEN_SIZE, INPUT_FEATURES, NnueNetwork, OUTPUT_BUCKETS, QA, QB, feature_indices,
-    output_bucket,
+    BASE_FEATURES, EVAL_SCALE, HIDDEN_SIZE, INPUT_FEATURES, NnueNetwork, OUTPUT_BUCKETS, QA, QB,
+    feature_indices_for_kings, output_bucket,
 };
 
 /// Compact sparse training sample (~136 bytes, side-to-move perspective target).
@@ -113,11 +113,13 @@ pub fn extract_nnue_sample(
     let mut white_feats = [0u16; 32];
     let mut black_feats = [0u16; 32];
     let mut len = 0usize;
+    let w_king = pos.king_square(Color::White);
+    let b_king = pos.king_square(Color::Black);
     for color in Color::ALL {
         for piece in Piece::ALL {
             for sq in pos.piece_bb(color, piece) {
                 if len < 32 {
-                    let (wi, bi) = feature_indices(color, piece, sq);
+                    let (wi, bi) = feature_indices_for_kings(w_king, b_king, color, piece, sq);
                     white_feats[len] = wi as u16;
                     black_feats[len] = bi as u16;
                     len += 1;
@@ -184,8 +186,14 @@ pub fn load_nnue_datasets(
     Ok(samples)
 }
 
-/// Floating-point training representation of `(768 -> HIDDEN_SIZE)x2 -> OUTPUT_BUCKETS` SCReLU NNUE.
+/// Factorized floating-point training representation of `(4x768 -> HL)x2 -> 8` SCReLU NNUE.
+///
+/// Effective feature weight is `ft_shared[f % BASE_FEATURES] + ft_weights[f]`. Training with a
+/// shared base + regularized per-king-bucket residuals prevents overfitting and keeps evaluations
+/// smooth across king-bucket transitions (e.g., castling), then folds both tables together at
+/// quantization time with zero inference overhead.
 struct FloatNnue {
+    ft_shared: Vec<[f32; HIDDEN_SIZE]>,
     ft_weights: Vec<[f32; HIDDEN_SIZE]>,
     ft_bias: [f32; HIDDEN_SIZE],
     out_weights: [[f32; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS],
@@ -196,14 +204,15 @@ impl FloatNnue {
     fn random_init(seed: u64) -> Self {
         let mut rng = SplitMix64::new(seed);
         let scale = (1.0 / 32.0_f32).sqrt() * 0.25;
-        let mut ft_weights = vec![[0.0f32; HIDDEN_SIZE]; INPUT_FEATURES];
-        for row in &mut ft_weights {
+        let mut ft_shared = vec![[0.0f32; HIDDEN_SIZE]; BASE_FEATURES];
+        for row in &mut ft_shared {
             for w in row.iter_mut() {
                 *w = rng.next_signed_f32() * scale;
             }
         }
         Self {
-            ft_weights,
+            ft_shared,
+            ft_weights: vec![[0.0f32; HIDDEN_SIZE]; INPUT_FEATURES],
             ft_bias: [0.0f32; HIDDEN_SIZE],
             out_weights: [[0.0f32; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS],
             out_bias: [0.0f32; OUTPUT_BUCKETS],
@@ -221,15 +230,19 @@ impl FloatNnue {
             (&sample.black_feats[..n], &sample.white_feats[..n])
         };
         for &f in stm_f {
-            let row = &self.ft_weights[usize::from(f)];
+            let fi = usize::from(f);
+            let srow = &self.ft_shared[fi % BASE_FEATURES];
+            let brow = &self.ft_weights[fi];
             for j in 0..HIDDEN_SIZE {
-                stm_pre[j] += row[j];
+                stm_pre[j] += srow[j] + brow[j];
             }
         }
         for &f in nstm_f {
-            let row = &self.ft_weights[usize::from(f)];
+            let fi = usize::from(f);
+            let srow = &self.ft_shared[fi % BASE_FEATURES];
+            let brow = &self.ft_weights[fi];
             for j in 0..HIDDEN_SIZE {
-                nstm_pre[j] += row[j];
+                nstm_pre[j] += srow[j] + brow[j];
             }
         }
         let b = usize::from(sample.bucket).min(OUTPUT_BUCKETS - 1);
@@ -272,9 +285,12 @@ impl FloatNnue {
         let qa = QA as f32;
         let qb = QB as f32;
         let mut ft_weights = vec![[0i16; HIDDEN_SIZE]; INPUT_FEATURES];
-        for (dst, src) in ft_weights.iter_mut().zip(&self.ft_weights) {
-            for (d, &s) in dst.iter_mut().zip(src) {
-                *d = (s.clamp(-1.98, 1.98) * qa).round() as i16;
+        for (fi, dst) in ft_weights.iter_mut().enumerate() {
+            let shared = &self.ft_shared[fi % BASE_FEATURES];
+            let residual = &self.ft_weights[fi];
+            for j in 0..HIDDEN_SIZE {
+                let folded = (shared[j] + residual[j]).clamp(-1.98, 1.98);
+                dst[j] = (folded * qa).round() as i16;
             }
         }
         let mut ft_bias = [0i16; HIDDEN_SIZE];
@@ -285,7 +301,7 @@ impl FloatNnue {
         for (dst_b, src_b) in out_weights.iter_mut().zip(&self.out_weights) {
             for (d, &s) in dst_b.iter_mut().zip(src_b) {
                 // Keep |w| <= 127 so QA * |w| = 255 * 127 = 32,385 <= i16::MAX for SIMD i16 SCReLU.
-                *d = (s.clamp(-1.98, 1.98) * qb).round() as i16;
+                *d = (s * qb).round().clamp(-127.0, 127.0) as i16;
             }
         }
         let mut out_bias = [0i16; OUTPUT_BUCKETS];
@@ -357,23 +373,25 @@ where
         };
     }
 
-    // Shuffle indices before the 90/10 split so multi-file datasets stratify cleanly.
-    let mut all_indices: Vec<usize> = (0..samples.len()).collect();
-    let mut rng = SplitMix64::new(config.seed ^ 0xA5A5_5A5A_1234_5678);
-    for i in (1..all_indices.len()).rev() {
-        let j = (rng.next_u64() as usize) % (i + 1);
-        all_indices.swap(i, j);
+    // Block-stratified 90/10 split (256-sample contiguous game blocks) so validation spans all
+    // dataset files without leaking positions from the same game between train and validation.
+    let mut indices: Vec<usize> = Vec::with_capacity((samples.len() * 9) / 10 + 1);
+    let mut val_samples: Vec<NnueSample> = Vec::with_capacity(samples.len() / 10 + 1);
+    for (i, s) in samples.iter().enumerate() {
+        if samples.len() >= 1000 && (i / 256) % 10 == 9 {
+            val_samples.push(s.clone());
+        } else {
+            indices.push(i);
+        }
     }
-    let split = ((samples.len() * 90) / 100).max(1);
-    let (train_ids_init, val_ids) = all_indices.split_at(split);
-    let mut indices: Vec<usize> = train_ids_init.to_vec();
-    let val_samples: Vec<NnueSample> = if val_ids.is_empty() {
-        samples.to_vec()
-    } else {
-        val_ids.iter().map(|&i| samples[i].clone()).collect()
-    };
+    if val_samples.is_empty() {
+        val_samples = samples.to_vec();
+    }
+    let mut rng = SplitMix64::new(config.seed ^ 0xA5A5_5A5A_1234_5678);
 
     let mut net = FloatNnue::random_init(config.seed);
+    let mut m_sh = vec![[0.0f32; HIDDEN_SIZE]; BASE_FEATURES];
+    let mut v_sh = vec![[0.0f32; HIDDEN_SIZE]; BASE_FEATURES];
     let mut m_ft = vec![[0.0f32; HIDDEN_SIZE]; INPUT_FEATURES];
     let mut v_ft = vec![[0.0f32; HIDDEN_SIZE]; INPUT_FEATURES];
     let mut m_fb = [0.0f32; HIDDEN_SIZE];
@@ -390,6 +408,7 @@ where
     let beta2 = 0.999f32;
     let eps = 1e-8f32;
     let weight_decay = 1e-4f32;
+    let bucket_decay = 5e-4f32;
     let mut step = 0i32;
 
     let mut best_val_mse = f32::INFINITY;
@@ -521,12 +540,30 @@ where
             let bc2 = 1.0 - beta2.powi(step);
 
             let decay = 1.0 - lr * weight_decay;
+            let res_decay = 1.0 - lr * bucket_decay;
+            // Shared base feature gradient is the sum across all king buckets for each base feature.
+            for bf in 0..BASE_FEATURES {
+                for j in 0..HIDDEN_SIZE {
+                    let mut g_sum = 0.0f32;
+                    let mut fi = bf;
+                    while fi < INPUT_FEATURES {
+                        g_sum += g_ft[fi][j];
+                        fi += BASE_FEATURES;
+                    }
+                    let g = g_sum * inv_b;
+                    m_sh[bf][j] = beta1 * m_sh[bf][j] + (1.0 - beta1) * g;
+                    v_sh[bf][j] = beta2 * v_sh[bf][j] + (1.0 - beta2) * g * g;
+                    net.ft_shared[bf][j] = (net.ft_shared[bf][j] * decay
+                        - lr * (m_sh[bf][j] / bc1) / ((v_sh[bf][j] / bc2).sqrt() + eps))
+                        .clamp(-1.98, 1.98);
+                }
+            }
             for f in 0..INPUT_FEATURES {
                 for j in 0..HIDDEN_SIZE {
                     let g = g_ft[f][j] * inv_b;
                     m_ft[f][j] = beta1 * m_ft[f][j] + (1.0 - beta1) * g;
                     v_ft[f][j] = beta2 * v_ft[f][j] + (1.0 - beta2) * g * g;
-                    net.ft_weights[f][j] = (net.ft_weights[f][j] * decay
+                    net.ft_weights[f][j] = (net.ft_weights[f][j] * res_decay
                         - lr * (m_ft[f][j] / bc1) / ((v_ft[f][j] / bc2).sqrt() + eps))
                         .clamp(-1.98, 1.98);
                 }

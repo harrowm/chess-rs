@@ -242,7 +242,8 @@ pub struct Searcher<'a, E: Evaluator> {
     se_counts: [u8; MAX_PLY],
     nnue_stack: Vec<Accumulator>,
     nnue_deltas: [NnueMoveDelta; MAX_PLY],
-    nnue_computed_ply: usize,
+    nnue_white_valid: [bool; MAX_PLY],
+    nnue_black_valid: [bool; MAX_PLY],
     pv: PvTable,
 }
 
@@ -316,8 +317,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             excluded_moves: [Move::NONE; MAX_PLY],
             se_counts: [0; MAX_PLY],
             nnue_stack,
-            nnue_deltas: [NnueMoveDelta::Null; MAX_PLY],
-            nnue_computed_ply: 0,
+            nnue_deltas: [NnueMoveDelta::NULL; MAX_PLY],
+            nnue_white_valid: [false; MAX_PLY],
+            nnue_black_valid: [false; MAX_PLY],
             pv: PvTable::new(),
         }
     }
@@ -378,7 +380,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         self.heuristics_dirty = true;
         if let Some(net) = self.eval.as_nnue() {
             self.nnue_stack[0] = Accumulator::refresh(pos, net);
-            self.nnue_computed_ply = 0;
+            self.nnue_white_valid[0] = true;
+            self.nnue_black_valid[0] = true;
         }
         if self.config.use_tt && !self.is_helper {
             self.tt.new_search();
@@ -572,13 +575,39 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
     #[inline]
     fn eval_pos(&mut self, pos: &Position, ply: usize) -> i32 {
         if let Some(net) = self.eval.as_nnue() {
-            // Lazy accumulator materialization: only apply deferred deltas when a node actually
-            // evaluates (skipping TT cutoffs, check/draw exits, and pruned subtrees completely).
-            while self.nnue_computed_ply < ply {
-                let p = self.nnue_computed_ply;
-                let (left, right) = self.nnue_stack.split_at_mut(p + 1);
-                right[0].apply_delta_from(&left[p], &self.nnue_deltas[p + 1], net);
-                self.nnue_computed_ply = p + 1;
+            // Per-perspective lazy accumulator materialization: walk back to the nearest valid
+            // ancestor and apply only the deferred deltas needed for this evaluation.
+            if !self.nnue_white_valid[ply] {
+                let mut k = ply - 1;
+                while !self.nnue_white_valid[k] {
+                    k -= 1;
+                }
+                for p in k..ply {
+                    let (left, right) = self.nnue_stack.split_at_mut(p + 1);
+                    Accumulator::apply_side_delta(
+                        &mut right[0].white,
+                        &left[p].white,
+                        self.nnue_deltas[p + 1].white,
+                        net,
+                    );
+                    self.nnue_white_valid[p + 1] = true;
+                }
+            }
+            if !self.nnue_black_valid[ply] {
+                let mut k = ply - 1;
+                while !self.nnue_black_valid[k] {
+                    k -= 1;
+                }
+                for p in k..ply {
+                    let (left, right) = self.nnue_stack.split_at_mut(p + 1);
+                    Accumulator::apply_side_delta(
+                        &mut right[0].black,
+                        &left[p].black,
+                        self.nnue_deltas[p + 1].black,
+                        net,
+                    );
+                    self.nnue_black_valid[p + 1] = true;
+                }
             }
             let bucket = crate::eval::nnue::output_bucket(pos.occupied().count());
             crate::eval::nnue::apply_fifty_move_decay(
@@ -591,18 +620,40 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
     }
 
     #[inline]
-    fn push_nnue_move(&mut self, pos: &Position, mv: Move, ply: usize) {
-        if self.eval.as_nnue().is_some() && ply + 1 < MAX_PLY {
-            self.nnue_deltas[ply + 1] = NnueMoveDelta::from_move(pos, mv);
-            self.nnue_computed_ply = self.nnue_computed_ply.min(ply);
+    fn record_nnue_after_move(&mut self, pos_after: &Position, delta: NnueMoveDelta, ply: usize) {
+        if let Some(net) = self.eval.as_nnue()
+            && ply + 1 < MAX_PLY
+        {
+            self.nnue_deltas[ply + 1] = delta;
+            if delta.refresh_white {
+                self.nnue_stack[ply + 1].refresh_side(
+                    pos_after,
+                    crate::board::types::Color::White,
+                    net,
+                );
+                self.nnue_white_valid[ply + 1] = true;
+            } else {
+                self.nnue_white_valid[ply + 1] = false;
+            }
+            if delta.refresh_black {
+                self.nnue_stack[ply + 1].refresh_side(
+                    pos_after,
+                    crate::board::types::Color::Black,
+                    net,
+                );
+                self.nnue_black_valid[ply + 1] = true;
+            } else {
+                self.nnue_black_valid[ply + 1] = false;
+            }
         }
     }
 
     #[inline]
     fn push_nnue_null(&mut self, ply: usize) {
         if self.eval.as_nnue().is_some() && ply + 1 < MAX_PLY {
-            self.nnue_deltas[ply + 1] = NnueMoveDelta::Null;
-            self.nnue_computed_ply = self.nnue_computed_ply.min(ply);
+            self.nnue_deltas[ply + 1] = NnueMoveDelta::NULL;
+            self.nnue_white_valid[ply + 1] = false;
+            self.nnue_black_valid[ply + 1] = false;
         }
     }
 
@@ -804,8 +855,13 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         }
                         let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
                         let moved_piece = mv.promotion().unwrap_or(attacker);
-                        self.push_nnue_move(pos, mv, ply);
+                        let delta = if self.eval.as_nnue().is_some() {
+                            NnueMoveDelta::from_move(pos, mv)
+                        } else {
+                            NnueMoveDelta::NULL
+                        };
                         let undo = pos.make_move(mv);
+                        self.record_nnue_after_move(pos, delta, ply);
                         self.cont_keys[ply] = ContKey::new(us_pc, moved_piece, mv.to());
                         let mut pc_score = -self.quiescence(pos, ply + 1, -pc_beta, -pc_beta + 1);
                         if pc_score >= pc_beta && !self.aborted {
@@ -1017,6 +1073,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             }
             self.se_counts[ply] = parent_se + u8::from(extension > 0);
 
+            let w_king = pos.king_square(crate::board::types::Color::White);
+            let b_king = pos.king_square(crate::board::types::Color::Black);
             let undo = pos.make_move(mv);
             let gives_check = pos.in_check();
             if prune_if_not_check && !gives_check {
@@ -1024,8 +1082,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 continue;
             }
             if self.eval.as_nnue().is_some() && ply + 1 < MAX_PLY {
-                self.nnue_deltas[ply + 1] = NnueMoveDelta::from_parts(us, attacker, mv, victim);
-                self.nnue_computed_ply = self.nnue_computed_ply.min(ply);
+                let delta = NnueMoveDelta::from_parts(w_king, b_king, us, attacker, mv, victim);
+                self.record_nnue_after_move(pos, delta, ply);
             }
             let moved_piece = mv.promotion().unwrap_or(attacker);
             self.cont_keys[ply] = ContKey::new(us, moved_piece, mv.to());
@@ -1223,8 +1281,13 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 }
             }
 
-            self.push_nnue_move(pos, mv, ply);
+            let delta = if self.eval.as_nnue().is_some() {
+                NnueMoveDelta::from_move(pos, mv)
+            } else {
+                NnueMoveDelta::NULL
+            };
             let undo = pos.make_move(mv);
+            self.record_nnue_after_move(pos, delta, ply);
             let score = -self.quiescence(pos, ply + 1, -beta, -alpha);
             pos.unmake_move(mv, undo);
 
