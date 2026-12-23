@@ -12,8 +12,9 @@ BanksiaGUI, Nibbler, or a Lichess bot.
 
 ## Estimated Playing Strength
 
-- **Current strength:** **~2900 Stockfish 19 `UCI_Elo`** *(single-threaded HCE, 64 MB hash, no opening book, `3s + 0.04s` blitz)*
-- **60-game Stockfish 19 gauntlet:** `2800: +8 =7 -5 (57.5%)` · `2950: +8 =2 -10 (45.0%)` · `3100: +4 =2 -14 (25.0%)`
+- **Current strength:** **~2900–2950 Stockfish 19 `UCI_Elo`** *(single-threaded embedded NNUE, 64 MB hash, no opening book, `3s + 0.04s` blitz)*
+- **Head-to-head vs Stage 2A HCE (~2900 Elo):** `+54 =34 -32` (**59.2%, +64.5 Elo** over 120 games; `bench 10` down `-7.4%` to `1,083,783` nodes at `1.77M NPS`)
+- **Stockfish 19 gauntlet:** `2800: 52.5%` · `2950: 50.0%` *(45.0% over 40g)* · `3100: 22.5%`
 - Multi-threaded play (`Threads > 1`, Lazy SMP) and a Polyglot opening book (`gm2001.bin`) push practical game strength higher still. See [docs/benchmarks.md](docs/benchmarks.md) for the full milestone-by-milestone progression.
 
 ## Playing in En Croissant
@@ -47,13 +48,16 @@ BanksiaGUI, Nibbler, or a Lichess bot.
   Extensions & Multi-Cut, ProbCut, RFP, razoring, NMP, IIR, LMR, LMP, history leaf pruning,
   futility & quiet/capture SEE pruning, and **Lazy SMP** multi-threading (`Threads` UCI option).
 - **Flexible evaluation (`src/eval/`):**
-  - Default **Tapered HCE** with lockless `PawnTable`, pawn structure, passed-pawn dynamics
-    (Tarrasch rook-behind-passer, unblocked/connected passers, king proximity), safe mobility, king
-    safety, bishop pair, open-file/7th-rank rooks, knight outposts, OCB & pawnless drawishness
-    scaling, smooth mop-up drive, and smooth 50-move urgency decay + pure-Rust multi-threaded
-    **self-play datagen & Texel weight tuner**.
-  - Optional quantized perspective `(768 -> 64)x2 -> 1` SCReLU **NNUE** with incremental
-    accumulators and portable `CNUE` binary loading (`UseNNUE` / `EvalFile` UCI options).
+  - Default quantized perspective **`(768 -> 256)x2 -> 1` SCReLU NNUE** (`UseNNUE = true`) with
+    zero-allocation per-ply incremental accumulators wired directly into PVS/QSearch, 50-move
+    urgency decay, an embedded self-play-trained network (`src/eval/nnue_default.cnue`, 385 KB),
+    portable `CNUE` runtime loading (`EvalFile`), and a pure-Rust multi-threaded **AdamW NNUE
+    trainer** (`chess-rs train-nnue`).
+  - Selectable **Tapered HCE** (`UseNNUE = false`) with jointly 818-parameter Texel-tuned PST+HCE
+    weights, lockless `PawnTable`, pawn structure, passed-pawn dynamics (Tarrasch rook-behind-passer,
+    unblocked/connected passers, king proximity), safe mobility, king safety, bishop pair,
+    open-file/7th-rank rooks, knight outposts, OCB & pawnless drawishness scaling, smooth mop-up
+    drive, and pure-Rust multi-threaded **self-play datagen & Texel weight tuner**.
 - **Standard UCI protocol (`src/uci/`):** Adaptive clock management, endgame WDL oracle
   (`SyzygyPath`), and standard Polyglot `.bin` opening book support (`OwnBook` / `BookFile`).
 - **Tested at every stage:** Unit tests, `proptest` invariants, full Perft suite, `shakmaty`
@@ -79,8 +83,11 @@ cargo build --release
 # Generate quiet self-play training samples (FEN | score_cp | wdl) for Texel or NNUE
 ./target/release/chess-rs datagen --output testdata/selfplay.txt --games 4000 --threads 8
 
-# Tune HCE weights via multi-threaded Texel coordinate descent
-./target/release/chess-rs tune --dataset testdata/selfplay.txt --epochs 6 --threads 8
+# Tune HCE weights via multi-threaded joint 818-parameter Adam Texel tuning
+./target/release/chess-rs tune --dataset testdata/selfplay.txt --joint --epochs 600 --threads 8
+
+# Train a quantized (768 -> 256)x2 -> 1 SCReLU NNUE network from self-play datasets
+./target/release/chess-rs train-nnue --dataset testdata/selfplay.txt --output testdata/net.cnue --epochs 40 --threads 8 --blend-pct 70
 ```
 
 ## Development & Quality Gates

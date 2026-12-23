@@ -94,6 +94,33 @@ pub enum Command {
         #[arg(long)]
         output_rust: Option<String>,
     },
+    /// Train a quantized `(768 -> 256)x2 -> 1` SCReLU NNUE network from `datagen` datasets.
+    TrainNnue {
+        /// One or more input dataset files (`FEN | cp | wdl`).
+        #[arg(long, required = true)]
+        dataset: Vec<String>,
+        /// Output `.cnue` binary network path.
+        #[arg(long)]
+        output: String,
+        /// Number of training epochs.
+        #[arg(long, default_value_t = 25)]
+        epochs: usize,
+        /// Mini-batch size.
+        #[arg(long, default_value_t = 16384)]
+        batch_size: usize,
+        /// Worker threads.
+        #[arg(long, default_value_t = 8)]
+        threads: usize,
+        /// Blend weight for search score vs. game WDL in `[0, 100]` percent.
+        #[arg(long, default_value_t = 50)]
+        blend_pct: u8,
+        /// Starting learning rate in `1e-4` units (`15` = `0.0015`).
+        #[arg(long, default_value_t = 15)]
+        lr_e4: u32,
+        /// Deterministic training seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
 }
 
 /// Parses CLI arguments from an iterator of strings.
@@ -182,6 +209,33 @@ mod tests {
                 lr_x100: 100,
                 l2_e7: 100,
                 output_rust: None,
+            })
+        );
+
+        let nn = parse_from([
+            "chess-rs",
+            "train-nnue",
+            "--dataset",
+            "a.txt",
+            "--dataset",
+            "b.txt",
+            "--output",
+            "net.cnue",
+            "--epochs",
+            "10",
+        ])
+        .expect("train-nnue should parse");
+        assert_eq!(
+            nn.command,
+            Some(Command::TrainNnue {
+                dataset: vec!["a.txt".to_string(), "b.txt".to_string()],
+                output: "net.cnue".to_string(),
+                epochs: 10,
+                batch_size: 16384,
+                threads: 8,
+                blend_pct: 50,
+                lr_e4: 15,
+                seed: 42,
             })
         );
     }

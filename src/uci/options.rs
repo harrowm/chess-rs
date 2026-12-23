@@ -36,7 +36,7 @@ impl Default for UciOptions {
             move_overhead_ms: DEFAULT_MOVE_OVERHEAD_MS,
             own_book: true,
             book_file: String::new(),
-            use_nnue: false,
+            use_nnue: true,
             eval_file: String::new(),
             syzygy_path: String::new(),
         }
@@ -59,7 +59,7 @@ impl UciOptions {
             ),
             "option name OwnBook type check default true".to_string(),
             "option name BookFile type string default <empty>".to_string(),
-            "option name UseNNUE type check default false".to_string(),
+            "option name UseNNUE type check default true".to_string(),
             "option name EvalFile type string default <empty>".to_string(),
             "option name SyzygyPath type string default <empty>".to_string(),
             "option name Clear Hash type button".to_string(),

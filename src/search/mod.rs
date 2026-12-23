@@ -16,6 +16,7 @@ use crate::board::Position;
 use crate::board::moves::{MAX_MOVES, Move, MoveList};
 use crate::board::types::{Piece, Square};
 use crate::eval::Evaluator;
+use crate::eval::nnue::Accumulator;
 use crate::search::history::{ContKey, HistoryTables, history_bonus};
 use crate::search::ordering::{pick_next, score_main_moves, score_qsearch_moves};
 use crate::search::params::{
@@ -238,6 +239,7 @@ pub struct Searcher<'a, E: Evaluator> {
     cont_keys: [ContKey; MAX_PLY],
     excluded_moves: [Move; MAX_PLY],
     se_counts: [u8; MAX_PLY],
+    nnue_stack: Vec<Accumulator>,
     pv: PvTable,
 }
 
@@ -284,6 +286,11 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         heuristics: HistoryTables,
         heuristics_dirty: bool,
     ) -> Self {
+        let nnue_stack = if eval.as_nnue().is_some() {
+            vec![Accumulator::zeroed(); MAX_PLY]
+        } else {
+            Vec::new()
+        };
         Self {
             eval,
             tt,
@@ -304,6 +311,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             cont_keys: [ContKey::NONE; MAX_PLY],
             excluded_moves: [Move::NONE; MAX_PLY],
             se_counts: [0; MAX_PLY],
+            nnue_stack,
             pv: PvTable::new(),
         }
     }
@@ -356,6 +364,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             self.heuristics.age();
         }
         self.heuristics_dirty = true;
+        if let Some(net) = self.eval.as_nnue() {
+            self.nnue_stack[0] = Accumulator::refresh(pos, net);
+        }
         if self.config.use_tt && !self.is_helper {
             self.tt.new_search();
         }
@@ -535,6 +546,35 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         false
     }
 
+    #[inline]
+    fn eval_pos(&self, pos: &Position, ply: usize) -> i32 {
+        if let Some(net) = self.eval.as_nnue() {
+            crate::eval::nnue::apply_fifty_move_decay(
+                self.nnue_stack[ply].evaluate(pos.side_to_move(), net),
+                pos.halfmove_clock(),
+            )
+        } else {
+            self.eval.evaluate(pos)
+        }
+    }
+
+    #[inline]
+    fn push_nnue_move(&mut self, pos: &Position, mv: Move, ply: usize) {
+        if let Some(net) = self.eval.as_nnue()
+            && ply + 1 < MAX_PLY
+        {
+            let (left, right) = self.nnue_stack.split_at_mut(ply + 1);
+            right[0].apply_move_from(&left[ply], pos, mv, net);
+        }
+    }
+
+    #[inline]
+    fn push_nnue_null(&mut self, ply: usize) {
+        if self.eval.as_nnue().is_some() && ply + 1 < MAX_PLY {
+            self.nnue_stack[ply + 1] = self.nnue_stack[ply].clone();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn pvs(
         &mut self,
@@ -549,7 +589,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         self.pv.clear_ply(ply);
 
         if ply >= MAX_PLY - 1 {
-            return self.eval.evaluate(pos);
+            return self.eval_pos(pos, ply);
         }
 
         let is_root = ply == 0;
@@ -634,7 +674,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         let raw_eval = if in_check {
             -INFINITY
         } else {
-            tt_eval.unwrap_or_else(|| self.eval.evaluate(pos))
+            tt_eval.unwrap_or_else(|| self.eval_pos(pos, ply))
         };
         let corrected_eval = if in_check {
             -INFINITY
@@ -689,6 +729,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 let r = 3 + (depth / 4) + ((static_eval - beta) / 200).clamp(0, 2) as u8;
                 let null_depth = depth.saturating_sub(1 + r);
                 self.cont_keys[ply] = ContKey::NONE;
+                self.push_nnue_null(ply);
                 let undo = pos.make_null_move();
                 let null_score = -self.pvs(
                     pos,
@@ -732,6 +773,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         }
                         let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
                         let moved_piece = mv.promotion().unwrap_or(attacker);
+                        self.push_nnue_move(pos, mv, ply);
                         let undo = pos.make_move(mv);
                         self.cont_keys[ply] = ContKey::new(us_pc, moved_piece, mv.to());
                         let mut pc_score = -self.quiescence(pos, ply + 1, -pc_beta, -pc_beta + 1);
@@ -944,11 +986,21 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             }
             self.se_counts[ply] = parent_se + u8::from(extension > 0);
 
+            if !prune_if_not_check {
+                self.push_nnue_move(pos, mv, ply);
+            }
             let undo = pos.make_move(mv);
             let gives_check = pos.in_check();
-            if prune_if_not_check && !gives_check {
-                pos.unmake_move(mv, undo);
-                continue;
+            if prune_if_not_check {
+                if !gives_check {
+                    pos.unmake_move(mv, undo);
+                    continue;
+                }
+                if let Some(net) = self.eval.as_nnue()
+                    && ply + 1 < MAX_PLY
+                {
+                    self.nnue_stack[ply + 1] = Accumulator::refresh(pos, net);
+                }
             }
             let moved_piece = mv.promotion().unwrap_or(attacker);
             self.cont_keys[ply] = ContKey::new(us, moved_piece, mv.to());
@@ -1077,7 +1129,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         self.nodes += 1;
 
         if ply >= MAX_PLY - 1 {
-            return self.eval.evaluate(pos);
+            return self.eval_pos(pos, ply);
         }
 
         let in_check = pos.in_check();
@@ -1097,7 +1149,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
 
         let mut best_score = -INFINITY;
         let stand_pat = if !in_check {
-            let sp = self.eval.evaluate(pos);
+            let sp = self.eval_pos(pos, ply);
             if sp >= beta {
                 return sp;
             }
@@ -1144,6 +1196,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 }
             }
 
+            self.push_nnue_move(pos, mv, ply);
             let undo = pos.make_move(mv);
             let score = -self.quiescence(pos, ply + 1, -beta, -alpha);
             pos.unmake_move(mv, undo);
@@ -1210,6 +1263,8 @@ mod tests {
         assert_eq!(format_uci_score(-(MATE_SCORE - 4)), "mate -2");
     }
 
+    fn noop_info(_: &IterationInfo) {}
+
     #[test]
     fn finds_mate_in_one_with_full_selectivity() {
         let mut pos = Position::from_fen(
@@ -1225,7 +1280,7 @@ mod tests {
                 max_depth: Some(5),
                 ..Default::default()
             },
-            |_| {},
+            noop_info,
         );
         assert_eq!(res.best_move.to_uci(), "h5f7");
         assert!(res.score >= MATE_BOUND);
@@ -1243,7 +1298,7 @@ mod tests {
                 max_depth: Some(2),
                 ..Default::default()
             },
-            |_| {},
+            noop_info,
         );
         assert!(res.best_move.is_none());
         assert_eq!(res.score, -MATE_SCORE);
@@ -1256,7 +1311,7 @@ mod tests {
                 max_depth: Some(2),
                 ..Default::default()
             },
-            |_| {},
+            noop_info,
         );
         assert!(res2.best_move.is_none());
         assert_eq!(res2.score, 0);
@@ -1319,5 +1374,162 @@ mod tests {
         s3.history_hashes.push(h);
         s3.history_hashes.push(0x3333);
         assert!(s3.is_repetition(&pos));
+    }
+
+    #[test]
+    fn incremental_nnue_search_and_edge_branches() {
+        use crate::eval::hce::HceEvaluator;
+        use crate::eval::nnue::NnueEvaluator;
+
+        let nnue = NnueEvaluator::default();
+        let hce = HceEvaluator::default();
+        let tt = TranspositionTable::with_entries(4096);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut pos = Position::from_fen(
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        )
+        .unwrap();
+
+        // Exercise incremental NNUE search, aspiration re-search, ProbCut, and history pruning.
+        let mut searcher = Searcher::new(&nnue, &tt, stop.clone(), &[]);
+        let res = searcher.search(
+            &mut pos,
+            SearchLimits {
+                max_depth: Some(7),
+                ..Default::default()
+            },
+            noop_info,
+        );
+        assert!(!res.best_move.is_none());
+        assert_eq!(res.depth, 7);
+
+        // Exercise MAX_PLY boundary guards in PvTable, pvs, and quiescence.
+        let mut pv = PvTable::new();
+        pv.update(MAX_PLY - 1, res.best_move);
+        let _ = searcher.pvs(
+            &mut pos,
+            1,
+            MAX_PLY - 1,
+            -INFINITY,
+            INFINITY,
+            Move::NONE,
+            false,
+        );
+        let _ = searcher.quiescence(&mut pos, MAX_PLY - 1, -INFINITY, INFINITY);
+
+        // Exercise ProbCut with use_tt = false (covers non-TT ProbCut & hashfull = 0).
+        let no_tt_cfg = SearchConfig {
+            use_tt: false,
+            ..Default::default()
+        };
+        let mut s_nott = Searcher::with_config(&nnue, &tt, no_tt_cfg, stop.clone(), &[]);
+        let res_nott = s_nott.search(
+            &mut pos,
+            SearchLimits {
+                max_depth: Some(5),
+                ..Default::default()
+            },
+            noop_info,
+        );
+        assert!(!res_nott.best_move.is_none());
+
+        // Exercise node-limit abort, hard-time abort, stop-between-iterations, and mate stop.
+        let mut s_nodes = Searcher::new(&nnue, &tt, stop.clone(), &[]);
+        let res_nodes = s_nodes.search(
+            &mut pos,
+            SearchLimits {
+                max_nodes: Some(500),
+                ..Default::default()
+            },
+            noop_info,
+        );
+        assert!(!res_nodes.best_move.is_none());
+
+        let mut s_hard = Searcher::new(&nnue, &tt, stop.clone(), &[]);
+        let res_hard = s_hard.search(
+            &mut pos,
+            SearchLimits {
+                hard_time_ms: Some(2),
+                ..Default::default()
+            },
+            noop_info,
+        );
+        assert!(!res_hard.best_move.is_none());
+
+        let stop_after_d1 = Arc::new(AtomicBool::new(false));
+        let flag_ref = Arc::clone(&stop_after_d1);
+        let mut s_stop = Searcher::new(&nnue, &tt, stop_after_d1, &[]);
+        let _ = s_stop.search(
+            &mut pos,
+            SearchLimits {
+                max_depth: Some(5),
+                ..Default::default()
+            },
+            move |info| {
+                if info.depth >= 1 {
+                    flag_ref.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+
+        // Exercise terminal root, mate-on-move-50, and check-on-move-50 for both NNUE and HCE.
+        let mut mate_root = Position::from_fen("7k/6Q1/6K1/8/8/8/8/8 b - - 0 1").unwrap();
+        let mut s_mate_root = Searcher::new(&nnue, &tt, stop.clone(), &[]);
+        assert!(
+            s_mate_root
+                .search(
+                    &mut mate_root,
+                    SearchLimits {
+                        max_depth: Some(2),
+                        ..Default::default()
+                    },
+                    noop_info,
+                )
+                .best_move
+                .is_none()
+        );
+
+        for fen in [
+            "7k/5Q2/6K1/8/8/8/8/8 w - - 99 60",
+            "8/8/4k3/8/8/4K3/4R3/8 w - - 99 80",
+        ] {
+            let mut p_nnue = Position::from_fen(fen).unwrap();
+            let mut sn = Searcher::new(&nnue, &tt, stop.clone(), &[]);
+            let _ = sn.search(
+                &mut p_nnue,
+                SearchLimits {
+                    max_depth: Some(4),
+                    ..Default::default()
+                },
+                noop_info,
+            );
+            let mut p_hce = Position::from_fen(fen).unwrap();
+            let mut sh = Searcher::new(&hce, &tt, stop.clone(), &[]);
+            let _ = sh.search(
+                &mut p_hce,
+                SearchLimits {
+                    max_depth: Some(4),
+                    ..Default::default()
+                },
+                noop_info,
+            );
+        }
+
+        // Exercise max_depth = None mate early exit on NNUE.
+        let mut m1 = Position::from_fen(
+            "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4",
+        )
+        .unwrap();
+        let mut s_m1 = Searcher::new(&nnue, &tt, stop, &[]);
+        let res_m1 = s_m1.search(
+            &mut m1,
+            SearchLimits {
+                soft_time_ms: Some(500),
+                hard_time_ms: Some(1000),
+                ..Default::default()
+            },
+            noop_info,
+        );
+        assert!(res_m1.score >= MATE_BOUND);
     }
 }

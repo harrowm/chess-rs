@@ -65,7 +65,7 @@ impl Engine {
             hash_mb: 16,
             threads: 1,
             move_overhead_ms: 10,
-            use_nnue: false,
+            use_nnue: true,
             nnue: NnueEvaluator::default(),
             own_book: true,
             book: None,
@@ -254,15 +254,15 @@ mod tests {
         assert_eq!(infos.len(), 3);
 
         eng.play_move(res.best_move);
-        eng.use_nnue = true;
-        let nnue_res = eng.search(
+        eng.use_nnue = false;
+        let hce_res = eng.search(
             SearchLimits {
                 max_depth: Some(2),
                 ..Default::default()
             },
             |_| {},
         );
-        assert!(!nnue_res.best_move.is_none());
+        assert!(!hce_res.best_move.is_none());
         eng.request_stop();
         assert!(eng.stop_handle().load(Ordering::Relaxed));
         eng.new_game();

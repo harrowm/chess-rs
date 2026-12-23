@@ -85,3 +85,17 @@ Numbered log of design decisions and their rationale.
   eliminated PeSTO overlap inversions and scale drift, cut `bench 10` nodes by 12.7%, beat Stage
   1C `+13 =18 -9` (**+35 Elo H2H**), and lifted single-threaded Stockfish 19 strength to
   **~2900 Elo** (`2800: 57.5%`, `2950: 45.0%`, `3100: 25.0%`).
+- **D18 — Stage 3 Embedded `(768 -> 256)x2 -> 1` SCReLU NNUE + Pure-Rust AdamW Trainer:** Widened
+  the quantized perspective NNUE from `HL = 64` to `HL = 256` (`394,762` bytes `CNUE` v1), wired a
+  zero-allocation per-ply `Vec<Accumulator>` stack directly into `Searcher` (incrementally updating
+  only on unpruned moves, running `bench 10` at **1.77M NPS** in pure safe Rust), added matching
+  50-move urgency decay (`hmc > 20`), and implemented a zero-dependency multi-threaded AdamW
+  trainer (`src/eval/nnue_train.rs`, `chess-rs train-nnue`, ~0.95s/epoch across 1.58M quiet samples
+  on 8 cores). Exact Elo sigmoid calibration (`SIGMOID_SCALE_CP = 400 / ln(10)` so `RAW_TO_LOGIT =
+  ln(10)`) proved essential to keep NNUE centipawn scale aligned 1:1 with alpha-beta pruning
+  margins (+307 Elo turnaround vs. uncalibrated `exp(-cp/400)`). Fishtest A/B selected the
+  40-epoch `blend=0.70` network (`v1.1`, `val_mse=0.012762`, rejecting overfit 60-epoch `v1.2` and
+  narrowly edging 35-epoch `blend=0.80` `v1.3`): it beats Stage 2A HCE by **+64.5 Elo** over 120
+  games (`+54 =34 -32`, 59.2%), cuts `bench 10` nodes by `-7.4%` (`1,083,783`), and is embedded via
+  `include_bytes!("nnue_default.cnue")` as the default evaluator (`UseNNUE = true`, with HCE still
+  selectable via `UseNNUE = false`).

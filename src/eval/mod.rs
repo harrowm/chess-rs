@@ -6,6 +6,7 @@
 pub mod hce;
 pub mod hce_tables;
 pub mod nnue;
+pub mod nnue_train;
 pub mod pawn_table;
 pub mod pesto;
 pub mod texel;
@@ -131,6 +132,13 @@ pub fn game_phase(pos: &Position) -> i32 {
 pub trait Evaluator: Send + Sync {
     /// Returns the static evaluation of `pos` in centipawns from the side-to-move's perspective.
     fn evaluate(&self, pos: &Position) -> i32;
+
+    /// Returns the underlying `NnueNetwork` when this evaluator supports incremental accumulator
+    /// updates inside alpha-beta search.
+    #[inline]
+    fn as_nnue(&self) -> Option<&crate::eval::nnue::NnueNetwork> {
+        None
+    }
 }
 
 #[cfg(test)]

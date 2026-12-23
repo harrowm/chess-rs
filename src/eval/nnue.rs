@@ -2,11 +2,12 @@
 //!
 //! Architecture:
 //! - Input features: `768 = 2 (relative color) * 6 (piece) * 64 (relative square)`.
-//! - Perspective hidden layer: two `i16` accumulators (`white` and `black`) of width `HL = 64`
+//! - Perspective hidden layer: two `i16` accumulators (`white` and `black`) of width `HL = 256`
 //!   so LLVM auto-vectorizes updates and inference cleanly with `#![forbid(unsafe_code)]`.
 //! - Activation: Squared Clipped ReLU (`SCReLU(x) = clamp(x, 0, QA)^2`).
-//! - Binary format (`CNUE` v1): portable little-endian weight serialization so externally trained
-//!   weights can be loaded at runtime via UCI `EvalFile`.
+//! - Binary format (`CNUE` v1): portable little-endian weight serialization. A self-play-trained
+//!   default network is embedded via `include_bytes!("nnue_default.cnue")`, and external weights
+//!   can be loaded at runtime via UCI `EvalFile`.
 
 use std::fs;
 use std::path::Path;
@@ -22,7 +23,7 @@ use crate::eval::pesto::piece_square_score;
 pub const INPUT_FEATURES: usize = 768;
 
 /// Hidden layer width per perspective (power-of-two for NEON/AVX2 auto-vectorization).
-pub const HIDDEN_SIZE: usize = 64;
+pub const HIDDEN_SIZE: usize = 256;
 
 /// Activation quantization factor (`QA`) and output weight quantization (`QB`).
 pub const QA: i32 = 255;
@@ -32,6 +33,22 @@ pub const EVAL_SCALE: i32 = 400;
 /// Binary file header magic and version.
 const MAGIC: &[u8; 4] = b"CNUE";
 const FORMAT_VERSION: u16 = 1;
+
+/// Embedded self-play-trained default `(768 -> 256)x2 -> 1` SCReLU network (`CNUE` v1).
+const DEFAULT_CNUE_BYTES: &[u8] = include_bytes!("nnue_default.cnue");
+
+/// Smooth 50-move urgency decay applied once `halfmove_clock > 20` (matching HCE),
+/// encouraging conversion in quiet endgames rather than shuffling toward a 50-move draw.
+#[inline]
+#[must_use]
+pub(crate) fn apply_fifty_move_decay(score: i32, halfmove_clock: u16) -> i32 {
+    let hmc = i32::from(halfmove_clock).min(100);
+    if hmc > 20 {
+        (score * (220 - hmc)) / 200
+    } else {
+        score
+    }
+}
 
 /// Returns the `(white_perspective_idx, black_perspective_idx)` feature indices in `0..768`.
 #[inline]
@@ -59,7 +76,7 @@ pub struct NnueNetwork {
 
 impl Default for NnueNetwork {
     fn default() -> Self {
-        Self::from_pesto_distilled()
+        Self::from_bytes(DEFAULT_CNUE_BYTES).expect("embedded default CNUE must be valid")
     }
 }
 
@@ -215,6 +232,15 @@ pub struct Accumulator {
 }
 
 impl Accumulator {
+    /// Returns an all-zero accumulator (used to pre-allocate the per-ply search stack).
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            white: [0; HIDDEN_SIZE],
+            black: [0; HIDDEN_SIZE],
+        }
+    }
+
     /// Computes both perspective accumulators from scratch for `pos`.
     #[must_use]
     pub fn refresh(pos: &Position, net: &NnueNetwork) -> Self {
@@ -254,6 +280,15 @@ impl Accumulator {
             self.white[i] = self.white[i].wrapping_sub(ww[i]);
             self.black[i] = self.black[i].wrapping_sub(bw[i]);
         }
+    }
+
+    /// Copies `src` into `self` and incrementally updates for legal move `mv` about to be played
+    /// on `pos` (used by `Searcher` to advance the per-ply accumulator stack with zero allocations).
+    #[inline]
+    pub fn apply_move_from(&mut self, src: &Self, pos: &Position, mv: Move, net: &NnueNetwork) {
+        self.white = src.white;
+        self.black = src.black;
+        self.apply_move(pos, mv, net);
     }
 
     /// Incrementally updates the accumulator for a legal move `mv` about to be played on `pos`.
@@ -345,7 +380,15 @@ impl Evaluator for NnueEvaluator {
     #[inline]
     fn evaluate(&self, pos: &Position) -> i32 {
         let acc = Accumulator::refresh(pos, &self.network);
-        acc.evaluate(pos.side_to_move(), &self.network)
+        apply_fifty_move_decay(
+            acc.evaluate(pos.side_to_move(), &self.network),
+            pos.halfmove_clock(),
+        )
+    }
+
+    #[inline]
+    fn as_nnue(&self) -> Option<&NnueNetwork> {
+        Some(&self.network)
     }
 }
 
@@ -406,10 +449,23 @@ mod tests {
 
     #[test]
     fn startpos_nnue_evaluates_zero_and_material_lead_is_positive() {
-        let eval = NnueEvaluator::default();
-        assert_eq!(eval.evaluate(&Position::startpos()), 0);
+        let distilled = NnueEvaluator::new(NnueNetwork::from_pesto_distilled());
+        assert_eq!(distilled.evaluate(&Position::startpos()), 0);
         let q_up = Position::from_fen("4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1").unwrap();
-        assert!(eval.evaluate(&q_up) > 200);
-        let _ = eval.network();
+        assert!(distilled.evaluate(&q_up) > 200);
+
+        let trained = NnueEvaluator::default();
+        let start_cp = trained.evaluate(&Position::startpos());
+        assert!(
+            (-80..=80).contains(&start_cp),
+            "startpos NNUE eval out of reasonable range: {start_cp}"
+        );
+        let q_up_cp = trained.evaluate(&q_up);
+        assert!(q_up_cp > 500, "queen-up NNUE eval too low: {q_up_cp}");
+
+        let q_up_late = Position::from_fen("4k3/8/8/8/8/8/3Q4/4K3 w - - 70 60").unwrap();
+        let decayed_cp = trained.evaluate(&q_up_late);
+        assert!(decayed_cp > 0 && decayed_cp < q_up_cp);
+        let _ = trained.network();
     }
 }

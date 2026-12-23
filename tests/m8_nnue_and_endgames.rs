@@ -89,12 +89,10 @@ fn nnue_is_strictly_color_symmetric() {
 #[test]
 fn engine_searches_with_nnue_enabled() {
     let mut eng = Engine::new();
-    eng.use_nnue = true;
-    eng.set_position(
-        Position::from_fen("4kb1r/p2n1ppp/4q3/4p1B1/4P3/1Q6/PPP2PPP/2KR4 w k - 1 16").unwrap(),
-        &[],
-    )
-    .unwrap();
+    assert!(eng.use_nnue, "embedded NNUE should be enabled by default");
+    let opera_fen = "4kb1r/p2n1ppp/4q3/4p1B1/4P3/1Q6/PPP2PPP/2KR4 w k - 1 16";
+    eng.set_position(Position::from_fen(opera_fen).unwrap(), &[])
+        .unwrap();
     let res = eng.search(
         SearchLimits {
             max_depth: Some(4),
@@ -104,4 +102,40 @@ fn engine_searches_with_nnue_enabled() {
     );
     assert_eq!(res.best_move.to_uci(), "b3b8");
     assert!(res.score >= MATE_BOUND);
+
+    // Also exercise fallback to HCE via UseNNUE = false and terminal/mate score formatting.
+    eng.use_nnue = false;
+    eng.set_position(Position::from_fen(opera_fen).unwrap(), &[])
+        .unwrap();
+    let hce_res = eng.search(
+        SearchLimits {
+            max_depth: Some(4),
+            ..Default::default()
+        },
+        |_| {},
+    );
+    assert_eq!(hce_res.best_move.to_uci(), "b3b8");
+    assert!(hce_res.score >= MATE_BOUND);
+
+    eng.set_position(
+        Position::from_fen("7k/6Q1/6K1/8/8/8/8/8 b - - 0 1").unwrap(),
+        &[],
+    )
+    .unwrap();
+    let mate_res = eng.search(
+        SearchLimits {
+            max_depth: Some(2),
+            ..Default::default()
+        },
+        |_| {},
+    );
+    assert!(mate_res.best_move.is_none());
+    assert_eq!(
+        chess_rs::search::format_uci_score(chess_rs::search::MATE_SCORE - 1),
+        "mate 1"
+    );
+    assert_eq!(
+        chess_rs::search::format_uci_score(-(chess_rs::search::MATE_SCORE - 2)),
+        "mate -1"
+    );
 }

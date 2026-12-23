@@ -10,7 +10,9 @@ use chess_rs::board::Position;
 use chess_rs::cli::{Cli, Command};
 use chess_rs::engine::bench::run_bench;
 use chess_rs::engine::datagen::{DatagenConfig, generate_dataset_to_file};
-use chess_rs::eval::hce::{HceEvaluator, HceWeights};
+use chess_rs::eval::hce::HceWeights;
+use chess_rs::eval::nnue::NnueEvaluator;
+use chess_rs::eval::nnue_train::{NnueTrainConfig, load_nnue_datasets, train_nnue};
 use chess_rs::eval::texel::{
     format_rust_weights, load_dataset_file, mean_squared_error_par, optimize_k, tune_joint_adam,
     tune_weights_par,
@@ -59,7 +61,7 @@ fn main() {
             println!("Nodes: {nodes} ({elapsed:.3}s, {nps} nps)");
         }
         Some(Command::Bench { depth }) => {
-            let res = run_bench(&HceEvaluator::default(), depth);
+            let res = run_bench(&NnueEvaluator::default(), depth);
             println!(
                 "Bench depth {} ({} positions): {} nodes in {:.3}s ({} nps)",
                 res.depth,
@@ -156,6 +158,64 @@ fn main() {
             } else {
                 println!("{rust_src}");
             }
+        }
+        Some(Command::TrainNnue {
+            dataset,
+            output,
+            epochs,
+            batch_size,
+            threads,
+            blend_pct,
+            lr_e4,
+            seed,
+        }) => {
+            let start = Instant::now();
+            let blend = f32::from(blend_pct.min(100)) / 100.0;
+            let paths: Vec<&Path> = dataset.iter().map(Path::new).collect();
+            let samples = load_nnue_datasets(&paths, blend, threads).unwrap_or_else(|e| {
+                eprintln!("train-nnue load error: {e}");
+                std::process::exit(2);
+            });
+            println!(
+                "Loaded {} NNUE training samples in {:.2}s (blend={:.2})",
+                samples.len(),
+                start.elapsed().as_secs_f64(),
+                blend
+            );
+            let lr_start = lr_e4 as f32 * 1e-4;
+            let cfg = NnueTrainConfig {
+                epochs,
+                batch_size,
+                threads,
+                lr_start,
+                lr_end: lr_start * 0.1,
+                search_blend: blend,
+                seed,
+            };
+            let t0 = Instant::now();
+            let res = train_nnue(&samples, &cfg, |ep, tmse, vmse, lr| {
+                println!(
+                    "  epoch {:2}/{:2} | train_mse={:.6} val_mse={:.6} lr={:.5} ({:.1}s)",
+                    ep,
+                    epochs,
+                    tmse,
+                    vmse,
+                    lr,
+                    t0.elapsed().as_secs_f64()
+                );
+            });
+            let bytes = res.network.to_bytes();
+            std::fs::write(&output, &bytes).unwrap_or_else(|e| {
+                eprintln!("train-nnue write error: {e}");
+                std::process::exit(2);
+            });
+            println!(
+                "Saved CNUE ({} bytes) -> {} | best_val_mse={:.6} quantized_val_mse={:.6}",
+                bytes.len(),
+                output,
+                res.best_val_mse,
+                res.quantized_val_mse
+            );
         }
     }
 }

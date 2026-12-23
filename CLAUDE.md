@@ -21,9 +21,12 @@ dual-licensed `MIT OR Apache-2.0`.
   static-eval correction history (`CorrHist`), per-line-capped Singular Extensions + Multi-Cut,
   ProbCut, RFP, razoring, NMP, IIR, LMR, LMP, history leaf pruning, futility & quiet/capture SEE
   pruning, Lazy SMP (`Threads = 1..64`).
-- Current eval: Tapered HCE (`src/eval/hce.rs`, Texel-tuned weights) by default + quantized
-  perspective `(768->64)x2->1` SCReLU NNUE (`src/eval/nnue.rs`, `UseNNUE` / `EvalFile`),
-  standard Polyglot `.bin` opening books (`OwnBook` / `BookFile`), and elementary endgame WDL oracle.
+- Current eval: Embedded quantized perspective `(768->256)x2->1` SCReLU NNUE (`src/eval/nnue.rs`,
+  `src/eval/nnue_default.cnue`, `UseNNUE = true` by default) with zero-allocation per-ply
+  incremental accumulators in `Searcher`, pure-Rust multi-threaded AdamW trainer
+  (`src/eval/nnue_train.rs`, `chess-rs train-nnue`), plus selectable jointly 818-param Texel-tuned
+  Tapered HCE (`src/eval/hce.rs`, `UseNNUE = false`), standard Polyglot `.bin` opening books
+  (`OwnBook` / `BookFile`), and elementary endgame WDL oracle.
 
 ## Verification & Quality Gates
 
@@ -43,10 +46,11 @@ cargo build --release && ./target/release/chess-rs bench 10
 - **A/B test every search or eval change** before keeping it (40+ game color-reversed head-to-head
   match against the previous release binary + Stockfish 19 `UCI_Elo` gauntlet at `3s + 0.04s`,
   1 thread, 64 MB hash, `OwnBook=false`). Revert changes that test negative.
-- Self-play training pipeline (reusable for both Texel HCE tuning and future NNUE training):
+- Self-play training pipeline (shared across Texel HCE tuning and NNUE training):
   ```sh
-  ./target/release/chess-rs datagen --output testdata/selfplay.txt --games 4000 --threads 8
-  ./target/release/chess-rs tune --dataset testdata/selfplay.txt --epochs 6 --threads 8
+  ./target/release/chess-rs datagen --output testdata/selfplay.txt --games 16000 --threads 8
+  ./target/release/chess-rs tune --dataset testdata/selfplay.txt --joint --epochs 600 --threads 8
+  ./target/release/chess-rs train-nnue --dataset testdata/selfplay.txt --output src/eval/nnue_default.cnue --epochs 40 --threads 8 --blend-pct 70
   ```
 - External test data (`testdata/gm2001.bin`, EPD suites, self-play datasets) is git-ignored.
 
