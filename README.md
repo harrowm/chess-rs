@@ -12,8 +12,8 @@ BanksiaGUI, Nibbler, or a Lichess bot.
 
 ## Estimated Playing Strength
 
-- **4-CPU (`Threads = 4`, Lazy SMP):** **~3085–3150 Stockfish 19 `UCI_Elo`** *(128 MB hash, no book, `3s + 0.04s`: `3100: +5 =7 -6 (47.2%)` · `3190: +5 =3 -10 (36.1%)`)*
-- **1-CPU (`Threads = 1`, embedded Gen-3 mirrored king-bucket NNUE):** **~3070–3100 Stockfish 19 `UCI_Elo`** *(`2950: 52.5%` · `3100: +9 =4 -7 (55.0%)` · `3190: +5 =6 -9 (40.0%)`; **`+52.5 Elo`** over `v0.1.0` across 80 games; `2.58M NPS` at depth 11)*
+- **4-CPU (`Threads = 4`, Lazy SMP):** **~3200–3260 Stockfish 19 `UCI_Elo`** *(128 MB hash, no book, `3s + 0.04s`: beats maxed-out Stockfish `UCI_Elo=3190` **`+8 =8 -4 (60.0%, ~3260)`**)*
+- **1-CPU (`Threads = 1`, embedded Gen-4 mirrored king-bucket NNUE):** **~3100–3150 Stockfish 19 `UCI_Elo`** *(`3100: +7 =7 -6 (52.5%)` · `3190: +4 =7 -9 (37.5%)`; **`+98.1 Elo`** H2H over `v0.2.0` across 80 games; `2.54M NPS` at depth 11)*
 - Adding a Polyglot opening book (`gm2001.bin`) pushes practical game strength higher still. See [docs/benchmarks.md](docs/benchmarks.md) for the full milestone-by-milestone progression.
 
 ## Playing in En Croissant
@@ -53,10 +53,11 @@ BanksiaGUI, Nibbler, or a Lichess bot.
     horizontally-mirrored king buckets × 8 material-count output buckets, `QB = 128`) with
     per-perspective lazy deferred incremental accumulators, portable `i16 -> i32` auto-vectorized
     SCReLU (`smlal` on ARM64 NEON / `vpmaddwd` on x86-64 AVX2, zero `unsafe`), 50-move urgency
-    decay, an embedded Gen-3 self-play-trained network
-    ([nnue_default.cnue](src/eval/nnue_default.cnue), `1.51 MiB` `CNUE` v3), runtime loading
-    (`EvalFile`), a pure-Rust multi-threaded **factorized AdamW NNUE trainer**
-    (`chess-rs train-nnue`), and a manual x86-64 AVX2 GitHub Actions training workflow
+    decay, an embedded Gen-4 self-play-trained network
+    ([nnue_default.cnue](src/eval/nnue_default.cnue), `1.51 MiB` `CNUE` v3, trained on **13.34M**
+    quiet positions across 20 parallel AVX2 runners), runtime loading (`EvalFile`), a pure-Rust
+    multi-threaded **factorized AdamW NNUE trainer** (`chess-rs train-nnue`), and a 20-runner
+    x86-64 AVX2 GitHub Actions training workflow
     ([.github/workflows/train-nnue.yml](.github/workflows/train-nnue.yml)).
   - Selectable **Tapered HCE** (`UseNNUE = false`) with jointly 818-parameter Texel-tuned PST+HCE
     weights, lockless `PawnTable`, pawn structure, passed-pawn dynamics (Tarrasch rook-behind-passer,
