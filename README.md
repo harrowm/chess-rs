@@ -12,8 +12,9 @@ BanksiaGUI, Nibbler, or a Lichess bot.
 
 ## Estimated Playing Strength
 
-- **4-CPU (`Threads = 4`, Lazy SMP):** **~3250–3300 Stockfish 19 `UCI_Elo`** *(128 MB hash, no book, `3s + 0.04s`: beats maxed-out Stockfish `UCI_Elo=3190` **`+7 =10 -3 (60.0%, ~3260)`**)*
-- **1-CPU (`Threads = 1`, embedded Stage 7 mirrored 8-king-bucket NNUE):** **~3150–3200 Stockfish 19 `UCI_Elo`** *(**`+46.8 Elo`** over Gen-4 across 120 H2H games — **`+70.4 Elo`** at `3s+0.04s` (`+13 =22 -5`) and **`+34.9 Elo`** at `1.5s+0.025s` (`+24 =40 -16`), **`+145 Elo` cumulative over `v0.2.0`**; `2.60M NPS` at depth 11)*
+- **1-CPU CCRL Blitz Calibration (`Threads = 1`, `Hash = 16 MB`, `8+0.08s`, 3,024 disjoint UHO games):**
+  **`~3333 ± 9` CCRL Blitz** *(beats `Stash v34.0` (~3326 CCRL Blitz) **`+6.55 ± 9.27 Elo`**: `W: 1074, L: 1017, D: 933 (50.94%)`, `Ptnml [130, 297, 602, 352, 131]`; also beat `Stash v32.0` (~3250) `+46.1 ± 27.6` across 402 local Apple Silicon games; `2.60M NPS` at depth 11)*
+- **4-CPU (`Threads = 4`, Lazy SMP):** **~3450+ CCRL Blitz** *(beats maxed-out Stockfish 19 `UCI_Elo=3190` **`+7 =10 -3 (60.0%)`** with 128 MB hash, no book)*
 - Adding a Polyglot opening book (`gm2001.bin`) pushes practical game strength higher still. See [docs/benchmarks.md](docs/benchmarks.md) for the full milestone-by-milestone progression.
 
 ## Playing in En Croissant

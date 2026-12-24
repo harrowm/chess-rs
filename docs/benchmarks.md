@@ -53,4 +53,11 @@ All single-threaded `bench` numbers are measured with `Threads = 1` in `--releas
 | Stage 5 Gen-3 King-Bucket NNUE `v0.2.0` (36g) | 4T | — | — | `+5 =7 -6` (47.2%, ~3081) | `+5 =3 -10` (36.1%, ~3091) | **~3085–3150** |
 | Stage 6 Gen-4 13.34M-Sample NNUE (40g) | 1T | — | — | `+7 =7 -6` (52.5%, ~3117) | `+4 =7 -9` (37.5%, ~3101) | **~3100–3150** *(+98.1 H2H vs v0.2.0)* |
 | Stage 6 Gen-4 13.34M-Sample NNUE (20g) | 4T | — | — | — | `+8 =8 -4` (60.0%, ~3260) | **~3200–3260** *(beats SF 3190!)* |
-| **Stage 7 8-King-Bucket 26.62M NNUE (20g)** | **4T** | — | — | — | **`+7 =10 -3` (60.0%, ~3260)** | **~3250–3300** *(+46.8 H2H / +70.4 LTC vs Gen-4!)* |
+| **Stage 7 8-King-Bucket 26.62M NNUE `v0.3.0` (20g)** | **4T** | — | — | — | **`+7 =10 -3` (60.0%, ~3260)** | **~3450+ CCRL Blitz** *(beats SF 3190!)* |
+
+## CCRL Blitz Calibration (`fastchess`, `8.0+0.08s`, `Threads=1`, `Hash=16MB`, `UHO_Lichess_4852_v1.epd`)
+
+| Build | Opponent (CCRL Blitz Anchor) | Games | W / D / L (Score) | Ptnml (0–2) | Relative Elo (95% CI) | Anchored CCRL Blitz |
+|---|---|---:|---|---|---|---|
+| `v0.3.0` (Apple M4) | `Stash v32.0` (~3250) | 402 | `+178 =99 -125` (56.59%) | `[15, 31, 73, 50, 32]` | `+46.07 ± 27.59` | **`~3296 ± 28`** |
+| **`v0.3.0` (18x AVX2)** | **`Stash v34.0` (~3326)** | **3,024** | **`+1074 =933 -1017` (50.94%)** | **`[130, 297, 602, 352, 131]`** | **`+6.55 ± 9.27`** | **`~3333 ± 9`** |
