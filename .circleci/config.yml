@@ -85,14 +85,14 @@ jobs:
           destination: datagen
 
 workflows:
-  # Runs automatically on non-release git tags (matching your CircleCI tag trigger) without
-  # ever burning credits on normal branch pushes or v0.x.y release tags.
-  datagen_on_tag:
+  # Runs on `cci/*` PR branches (triggered via GitHub PR `run-ci` label) or non-release git tags,
+  # never burning credits on normal `main` pushes or `v0.x.y` release tags.
+  datagen_triggered:
     jobs:
       - build_release:
           filters:
             branches:
-              ignore: /.*/
+              only: /^cci\/.*/
             tags:
               only: /.*/
               ignore: /^v[0-9].*/
@@ -101,7 +101,7 @@ workflows:
             - build_release
           filters:
             branches:
-              ignore: /.*/
+              only: /^cci\/.*/
             tags:
               only: /.*/
               ignore: /^v[0-9].*/
