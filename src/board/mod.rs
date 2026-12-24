@@ -34,6 +34,7 @@ pub struct Undo {
     halfmove_clock: u16,
     hash: u64,
     pawn_hash: u64,
+    non_pawn_hash: [u64; 2],
     checkers: Bitboard,
     pinned: Bitboard,
 }
@@ -63,6 +64,7 @@ pub struct Position {
     pub(crate) fullmove_number: u16,
     hash: u64,
     pawn_hash: u64,
+    non_pawn_hash: [u64; 2],
     pub(crate) checkers: Bitboard,
     pub(crate) pinned: Bitboard,
 }
@@ -89,6 +91,7 @@ impl Position {
             fullmove_number: 1,
             hash: 0,
             pawn_hash: 0,
+            non_pawn_hash: [0; 2],
             checkers: Bitboard::EMPTY,
             pinned: Bitboard::EMPTY,
         }
@@ -147,6 +150,14 @@ impl Position {
     #[must_use]
     pub const fn pawn_hash(&self) -> u64 {
         self.pawn_hash
+    }
+
+    /// Incrementally maintained 64-bit non-pawn Zobrist hash for `color` (knights, bishops,
+    /// rooks, queens, and king), used by multi-factor static-eval correction history.
+    #[inline]
+    #[must_use]
+    pub const fn non_pawn_hash(&self, color: Color) -> u64 {
+        self.non_pawn_hash[color.index()]
     }
 
     /// Bitboard of enemy pieces currently giving check to the side to move.
@@ -318,6 +329,10 @@ impl Position {
             .is_some_and(|ep| self.has_legal_ep_capture(ep));
         self.hash = self.compute_hash_from_scratch();
         self.pawn_hash = self.compute_pawn_hash_from_scratch();
+        self.non_pawn_hash = [
+            self.compute_non_pawn_hash_from_scratch(Color::White),
+            self.compute_non_pawn_hash_from_scratch(Color::Black),
+        ];
         self.update_checkers_and_pins();
     }
 
@@ -351,6 +366,24 @@ impl Position {
         for c in Color::ALL {
             for sq in self.piece_bb(c, Piece::Pawn) {
                 h ^= piece_key(c, Piece::Pawn, sq);
+            }
+        }
+        h
+    }
+
+    /// Computes non-pawn 64-bit Zobrist hash for `color` from scratch.
+    #[must_use]
+    pub fn compute_non_pawn_hash_from_scratch(&self, color: Color) -> u64 {
+        let mut h = 0u64;
+        for p in [
+            Piece::Knight,
+            Piece::Bishop,
+            Piece::Rook,
+            Piece::Queen,
+            Piece::King,
+        ] {
+            for sq in self.piece_bb(color, p) {
+                h ^= piece_key(color, p, sq);
             }
         }
         h
@@ -460,6 +493,7 @@ impl Position {
             halfmove_clock: self.halfmove_clock,
             hash: self.hash,
             pawn_hash: self.pawn_hash,
+            non_pawn_hash: self.non_pawn_hash,
             checkers: self.checkers,
             pinned: self.pinned,
         };
@@ -501,6 +535,8 @@ impl Position {
             self.hash ^= k;
             if cap_piece == Piece::Pawn {
                 self.pawn_hash ^= k;
+            } else {
+                self.non_pawn_hash[them.index()] ^= k;
             }
             undo.captured = Some(cap_piece);
         }
@@ -510,14 +546,18 @@ impl Position {
             self.remove_piece(us, Piece::Pawn, from);
             self.put_piece(us, promo, to);
             let from_k = piece_key(us, Piece::Pawn, from);
-            self.hash ^= from_k ^ piece_key(us, promo, to);
+            let promo_k = piece_key(us, promo, to);
+            self.hash ^= from_k ^ promo_k;
             self.pawn_hash ^= from_k;
+            self.non_pawn_hash[us.index()] ^= promo_k;
         } else {
             self.move_piece(us, moved_piece, from, to);
             let delta = piece_key(us, moved_piece, from) ^ piece_key(us, moved_piece, to);
             self.hash ^= delta;
             if moved_piece == Piece::Pawn {
                 self.pawn_hash ^= delta;
+            } else {
+                self.non_pawn_hash[us.index()] ^= delta;
             }
 
             if flags == flag::DOUBLE_PUSH {
@@ -532,14 +572,18 @@ impl Position {
                     Color::Black => (Square::H8, Square::F8),
                 };
                 self.move_piece(us, Piece::Rook, rf, rt);
-                self.hash ^= piece_key(us, Piece::Rook, rf) ^ piece_key(us, Piece::Rook, rt);
+                let rook_delta = piece_key(us, Piece::Rook, rf) ^ piece_key(us, Piece::Rook, rt);
+                self.hash ^= rook_delta;
+                self.non_pawn_hash[us.index()] ^= rook_delta;
             } else if flags == flag::QUEEN_CASTLE {
                 let (rf, rt) = match us {
                     Color::White => (Square::A1, Square::D1),
                     Color::Black => (Square::A8, Square::D8),
                 };
                 self.move_piece(us, Piece::Rook, rf, rt);
-                self.hash ^= piece_key(us, Piece::Rook, rf) ^ piece_key(us, Piece::Rook, rt);
+                let rook_delta = piece_key(us, Piece::Rook, rf) ^ piece_key(us, Piece::Rook, rt);
+                self.hash ^= rook_delta;
+                self.non_pawn_hash[us.index()] ^= rook_delta;
             }
         }
 
@@ -580,6 +624,7 @@ impl Position {
         self.halfmove_clock = undo.halfmove_clock;
         self.hash = undo.hash;
         self.pawn_hash = undo.pawn_hash;
+        self.non_pawn_hash = undo.non_pawn_hash;
         self.checkers = undo.checkers;
         self.pinned = undo.pinned;
 
@@ -724,6 +769,14 @@ impl Position {
         }
         assert_eq!(self.hash, self.compute_hash_from_scratch());
         assert_eq!(self.pawn_hash, self.compute_pawn_hash_from_scratch());
+        assert_eq!(
+            self.non_pawn_hash[0],
+            self.compute_non_pawn_hash_from_scratch(Color::White)
+        );
+        assert_eq!(
+            self.non_pawn_hash[1],
+            self.compute_non_pawn_hash_from_scratch(Color::Black)
+        );
     }
 }
 

@@ -58,6 +58,10 @@ pub struct HistoryTables {
     continuation: Box<[i16]>,
     /// Pawn-structure static-eval correction history indexed by `[color][pawn_hash & CORR_MASK]`.
     pawn_corr: Box<[[i16; CORR_SIZE]; 2]>,
+    /// Non-pawn piece-configuration correction history indexed by `[us][piece_color][hash & CORR_MASK]`.
+    non_pawn_corr: Box<[[[i16; CORR_SIZE]; 2]; 2]>,
+    /// Previous-move continuation correction history indexed by `[us][prev_color_piece_to]`.
+    cont_corr: Box<[[i16; CONT_PREV_SLOTS]; 2]>,
 }
 
 impl std::fmt::Debug for HistoryTables {
@@ -85,6 +89,8 @@ impl HistoryTables {
             capture: Box::new([[[0i16; 6]; 64]; 6]),
             continuation: vec![0i16; CONT_TABLE_LEN].into_boxed_slice(),
             pawn_corr: Box::new([[0i16; CORR_SIZE]; 2]),
+            non_pawn_corr: Box::new([[[0i16; CORR_SIZE]; 2]; 2]),
+            cont_corr: Box::new([[0i16; CONT_PREV_SLOTS]; 2]),
         }
     }
 
@@ -106,6 +112,14 @@ impl HistoryTables {
         }
         self.continuation.fill(0);
         for side in self.pawn_corr.iter_mut() {
+            side.fill(0);
+        }
+        for side in self.non_pawn_corr.iter_mut() {
+            for color in side.iter_mut() {
+                color.fill(0);
+            }
+        }
+        for side in self.cont_corr.iter_mut() {
             side.fill(0);
         }
     }
@@ -131,6 +145,18 @@ impl HistoryTables {
             *v /= 2;
         }
         for side in self.pawn_corr.iter_mut() {
+            for v in side.iter_mut() {
+                *v /= 2;
+            }
+        }
+        for side in self.non_pawn_corr.iter_mut() {
+            for color in side.iter_mut() {
+                for v in color.iter_mut() {
+                    *v /= 2;
+                }
+            }
+        }
+        for side in self.cont_corr.iter_mut() {
             for v in side.iter_mut() {
                 *v /= 2;
             }
@@ -269,13 +295,72 @@ impl HistoryTables {
     #[inline]
     pub fn update_pawn_correction(&mut self, color: Color, pawn_hash: u64, depth: u8, diff: i32) {
         let idx = (pawn_hash as usize) & CORR_MASK;
-        let weight = (i32::from(depth) + 1).min(16);
-        let scaled_diff = (diff * 32).clamp(-CORR_LIMIT, CORR_LIMIT);
-        let entry = &mut self.pawn_corr[color.index()][idx];
-        let curr = i32::from(*entry);
-        let next = (curr * (CORR_GRAIN - weight) + scaled_diff * weight) / CORR_GRAIN;
-        *entry = next.clamp(-CORR_LIMIT, CORR_LIMIT) as i16;
+        update_corr_entry(&mut self.pawn_corr[color.index()][idx], depth, diff);
     }
+
+    /// Combined multi-factor static-eval correction (pawn + White/Black non-pawn + prev-move).
+    #[inline]
+    #[must_use]
+    pub fn eval_correction(
+        &self,
+        us: Color,
+        pawn_hash: u64,
+        non_pawn_hashes: [u64; 2],
+        prev1: ContKey,
+    ) -> i32 {
+        let c = us.index();
+        let pawn = i32::from(self.pawn_corr[c][(pawn_hash as usize) & CORR_MASK]);
+        let w_np = i32::from(self.non_pawn_corr[c][0][(non_pawn_hashes[0] as usize) & CORR_MASK]);
+        let b_np = i32::from(self.non_pawn_corr[c][1][(non_pawn_hashes[1] as usize) & CORR_MASK]);
+        let cont = if prev1.is_none() {
+            0
+        } else {
+            i32::from(self.cont_corr[c][usize::from(prev1.0)])
+        };
+        ((pawn * 4 + w_np * 3 + b_np * 3 + cont * 2) / (32 * 6)).clamp(-256, 256)
+    }
+
+    /// Updates all multi-factor static-eval correction history tables together.
+    #[inline]
+    pub fn update_correction(
+        &mut self,
+        us: Color,
+        pawn_hash: u64,
+        non_pawn_hashes: [u64; 2],
+        prev1: ContKey,
+        depth: u8,
+        diff: i32,
+    ) {
+        let c = us.index();
+        update_corr_entry(
+            &mut self.pawn_corr[c][(pawn_hash as usize) & CORR_MASK],
+            depth,
+            diff,
+        );
+        update_corr_entry(
+            &mut self.non_pawn_corr[c][0][(non_pawn_hashes[0] as usize) & CORR_MASK],
+            depth,
+            diff,
+        );
+        update_corr_entry(
+            &mut self.non_pawn_corr[c][1][(non_pawn_hashes[1] as usize) & CORR_MASK],
+            depth,
+            diff,
+        );
+        if !prev1.is_none() {
+            update_corr_entry(&mut self.cont_corr[c][usize::from(prev1.0)], depth, diff);
+        }
+    }
+}
+
+/// Depth-weighted moving-average update for a single static-eval correction history entry.
+#[inline]
+fn update_corr_entry(entry: &mut i16, depth: u8, diff: i32) {
+    let weight = (i32::from(depth) + 1).min(16);
+    let scaled_diff = (diff * 32).clamp(-CORR_LIMIT, CORR_LIMIT);
+    let curr = i32::from(*entry);
+    let next = (curr * (CORR_GRAIN - weight) + scaled_diff * weight) / CORR_GRAIN;
+    *entry = next.clamp(-CORR_LIMIT, CORR_LIMIT) as i16;
 }
 
 /// Gravity-dampened history update formula (keeps entries bounded within `[-MAX_HISTORY, MAX_HISTORY]`).
@@ -352,15 +437,21 @@ mod tests {
         assert!(format!("{h:?}").contains("HistoryTables"));
 
         let ph = 0xDEAD_BEEF_CAFE_BABEu64;
+        let np = [0x1234_5678_9ABC_DEF0u64, 0x0FED_CBA9_8765_4321u64];
         assert_eq!(h.pawn_correction(Color::White, ph), 0);
+        assert_eq!(h.eval_correction(Color::White, ph, np, ContKey::NONE), 0);
         for _ in 0..16 {
             h.update_pawn_correction(Color::White, ph, 8, 80);
+            h.update_correction(Color::White, ph, np, p1, 8, 80);
         }
         assert!(h.pawn_correction(Color::White, ph) > 10);
+        assert!(h.eval_correction(Color::White, ph, np, p1) > 20);
         h.age();
         assert!(h.pawn_correction(Color::White, ph) > 0);
+        assert!(h.eval_correction(Color::White, ph, np, p1) > 0);
         h.clear();
         assert_eq!(h.pawn_correction(Color::White, ph), 0);
+        assert_eq!(h.eval_correction(Color::White, ph, np, p1), 0);
 
         h.clear();
         assert_eq!(h.quiet_score(Color::White, m1), 0);

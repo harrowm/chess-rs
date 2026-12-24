@@ -750,9 +750,18 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             }
         }
 
-        // Static evaluation + pawn-structure correction history + improving heuristic.
+        // Static evaluation + multi-factor correction history + improving heuristic.
         let us = pos.side_to_move();
         let pawn_hash = pos.pawn_hash();
+        let np_hashes = [
+            pos.non_pawn_hash(crate::board::types::Color::White),
+            pos.non_pawn_hash(crate::board::types::Color::Black),
+        ];
+        let prev1 = if ply >= 1 {
+            self.cont_keys[ply - 1]
+        } else {
+            ContKey::NONE
+        };
         let raw_eval = if in_check {
             -INFINITY
         } else {
@@ -761,8 +770,11 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         let corrected_eval = if in_check {
             -INFINITY
         } else {
-            (raw_eval + self.heuristics.pawn_correction(us, pawn_hash))
-                .clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
+            (raw_eval
+                + self
+                    .heuristics
+                    .eval_correction(us, pawn_hash, np_hashes, prev1))
+            .clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
         };
         self.static_evals[ply] = corrected_eval;
         let improving = !in_check && ply >= 2 && corrected_eval > self.static_evals[ply - 2];
@@ -915,11 +927,6 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             };
         }
 
-        let prev1 = if ply >= 1 {
-            self.cont_keys[ply - 1]
-        } else {
-            ContKey::NONE
-        };
         let prev2 = if ply >= 2 {
             self.cont_keys[ply - 2]
         } else {
@@ -1194,8 +1201,14 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     || (bound == Bound::Lower && best_score > corrected_eval)
                     || (bound == Bound::Upper && best_score < corrected_eval))
             {
-                self.heuristics
-                    .update_pawn_correction(us, pawn_hash, depth, best_score - raw_eval);
+                self.heuristics.update_correction(
+                    us,
+                    pawn_hash,
+                    np_hashes,
+                    prev1,
+                    depth,
+                    best_score - raw_eval,
+                );
             }
             let stored_eval = if in_check { None } else { Some(raw_eval) };
             self.tt
@@ -1234,7 +1247,23 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
 
         let mut best_score = -INFINITY;
         let stand_pat = if !in_check {
-            let sp = tt_eval.unwrap_or_else(|| self.eval_pos(pos, ply));
+            let raw_sp = tt_eval.unwrap_or_else(|| self.eval_pos(pos, ply));
+            let q_prev1 = if ply >= 1 {
+                self.cont_keys[ply - 1]
+            } else {
+                ContKey::NONE
+            };
+            let sp = (raw_sp
+                + self.heuristics.eval_correction(
+                    pos.side_to_move(),
+                    pos.pawn_hash(),
+                    [
+                        pos.non_pawn_hash(crate::board::types::Color::White),
+                        pos.non_pawn_hash(crate::board::types::Color::Black),
+                    ],
+                    q_prev1,
+                ))
+            .clamp(-MATE_BOUND + 1, MATE_BOUND - 1);
             if sp >= beta {
                 return sp;
             }
