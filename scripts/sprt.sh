@@ -12,7 +12,8 @@
 #   stc-tight  tc=8+0.08   Hash=16  SPRT [0, 5]    (fine-grained search/eval tuning)
 #   ltc        tc=40+0.4   Hash=64  SPRT [0, 5]    (LTC confirmation test)
 #   nonreg     tc=8+0.08   Hash=16  SPRT [-10, 0]  (simplification / refactor check)
-#   fixed      tc=8+0.08   Hash=16  fixed rounds   (Elo measurement, default ROUNDS=100 -> 200g)
+#   calibrate  tc=8+0.08   Hash=16  1000 games     (Danny Hammer CCRL calibration; ROUNDS=1500 -> 3000g)
+#   fixed      tc=8+0.08   Hash=16  fixed rounds   (Elo measurement, default ROUNDS=500 -> 1000g)
 #
 # Optional environment overrides:
 #   CONCURRENCY=8  THREADS=1  HASH=16  TC=8+0.08  ROUNDS=5000
@@ -98,14 +99,14 @@ case "$preset" in
         elo1="0"
         default_rounds="5000"
         ;;
-    fixed)
+    calibrate|fixed)
         default_tc="8+0.08"
         default_hash="16"
         use_sprt=false
-        default_rounds="100"
+        default_rounds="500"
         ;;
     *)
-        echo "error: unknown preset '$preset' (expected: quick|stc|stc-tight|ltc|nonreg|fixed)" >&2
+        echo "error: unknown preset '$preset' (expected: quick|stc|stc-tight|ltc|nonreg|calibrate|fixed)" >&2
         exit 2
         ;;
 esac

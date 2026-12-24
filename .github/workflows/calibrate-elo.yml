@@ -1,0 +1,222 @@
+# Sharded 3,000-game Danny-Hammer-standard CCRL Elo calibration workflow.
+# Runs `fastchess` across 1..=20 parallel AVX2 runners on disjoint UHO_Lichess_4852_v1.epd pairs
+# against a CCRL-anchored Stash release, then aggregates exact pentanomial 95% CI Elo.
+name: Calibrate Elo (Stash)
+
+on:
+  workflow_dispatch:
+    inputs:
+      opponent_tag:
+        description: "Stash git tag (v30.0~3164, v31.0~3218, v32.0~3250, v33.0~3284, v34.0~3326, v35.0~3356, v36.0~3390)"
+        required: false
+        default: "v32.0"
+      opponent_elo:
+        description: "Reference CCRL Blitz Elo of opponent_tag (used to print anchored Elo estimate)"
+        required: false
+        default: "3250"
+      total_games:
+        description: "Total fixed games across all shards (Danny Hammer standard: 1000..5000, e.g. 3000)"
+        required: false
+        default: "3000"
+      shards:
+        description: "Number of parallel runners (1..=20; default 20 -> 150 games/shard for 3000g)"
+        required: false
+        default: "20"
+      tc:
+        description: "Time control in fastchess format (Danny Hammer standard: 8+0.08)"
+        required: false
+        default: "8+0.08"
+      hash_mb:
+        description: "Hash table size in MB per engine (Danny Hammer standard: 16)"
+        required: false
+        default: "16"
+      threads:
+        description: "Threads per engine (Danny Hammer standard: 1)"
+        required: false
+        default: "1"
+      concurrency:
+        description: "Concurrent games per 4-vCPU runner (2 for 1T leaves 2 vCPUs free; 1 for 2T)"
+        required: false
+        default: "2"
+      book_start:
+        description: "Starting line offset in UHO_Lichess_4852_v1.epd (change between runs for fresh lines)"
+        required: false
+        default: "1"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-C target-feature=+avx2"
+
+jobs:
+  plan:
+    name: Plan calibration shards
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      rounds_per_shard: ${{ steps.plan.outputs.rounds_per_shard }}
+    steps:
+      - name: Compute disjoint shard schedule
+        id: plan
+        run: |
+          shards="${{ inputs.shards }}"
+          total="${{ inputs.total_games }}"
+          if ! [[ "$shards" =~ ^[0-9]+$ ]] || [ "$shards" -lt 1 ] || [ "$shards" -gt 20 ]; then
+            echo "Invalid shards=$shards (must be 1..=20)" >&2
+            exit 1
+          fi
+          if ! [[ "$total" =~ ^[0-9]+$ ]] || [ "$total" -lt 2 ]; then
+            echo "Invalid total_games=$total" >&2
+            exit 1
+          fi
+          # Each round is 2 color-reversed games on the same UHO opening.
+          games_per_shard=$(( (total + shards - 1) / shards ))
+          rounds_per_shard=$(( (games_per_shard + 1) / 2 ))
+          [ "$rounds_per_shard" -lt 1 ] && rounds_per_shard=1
+          actual_games=$(( shards * rounds_per_shard * 2 ))
+          json=$(jq -cn --argjson n "$shards" '[range(1; $n + 1)]')
+          echo "shards=$json" >> "$GITHUB_OUTPUT"
+          echo "rounds_per_shard=$rounds_per_shard" >> "$GITHUB_OUTPUT"
+          echo "Planned $shards shards x $rounds_per_shard rounds ($((rounds_per_shard * 2)) games/shard = $actual_games total games)"
+
+  match:
+    name: Calibrate shard ${{ matrix.shard }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: calibrate-elo-avx2
+
+      - name: Build chess-rs (AVX2)
+        run: cargo build --release
+
+      - name: Build fastchess & Stash ${{ inputs.opponent_tag }}
+        run: |
+          git clone --depth 1 https://github.com/Disservin/fastchess.git tools/fastchess
+          make -C tools/fastchess -j"$(nproc)"
+          git clone --branch "${{ inputs.opponent_tag }}" --depth 1 https://github.com/mhouppin/stash-bot.git tools/stash
+          # Older Stash tags (<= v34) produce `stash-bot`; newer tags (>= v35) produce `stash`.
+          make -C tools/stash/src -j"$(nproc)" ARCH=x86-64-popcnt CPPFLAGS="" CFLAGS="-O3 -flto -DNDEBUG -DUSE_PREFETCH -DUSE_POPCNT -msse -msse3 -mpopcnt"
+          if [ -x tools/stash/src/stash ]; then
+            cp tools/stash/src/stash tools/stash/stash_bin
+          elif [ -x tools/stash/src/stash-bot ]; then
+            cp tools/stash/src/stash-bot tools/stash/stash_bin
+          else
+            echo "error: could not find built Stash binary in tools/stash/src/" >&2
+            ls -la tools/stash/src/
+            exit 1
+          fi
+          ./scripts/fetch_uho.sh
+
+      - name: Run fastchess shard (${{ needs.plan.outputs.rounds_per_shard }} pairs)
+        run: |
+          set -o pipefail
+          rounds="${{ needs.plan.outputs.rounds_per_shard }}"
+          start=$(( ${{ inputs.book_start }} + (${{ matrix.shard }} - 1) * rounds ))
+          echo "[shard ${{ matrix.shard }}] rounds=$rounds ($((rounds * 2)) games) book_start=$start tc=${{ inputs.tc }} Hash=${{ inputs.hash_mb }} Threads=${{ inputs.threads }} concurrency=${{ inputs.concurrency }}"
+          stdbuf -oL ./tools/fastchess/fastchess \
+            -engine cmd=./target/release/chess-rs name=chess-rs \
+            -engine cmd=./tools/stash/stash_bin "name=Stash-${{ inputs.opponent_tag }}" \
+            -each "tc=${{ inputs.tc }}" "option.Hash=${{ inputs.hash_mb }}" "option.Threads=${{ inputs.threads }}" \
+            -openings file=testdata/UHO_Lichess_4852_v1.epd format=epd order=sequential "start=$start" \
+            -rounds "$rounds" -repeat \
+            -concurrency "${{ inputs.concurrency }}" \
+            -draw movenumber=40 movecount=8 score=10 \
+            -resign movecount=3 score=500 \
+            -ratinginterval 20 \
+            -recover | tee "shard-${{ matrix.shard }}.log"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: calibrate-shard-${{ matrix.shard }}
+          path: shard-${{ matrix.shard }}.log
+          retention-days: 14
+
+  summarize:
+    name: Aggregate pentanomial Elo
+    needs: [plan, match]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: calibrate-shard-*
+          path: logs
+          merge-multiple: true
+
+      - name: Compute exact aggregated pentanomial Elo (95% CI)
+        run: |
+          python3 - "${{ inputs.opponent_tag }}" "${{ inputs.opponent_elo }}" "${{ inputs.tc }}" "${{ inputs.threads }}" "${{ inputs.hash_mb }}" <<'PY'
+          import glob, math, os, re, sys
+
+          opp_tag, opp_elo_s, tc, threads, hash_mb = sys.argv[1:6]
+          opp_elo = float(opp_elo_s)
+
+          wins = losses = draws = 0
+          penta = [0, 0, 0, 0, 0]
+          shard_count = 0
+
+          g_re = re.compile(r"Games:\s*(\d+),\s*Wins:\s*(\d+),\s*Losses:\s*(\d+),\s*Draws:\s*(\d+)")
+          p_re = re.compile(r"Ptnml\(0-2\):\s*\[(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\]")
+
+          for path in sorted(glob.glob("logs/shard-*.log")):
+              txt = open(path, encoding="utf-8", errors="replace").read()
+              gm = g_re.findall(txt)
+              pm = p_re.findall(txt)
+              if not gm or not pm:
+                  print(f"WARNING: missing summary block in {path}", file=sys.stderr)
+                  continue
+              _, w, l, d = map(int, gm[-1])
+              p = list(map(int, pm[-1]))
+              wins += w
+              losses += l
+              draws += d
+              for i in range(5):
+                  penta[i] += p[i]
+              shard_count += 1
+
+          n_games = wins + losses + draws
+          n_pairs = sum(penta)
+          if n_games == 0 or n_pairs == 0:
+              print("No games parsed!", file=sys.stderr)
+              sys.exit(1)
+
+          # Exact pentanomial mean and variance per game pair (normalized to [0, 1]).
+          scores = [0.0, 0.25, 0.5, 0.75, 1.0]
+          mu = sum(p * s for p, s in zip(penta, scores)) / n_pairs
+          var = sum(p * ((s - mu) ** 2) for p, s in zip(penta, scores)) / n_pairs
+          se = math.sqrt(var / n_pairs)
+
+          def to_elo(x):
+              x = max(1e-6, min(1.0 - 1e-6, x))
+              return -400.0 * math.log10(1.0 / x - 1.0)
+
+          elo = to_elo(mu)
+          elo_lo = to_elo(mu - 1.959964 * se)
+          elo_hi = to_elo(mu + 1.959964 * se)
+          err = (elo_hi - elo_lo) / 2.0
+          anchored = opp_elo + elo
+
+          report = f"""## CCRL Calibration: `chess-rs` vs `Stash {opp_tag}` (~{opp_elo:.0f} CCRL Blitz)
+
+          - **Shards aggregated:** {shard_count}
+          - **Config:** `{tc}`, `Threads={threads}`, `Hash={hash_mb}MB`, `UHO_Lichess_4852_v1.epd`
+          - **Games:** `N: {n_games}` | `W: {wins}` | `L: {losses}` | `D: {draws}` (`{mu * 100:.2f}%`)
+          - **Ptnml(0-2):** `{penta}` (`{n_pairs}` pairs)
+          - **Relative Elo (95% CI):** **`{elo:+.2f} ± {err:.2f}`** (`[{elo_lo:+.2f}, {elo_hi:+.2f}]`)
+          - **Anchored CCRL Blitz Estimate:** **`{anchored:.0f} ± {err:.0f}`**
+          """
+          print(report)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as out:
+                  out.write(report + "\n")
+          PY
