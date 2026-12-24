@@ -104,7 +104,7 @@ jobs:
           make -C tools/fastchess -j"$(nproc)"
           git clone --branch "${{ inputs.opponent_tag }}" --depth 1 https://github.com/mhouppin/stash-bot.git tools/stash
           # Older Stash tags (<= v34) produce `stash-bot`; newer tags (>= v35) produce `stash`.
-          make -C tools/stash/src -j"$(nproc)" ARCH=x86-64-popcnt CPPFLAGS="" CFLAGS="-O3 -flto -DNDEBUG -DUSE_PREFETCH -DUSE_POPCNT -msse -msse3 -mpopcnt"
+          make -C tools/stash/src -j"$(nproc)" ARCH=x86-64-popcnt CPPFLAGS="-I include -MMD" CFLAGS="-O3 -flto -DNDEBUG -DUSE_PREFETCH -DUSE_POPCNT -msse -msse3 -mpopcnt"
           if [ -x tools/stash/src/stash ]; then
             cp tools/stash/src/stash tools/stash/stash_bin
           elif [ -x tools/stash/src/stash-bot ]; then
