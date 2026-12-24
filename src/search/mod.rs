@@ -942,6 +942,12 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         } else {
             ContKey::NONE
         };
+        let prev4 = if ply >= 4 {
+            self.cont_keys[ply - 4]
+        } else {
+            ContKey::NONE
+        };
+        let cont = [prev1, prev2, prev4];
 
         let mut scores = [0i32; MAX_MOVES];
         score_main_moves(
@@ -951,8 +957,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             tt_move,
             ply,
             prev_move,
-            prev1,
-            prev2,
+            cont,
             &self.heuristics,
         );
 
@@ -977,8 +982,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             let is_killer_or_counter = mv == killers[0] || mv == killers[1] || mv == counter;
             let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
             let quiet_hist = if is_quiet {
-                self.heuristics
-                    .combined_quiet_score(us, mv, attacker, prev1, prev2)
+                self.heuristics.combined_quiet_score(us, mv, attacker, cont)
             } else {
                 0
             };
@@ -1080,6 +1084,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 }
                 if singular_score < singular_beta {
                     extension = 1;
+                    if !is_pv && singular_score < singular_beta - 20 {
+                        extension = 2;
+                    }
                 } else if singular_beta >= beta {
                     // Multi-Cut: at least one alternative move already beats beta.
                     self.history_hashes.pop();
@@ -1167,10 +1174,10 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                             self.heuristics.record_killer(ply, mv);
                             self.heuristics.record_countermove(prev_move, mv);
                             self.heuristics
-                                .update_quiet_all(us, mv, attacker, prev1, prev2, bonus);
+                                .update_quiet_all(us, mv, attacker, cont, bonus);
                             for &(failed_q, failed_p) in &quiets_tried[..quiet_count] {
                                 self.heuristics
-                                    .update_quiet_all(us, failed_q, failed_p, prev1, prev2, -bonus);
+                                    .update_quiet_all(us, failed_q, failed_p, cont, -bonus);
                             }
                         } else if let Some(v) = victim {
                             self.heuristics.update_capture(attacker, mv.to(), v, bonus);
@@ -1304,6 +1311,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         let mut scores = [0i32; MAX_MOVES];
         score_qsearch_moves(pos, &moves, &mut scores, tt_move);
 
+        let us = pos.side_to_move();
         let count = moves.len();
         for i in 0..count {
             let (mv, _) = pick_next(moves.as_mut_slice(), &mut scores, i);
@@ -1325,6 +1333,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 }
             }
 
+            let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
+            let moved_piece = mv.promotion().unwrap_or(attacker);
             let delta = if self.eval.as_nnue().is_some() {
                 NnueMoveDelta::from_move(pos, mv)
             } else {
@@ -1332,6 +1342,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             };
             let undo = pos.make_move(mv);
             self.record_nnue_after_move(pos, delta, ply);
+            self.cont_keys[ply] = ContKey::new(us, moved_piece, mv.to());
             let score = -self.quiescence(pos, ply + 1, -beta, -alpha);
             pos.unmake_move(mv, undo);
 

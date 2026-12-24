@@ -32,8 +32,7 @@ pub fn score_main_moves(
     tt_move: Move,
     ply: usize,
     prev_move: Move,
-    prev1: ContKey,
-    prev2: ContKey,
+    cont: [ContKey; 3],
     history: &HistoryTables,
 ) {
     let us = pos.side_to_move();
@@ -69,7 +68,7 @@ pub fn score_main_moves(
         } else if mv == counter && !counter.is_none() {
             scores[i] = COUNTERMOVE_SCORE;
         } else {
-            scores[i] = history.combined_quiet_score(us, mv, attacker, prev1, prev2);
+            scores[i] = history.combined_quiet_score(us, mv, attacker, cont);
         }
     }
 }
@@ -148,8 +147,7 @@ mod tests {
             tt_mv,
             1,
             Move::NONE,
-            ContKey::NONE,
-            ContKey::NONE,
+            [ContKey::NONE; 3],
             &hist,
         );
 

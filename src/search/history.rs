@@ -251,23 +251,23 @@ impl HistoryTables {
         }
     }
 
-    /// Updates butterfly + 1-ply & 2-ply continuation history together for a quiet move.
+    /// Updates butterfly + 1-ply, 2-ply, and 4-ply continuation history together for a quiet move.
     #[inline]
     pub fn update_quiet_all(
         &mut self,
         color: Color,
         mv: Move,
         piece: Piece,
-        prev1: ContKey,
-        prev2: ContKey,
+        cont: [ContKey; 3],
         bonus: i32,
     ) {
         self.update_quiet(color, mv, bonus);
-        self.update_continuation(prev1, piece, mv.to(), bonus);
-        self.update_continuation(prev2, piece, mv.to(), bonus);
+        self.update_continuation(cont[0], piece, mv.to(), bonus);
+        self.update_continuation(cont[1], piece, mv.to(), bonus);
+        self.update_continuation(cont[2], piece, mv.to(), bonus / 2);
     }
 
-    /// Combined quiet history score (butterfly + 1-ply countermove + 2-ply followup history).
+    /// Combined quiet history score (butterfly + 1-ply, 2-ply, and weighted 4-ply continuation).
     #[inline]
     #[must_use]
     pub fn combined_quiet_score(
@@ -275,12 +275,12 @@ impl HistoryTables {
         color: Color,
         mv: Move,
         piece: Piece,
-        prev1: ContKey,
-        prev2: ContKey,
+        cont: [ContKey; 3],
     ) -> i32 {
         self.quiet_score(color, mv)
-            + self.continuation_score(prev1, piece, mv.to())
-            + self.continuation_score(prev2, piece, mv.to())
+            + self.continuation_score(cont[0], piece, mv.to())
+            + self.continuation_score(cont[1], piece, mv.to())
+            + self.continuation_score(cont[2], piece, mv.to()) / 2
     }
 
     /// Returns the learned static-eval correction (in centipawns) for `(color, pawn_hash)`.
@@ -413,15 +413,23 @@ mod tests {
 
         let p1 = ContKey::new(Color::Black, Piece::Pawn, Square::E5);
         let p2 = ContKey::new(Color::White, Piece::Pawn, Square::E4);
+        let p4 = ContKey::new(Color::White, Piece::Pawn, Square::D4);
         assert_eq!(
             h.continuation_score(ContKey::NONE, Piece::Knight, Square::F3),
             0
         );
-        h.update_quiet_all(Color::White, m1, Piece::Knight, p1, p2, history_bonus(5));
+        h.update_quiet_all(
+            Color::White,
+            m1,
+            Piece::Knight,
+            [p1, p2, p4],
+            history_bonus(5),
+        );
         assert!(h.continuation_score(p1, Piece::Knight, Square::F3) > 0);
         assert!(h.continuation_score(p2, Piece::Knight, Square::F3) > 0);
+        assert!(h.continuation_score(p4, Piece::Knight, Square::F3) > 0);
         assert!(
-            h.combined_quiet_score(Color::White, m1, Piece::Knight, p1, p2)
+            h.combined_quiet_score(Color::White, m1, Piece::Knight, [p1, p2, p4])
                 > h.quiet_score(Color::White, m1)
         );
 

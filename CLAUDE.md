@@ -16,13 +16,13 @@ dual-licensed `MIT OR Apache-2.0`.
 - **`shakmaty` is strictly a `[dev-dependencies]` differential test oracle** — never add GPL-3.0
   crates to `[dependencies]` so `MIT OR Apache-2.0` stays clean.
 - Current search: Alpha-Beta PVS, lockless 16-byte XOR TT, SEE, staged move ordering (TT,
-  MVV-LVA/SEE, killers, countermove, butterfly + 1-ply/2-ply continuation history, capture history
-  with malus), persistent cross-move `HistoryTables` & `HceEvaluator` on `Engine`, multi-factor
-  static-eval correction history (`pawn_corr` + White/Black `non_pawn_corr` + 1-ply `cont_corr` in
-  `pvs` and `quiescence`), clock-neutral root node-share time management (`Node-TM`), FIDE
-  legal-en-passant Zobrist hashing, per-line-capped Singular Extensions + Multi-Cut, ProbCut, RFP,
-  razoring, NMP, IIR, LMR, LMP, history leaf pruning, futility & quiet/capture SEE pruning, Lazy
-  SMP (`Threads = 1..64`).
+  MVV-LVA/SEE, killers, countermove, butterfly + 1-ply/2-ply/4-ply continuation history, capture
+  history with malus), persistent cross-move `HistoryTables` & `HceEvaluator` on `Engine`,
+  multi-factor static-eval correction history (`pawn_corr` + White/Black `non_pawn_corr` + 1-ply
+  `cont_corr` in `pvs` and `quiescence`), clock-neutral root node-share time management
+  (`Node-TM`), FIDE legal-en-passant Zobrist hashing, per-line-capped Single & Double Singular
+  Extensions + Multi-Cut, ProbCut, RFP, razoring, NMP, IIR, LMR, LMP, history leaf pruning,
+  futility & quiet/capture SEE pruning, Lazy SMP (`Threads = 1..64`).
 - Current eval: Embedded quantized perspective `(8x768->256)x2->8` SCReLU NNUE (`src/eval/nnue.rs`,
   `src/eval/nnue_default.cnue`, 8 mirrored king buckets × 8 material output buckets, `QB = 128`,
   `UseNNUE = true` by default) with per-perspective lazy deferred incremental accumulators in
