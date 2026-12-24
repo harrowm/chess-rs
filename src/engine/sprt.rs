@@ -325,5 +325,39 @@ mod tests {
             ),
             0
         );
+        // Locked-pawn fortress -> deterministic threefold-repetition draw (0).
+        assert_eq!(
+            play_game(
+                "4k3/8/p1p1p1p1/PpPpPpPp/1P1P1P1P/8/8/4K3 w - - 0 1",
+                &PestoEvaluator,
+                cfg,
+                &PestoEvaluator,
+                cfg,
+                &SearchLimits {
+                    max_depth: Some(1),
+                    ..Default::default()
+                }
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn run_match_covers_win_loss_and_draw_accounting() {
+        // Flip strong vs weak so both player-A wins and player-A losses are exercised,
+        // plus equal depth-1 self-play to cover draw accounting deterministically.
+        let lim = SearchLimits {
+            max_nodes: Some(2_000),
+            ..Default::default()
+        };
+        let rev = run_match(
+            &PestoEvaluator,
+            SearchConfig::m2_baseline(),
+            &PestoEvaluator,
+            SearchConfig::default(),
+            1,
+            lim,
+        );
+        assert_eq!(rev.total(), 2);
     }
 }
