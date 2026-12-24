@@ -21,15 +21,15 @@ dual-licensed `MIT OR Apache-2.0`.
   static-eval correction history (`CorrHist`), per-line-capped Singular Extensions + Multi-Cut,
   ProbCut, RFP, razoring, NMP, IIR, LMR, LMP, history leaf pruning, futility & quiet/capture SEE
   pruning, Lazy SMP (`Threads = 1..64`).
-- Current eval: Embedded quantized perspective `(4x768->256)x2->8` SCReLU NNUE (`src/eval/nnue.rs`,
-  `src/eval/nnue_default.cnue`, 4 mirrored king buckets × 8 material output buckets, `QB = 128`,
+- Current eval: Embedded quantized perspective `(8x768->256)x2->8` SCReLU NNUE (`src/eval/nnue.rs`,
+  `src/eval/nnue_default.cnue`, 8 mirrored king buckets × 8 material output buckets, `QB = 128`,
   `UseNNUE = true` by default) with per-perspective lazy deferred incremental accumulators in
   `Searcher`, portable `i16->i32` auto-vectorized SCReLU (`smlal` / `vpmaddwd`), pure-Rust
-  multi-threaded factorized AdamW trainer (`src/eval/nnue_train.rs`, `chess-rs train-nnue`),
-  NNUE-powered self-play datagen (`src/engine/datagen.rs`), x86-64 AVX2 GitHub Actions training
-  workflow (`.github/workflows/train-nnue.yml`), plus selectable jointly 818-param Texel-tuned
-  Tapered HCE (`src/eval/hce.rs`, `UseNNUE = false`), standard Polyglot `.bin` opening books
-  (`OwnBook` / `BookFile`), and elementary endgame WDL oracle.
+  zero-alloc parallel factorized AdamW trainer (`src/eval/nnue_train.rs`, `chess-rs train-nnue`),
+  NNUE-powered self-play datagen (`src/engine/datagen.rs`), 20-runner x86-64 AVX2 GitHub Actions
+  training workflow (`.github/workflows/train-nnue.yml`), plus selectable jointly 818-param
+  Texel-tuned Tapered HCE (`src/eval/hce.rs`, `UseNNUE = false`), standard Polyglot `.bin`
+  opening books (`OwnBook` / `BookFile`), and elementary endgame WDL oracle.
 
 ## Verification & Quality Gates
 
@@ -46,16 +46,24 @@ cargo build --release && ./target/release/chess-rs bench 10
 
 ## Strength & Tuning Workflow
 
-- **A/B test every search or eval change** before keeping it (40+ game color-reversed head-to-head
-  match against the previous release binary + Stockfish 19 `UCI_Elo` gauntlet at `3s + 0.04s`,
-  1 thread, 64 MB hash, `OwnBook=false`). Revert changes that test negative.
+- **Pentanomial SPRT every search or eval change** using `fastchess` + Stockfish/OpenBench UHO
+  openings (`testdata/UHO_Lichess_4852_v1.epd`, following Danny Hammer's *Proper Chess Engine
+  Testing* guide) before keeping it:
+  ```sh
+  ./scripts/fetch_uho.sh                                          # one-time 2.63M UHO openings
+  ./tools/fastchess/fastchess --compliance ./target/release/chess-rs
+  ./scripts/sprt.sh stc ./target/release/chess-rs /path/to/base   # tc=8+0.08 SPRT [0, 10]
+  ./scripts/sprt.sh ltc ./target/release/chess-rs /path/to/base   # tc=40+0.4 SPRT [0, 5]
+  ./scripts/sprt.sh nonreg ./target/release/chess-rs /path/to/base # simplification [-10, 0]
+  ```
+  Revert changes that fail SPRT (`H0`).
 - Self-play training pipeline (shared across Texel HCE tuning and NNUE training):
   ```sh
   ./target/release/chess-rs datagen --output testdata/selfplay.txt --games 16000 --threads 8
   ./target/release/chess-rs tune --dataset testdata/selfplay.txt --joint --epochs 600 --threads 8
-  ./target/release/chess-rs train-nnue --dataset testdata/selfplay.txt --output src/eval/nnue_default.cnue --epochs 40 --threads 8 --blend-pct 70
+  ./target/release/chess-rs train-nnue --dataset testdata/selfplay.txt --output src/eval/nnue_default.cnue --epochs 25 --threads 8 --blend-pct 70 --lr-e4 5
   ```
-- External test data (`testdata/gm2001.bin`, EPD suites, self-play datasets) is git-ignored.
+- External tools (`tools/fastchess`) and test data (`testdata/gm2001.bin`, `testdata/UHO_Lichess_4852_v1.epd`, self-play datasets) are git-ignored.
 
 ## Repository Conventions
 

@@ -19,6 +19,6 @@ Track active milestone progress against `plan.md`:
 - [x] **Stage 3–5:** Embedded quantized SCReLU NNUE (`v0.1.0` 8-bucket → `v0.2.0` Gen-3 mirrored 4-king-bucket, portable SIMD auto-vectorization, Lazy SMP)
 - [x] **Stage 6:** 20-runner x86-64 AVX2 GitHub Actions datagen/training pipeline (Gen-4 13.34M samples, `+98.1 Elo`, ~3260 4-CPU)
 - [x] **Stage 7:** 8 mirrored king buckets `(8x768 -> 256)x2 -> 8` trained on 26.62M Gen-4 + Gen-5 positions (`+46.8 Elo` H2H / `+70.4 Elo` LTC over Gen-4, beat `8kb x 512` by `+43.7 Elo`, `1.48M` d11 nodes @ `2.60M NPS`)
-- [ ] **Review Engine Testing Guide:** Read and apply best practices from [Danny Hammer's Engine Testing Guide](https://dannyhammer.github.io/engine-testing-guide/intro.html) (fastchess / SPRT pentanomial bounds, UHO opening books, STC/LTC methodology, avoiding testing pitfalls)
+- [x] **Review Engine Testing Guide:** Read and applied best practices from [Danny Hammer's Engine Testing Guide](https://dannyhammer.github.io/engine-testing-guide/intro.html) — built `fastchess`, passed 40/40 `--compliance` checks, fetched 2.63M `UHO_Lichess_4852_v1.epd` openings (`scripts/fetch_uho.sh`), and added pentanomial SPRT harness (`scripts/sprt.sh`)
 - [x] **Release `v0.3.0`:** Publish Stage 7 8-king-bucket champion (`+145 Elo` vs `v0.2.0`) to crates.io (`chess-rs-uci`) and GitHub Releases
 - [ ] **Stage 8:** High-Elo search & time-management tuning against NNUE (non-pawn CorrHist, capture-history/threat LMR, SPSA)

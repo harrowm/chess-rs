@@ -14,6 +14,7 @@ exclude = [
     ".cargo",
     "badges",
     "testdata",
+    "tools",
     "scripts",
     "coverage-floors.txt",
     "plan.md",
