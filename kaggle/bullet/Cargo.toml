@@ -1,0 +1,18 @@
+[package]
+name = "chess-rs-bullet-trainer"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Standalone CUDA NNUE trainer for chess-rs powered by jw1912/bullet (exports CNUE v3)"
+
+[dependencies]
+bullet_lib = { git = "https://github.com/jw1912/bullet", rev = "ba82af5be80205abb930a9f94a7024d7ecd3ea6a", default-features = false }
+
+[features]
+default = ["cuda"]
+cuda = ["bullet_lib/cuda"]
+cpu = []
+
+[profile.release]
+opt-level = 3
+lto = "thin"

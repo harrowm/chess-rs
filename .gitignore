@@ -8,3 +8,7 @@
 *.log
 coverage.txt
 test.log
+config.json
+__pycache__/
+/kaggle/bullet/target/
+/kaggle/bullet/Cargo.lock

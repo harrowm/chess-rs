@@ -33,9 +33,14 @@ stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/chess-rs-kaggle-XXXXXX")"
 trap 'rm -rf "$stage_dir"' EXIT
 
 stamp="$(date -u +%Y%m%d-%H%M%S)"
-bin_out="$stage_dir/gen_${stamp}.bin"
-
-python3 "$(dirname "$0")/pack_dataset.py" --out "$bin_out" "$@"
+format="${FORMAT:-bullet}"
+if [ "$format" = "bullet" ]; then
+    bin_out="$stage_dir/gen_${stamp}.data"
+    python3 "$(dirname "$0")/pack_bullet.py" --out "$bin_out" "$@"
+else
+    bin_out="$stage_dir/gen_${stamp}.bin"
+    python3 "$(dirname "$0")/pack_dataset.py" --out "$bin_out" "$@"
+fi
 
 cat > "$stage_dir/dataset-metadata.json" <<EOF
 {
