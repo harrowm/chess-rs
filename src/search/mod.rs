@@ -244,6 +244,7 @@ pub struct Searcher<'a, E: Evaluator> {
     nnue_deltas: [NnueMoveDelta; MAX_PLY],
     nnue_white_valid: [bool; MAX_PLY],
     nnue_black_valid: [bool; MAX_PLY],
+    root_nodes: Box<[u64; 4096]>,
     pv: PvTable,
 }
 
@@ -320,6 +321,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             nnue_deltas: [NnueMoveDelta::NULL; MAX_PLY],
             nnue_white_valid: [false; MAX_PLY],
             nnue_black_valid: [false; MAX_PLY],
+            root_nodes: Box::new([0; 4096]),
             pv: PvTable::new(),
         }
     }
@@ -374,6 +376,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         self.aborted = false;
         self.start_time = Instant::now();
         self.limits = limits;
+        self.root_nodes.fill(0);
         if self.heuristics_dirty {
             self.heuristics.age();
         }
@@ -470,12 +473,19 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 break;
             }
             if let Some(soft) = self.limits.soft_time_ms {
+                let best_idx = (best_move.from().index() << 6) | best_move.to().index();
+                let best_node_frac = if self.nodes > 0 {
+                    Some((self.root_nodes[best_idx] as f64 / self.nodes as f64).clamp(0.0, 1.0))
+                } else {
+                    None
+                };
                 let eff_soft = adjusted_soft_limit(
                     soft,
                     self.limits.hard_time_ms,
                     depth,
                     stability,
                     score_drop,
+                    best_node_frac,
                 );
                 if self.start_time.elapsed().as_millis() as u64 >= eff_soft {
                     break;
@@ -1096,6 +1106,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             self.cont_keys[ply] = ContKey::new(us, moved_piece, mv.to());
             let new_depth =
                 (i32::from(depth) - 1 + i32::from(extension)).clamp(0, (MAX_PLY - 2) as i32) as u8;
+            let nodes_before = self.nodes;
 
             let score = if !self.config.use_pvs || i == 0 {
                 -self.pvs(pos, new_depth, ply + 1, -beta, -alpha, mv, true)
@@ -1134,6 +1145,10 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 s
             };
             pos.unmake_move(mv, undo);
+            if is_root {
+                let idx = (mv.from().index() << 6) | mv.to().index();
+                self.root_nodes[idx] += self.nodes - nodes_before;
+            }
 
             if self.aborted {
                 self.history_hashes.pop();
@@ -1339,7 +1354,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
     }
 }
 
-/// Dynamic soft time scaling based on best-move stability and iteration score drops.
+/// Dynamic soft time scaling based on best-move stability, score drops, and root node share.
 #[inline]
 fn adjusted_soft_limit(
     base_soft_ms: u64,
@@ -1347,6 +1362,7 @@ fn adjusted_soft_limit(
     depth: u8,
     stability: u8,
     score_drop_cp: i32,
+    best_move_node_frac: Option<f64>,
 ) -> u64 {
     if depth < 4 {
         return base_soft_ms;
@@ -1362,6 +1378,14 @@ fn adjusted_soft_limit(
         factor *= 1.30;
     } else if score_drop_cp >= 20 {
         factor *= 1.15;
+    }
+    if depth >= 5
+        && let Some(frac) = best_move_node_frac
+    {
+        // Clock-neutral node-TM: spend less time on easy moves (high best-move node share)
+        // and invest deeper on contested tactical positions (low best-move node share).
+        let node_factor = (1.55 - frac).clamp(0.55, 1.45);
+        factor *= node_factor;
     }
     let scaled = ((base_soft_ms as f64) * factor).round() as u64;
     scaled.clamp(1, hard_ms.unwrap_or(u64::MAX))
@@ -1458,18 +1482,21 @@ mod tests {
 
     #[test]
     fn adjusted_soft_limit_covers_all_stability_and_drop_branches() {
-        assert_eq!(adjusted_soft_limit(1000, Some(3000), 3, 0, 50), 1000);
-        assert!(adjusted_soft_limit(1000, Some(3000), 6, 0, 0) > 1000);
-        assert!(adjusted_soft_limit(1000, Some(3000), 6, 1, 0) > 1000);
-        assert_eq!(adjusted_soft_limit(1000, Some(3000), 6, 2, 0), 1000);
-        assert!(adjusted_soft_limit(1000, Some(3000), 6, 4, 0) < 1000);
-        assert!(adjusted_soft_limit(1000, Some(3000), 6, 6, 0) < 800);
-        assert!(adjusted_soft_limit(1000, Some(3000), 6, 2, 25) > 1000);
+        assert_eq!(adjusted_soft_limit(1000, Some(3000), 3, 0, 50, None), 1000);
+        assert!(adjusted_soft_limit(1000, Some(3000), 6, 0, 0, None) > 1000);
+        assert!(adjusted_soft_limit(1000, Some(3000), 6, 1, 0, None) > 1000);
+        assert_eq!(adjusted_soft_limit(1000, Some(3000), 6, 2, 0, None), 1000);
+        assert!(adjusted_soft_limit(1000, Some(3000), 6, 4, 0, None) < 1000);
+        assert!(adjusted_soft_limit(1000, Some(3000), 6, 6, 0, None) < 800);
+        assert!(adjusted_soft_limit(1000, Some(3000), 6, 2, 25, None) > 1000);
         assert!(
-            adjusted_soft_limit(1000, Some(3000), 6, 2, 50)
-                > adjusted_soft_limit(1000, Some(3000), 6, 2, 25)
+            adjusted_soft_limit(1000, Some(3000), 6, 2, 50, None)
+                > adjusted_soft_limit(1000, Some(3000), 6, 2, 25, None)
         );
-        assert_eq!(adjusted_soft_limit(1000, Some(1200), 6, 0, 60), 1200);
+        assert_eq!(adjusted_soft_limit(1000, Some(1200), 6, 0, 60, None), 1200);
+        // Node-TM reduces time when best move dominates nodes, extends when contested.
+        assert!(adjusted_soft_limit(1000, Some(3000), 6, 2, 0, Some(0.95)) < 700);
+        assert!(adjusted_soft_limit(1000, Some(3000), 6, 2, 0, Some(0.20)) > 1300);
     }
 
     #[test]
