@@ -13,8 +13,8 @@ BanksiaGUI, Nibbler, or a Lichess bot.
 ## Estimated Playing Strength
 
 - **1-CPU CCRL Blitz Calibration (`Threads = 1`, `Hash = 16 MB`, `8+0.08s`, 3,024 disjoint UHO games):**
-  **`~3333 ± 9` CCRL Blitz** *(beats `Stash v34.0` (~3326 CCRL Blitz) **`+6.55 ± 9.27 Elo`**: `W: 1074, L: 1017, D: 933 (50.94%)`, `Ptnml [130, 297, 602, 352, 131]`; also beat `Stash v32.0` (~3250) `+46.1 ± 27.6` across 402 local Apple Silicon games; `2.60M NPS` at depth 11)*
-- **4-CPU (`Threads = 4`, Lazy SMP):** **~3450+ CCRL Blitz** *(beats maxed-out Stockfish 19 `UCI_Elo=3190` **`+7 =10 -3 (60.0%)`** with 128 MB hash, no book)*
+  **`~3354 ± 9` CCRL Blitz** *(Stage 8 search/TM: dead even vs `Stash v35.0` (~3356 CCRL Blitz) **`-1.84 ± 9.11 Elo`**: `W: 1025, L: 1041, D: 958 (49.74%)`, `Ptnml [117, 343, 623, 297, 132]`; up `+21 Elo` over `v0.3.0`'s `3333 ± 9` vs `Stash v34.0`)*
+- **4-CPU (`Threads = 4`, Lazy SMP):** **~3475+ CCRL Blitz** *(Stage 7 `v0.3.0` already beat maxed-out Stockfish 19 `UCI_Elo=3190` **`+7 =10 -3 (60.0%)`** with 128 MB hash, no book)*
 - Adding a Polyglot opening book (`gm2001.bin`) pushes practical game strength higher still. See [docs/benchmarks.md](docs/benchmarks.md) for the full milestone-by-milestone progression.
 
 ## Playing in En Croissant
