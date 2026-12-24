@@ -1,9 +1,9 @@
 [package]
 name = "chess-rs-uci"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.96"
-description = "A highly efficient, clean-room UCI chess engine in pure Rust (~3100 Elo, embedded mirrored king-bucket NNUE)"
+description = "A highly efficient, clean-room UCI chess engine in pure Rust (~3250-3300 Elo, embedded 8-king-bucket NNUE)"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/harrowm/chess-rs"
 readme = "README.md"
