@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -27,14 +28,25 @@ def api_get(token: str, path: str) -> dict:
 
 
 def download_file(token: str, url: str, dst: Path) -> tuple[str, int]:
-    req = urllib.request.Request(url, headers={"Circle-Token": token})
     dst.parent.mkdir(parents=True, exist_ok=True)
-    with urllib.request.urlopen(req, timeout=120) as resp, open(dst, "wb") as fout:
-        total = 0
-        while chunk := resp.read(1024 * 1024):
-            fout.write(chunk)
-            total += len(chunk)
-    return dst.name, total
+    if dst.exists() and dst.stat().st_size > 1024:
+        return dst.name, dst.stat().st_size
+    tmp = dst.with_suffix(dst.suffix + ".part")
+    for attempt in range(1, 5):
+        try:
+            req = urllib.request.Request(url, headers={"Circle-Token": token})
+            with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as fout:
+                total = 0
+                while chunk := resp.read(1024 * 1024):
+                    fout.write(chunk)
+                    total += len(chunk)
+            tmp.replace(dst)
+            return dst.name, total
+        except Exception:
+            if attempt == 4:
+                raise
+            time.sleep(1.5 * attempt)
+    raise RuntimeError("unreachable")
 
 
 def find_latest_workflow(token: str, org_slug: str) -> tuple[str, str]:
@@ -98,7 +110,7 @@ def main() -> int:
 
     print(f"Downloading {len(tasks)} shard artifact(s) into {out_dir}...")
     total_bytes = 0
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         futs = [pool.submit(download_file, token, url, dst) for url, dst in tasks]
         for fut in futs:
             name, sz = fut.result()
