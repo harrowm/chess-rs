@@ -1,0 +1,116 @@
+version: 2.1
+
+parameters:
+  run_datagen:
+    type: boolean
+    default: false
+  games_per_shard:
+    type: integer
+    default: 20000
+  nodes:
+    type: integer
+    default: 5000
+  seed_offset:
+    type: integer
+    default: 70000000
+
+executors:
+  rust_large:
+    docker:
+      - image: rust:latest
+    resource_class: large
+    environment:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: "-C target-feature=+avx2"
+
+jobs:
+  build_release:
+    executor: rust_large
+    steps:
+      - checkout
+      - restore_cache:
+          keys:
+            - cargo-v1-{{ checksum "Cargo.lock" }}
+            - cargo-v1-
+      - run:
+          name: Build chess-rs release binary (AVX2)
+          command: |
+            cargo build --release
+            ./target/release/chess-rs bench 10
+      - save_cache:
+          key: cargo-v1-{{ checksum "Cargo.lock" }}
+          paths:
+            - /usr/local/cargo/registry
+            - /usr/local/cargo/git
+            - target/release/deps
+            - target/release/build
+      - persist_to_workspace:
+          root: .
+          paths:
+            - target/release/chess-rs
+
+  datagen:
+    executor: rust_large
+    parallelism: 30
+    steps:
+      - attach_workspace:
+          at: .
+      - run:
+          name: Generate self-play shard (5-min heartbeat, 1-hour safe)
+          no_output_timeout: 55m
+          command: |
+            mkdir -p out
+            idx="$CIRCLE_NODE_INDEX"
+            threads="$(nproc)"
+            # Derive a unique seed from tag/pipeline number + shard index so repeated runs never collide.
+            base_seed="<< pipeline.parameters.seed_offset >>"
+            pipe_num="${CIRCLE_BUILD_NUM:-1}"
+            seed=$(( base_seed + pipe_num * 100003 + idx * 10007 ))
+            out_file="out/cci-shard-${idx}.txt"
+            echo "[cci shard ${idx}/${CIRCLE_NODE_TOTAL}] games=<< pipeline.parameters.games_per_shard >> nodes=<< pipeline.parameters.nodes >> threads=${threads} seed=${seed}"
+            ./target/release/chess-rs datagen \
+              --output "${out_file}" \
+              --games "<< pipeline.parameters.games_per_shard >>" \
+              --threads "${threads}" \
+              --nodes "<< pipeline.parameters.nodes >>" \
+              --random-plies 8 \
+              --max-per-game 28 \
+              --seed "${seed}" \
+              --progress-secs 300
+            wc -l "${out_file}"
+            gzip -1 "${out_file}"
+            ls -lh "${out_file}.gz"
+      - store_artifacts:
+          path: out
+          destination: datagen
+
+workflows:
+  # Runs automatically on non-release git tags (matching your CircleCI tag trigger) without
+  # ever burning credits on normal branch pushes or v0.x.y release tags.
+  datagen_on_tag:
+    jobs:
+      - build_release:
+          filters:
+            branches:
+              ignore: /.*/
+            tags:
+              only: /.*/
+              ignore: /^v[0-9].*/
+      - datagen:
+          requires:
+            - build_release
+          filters:
+            branches:
+              ignore: /.*/
+            tags:
+              only: /.*/
+              ignore: /^v[0-9].*/
+
+  # Also supports manual CircleCI UI / API dispatch with `run_datagen=true`.
+  datagen_manual:
+    when: << pipeline.parameters.run_datagen >>
+    jobs:
+      - build_release
+      - datagen:
+          requires:
+            - build_release
