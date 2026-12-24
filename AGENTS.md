@@ -17,10 +17,12 @@ dual-licensed `MIT OR Apache-2.0`.
   crates to `[dependencies]` so `MIT OR Apache-2.0` stays clean.
 - Current search: Alpha-Beta PVS, lockless 16-byte XOR TT, SEE, staged move ordering (TT,
   MVV-LVA/SEE, killers, countermove, butterfly + 1-ply/2-ply continuation history, capture history
-  with malus), persistent cross-move `HistoryTables` & `HceEvaluator` on `Engine`, pawn-structure
-  static-eval correction history (`CorrHist`), per-line-capped Singular Extensions + Multi-Cut,
-  ProbCut, RFP, razoring, NMP, IIR, LMR, LMP, history leaf pruning, futility & quiet/capture SEE
-  pruning, Lazy SMP (`Threads = 1..64`).
+  with malus), persistent cross-move `HistoryTables` & `HceEvaluator` on `Engine`, multi-factor
+  static-eval correction history (`pawn_corr` + White/Black `non_pawn_corr` + 1-ply `cont_corr` in
+  `pvs` and `quiescence`), clock-neutral root node-share time management (`Node-TM`), FIDE
+  legal-en-passant Zobrist hashing, per-line-capped Singular Extensions + Multi-Cut, ProbCut, RFP,
+  razoring, NMP, IIR, LMR, LMP, history leaf pruning, futility & quiet/capture SEE pruning, Lazy
+  SMP (`Threads = 1..64`).
 - Current eval: Embedded quantized perspective `(8x768->256)x2->8` SCReLU NNUE (`src/eval/nnue.rs`,
   `src/eval/nnue_default.cnue`, 8 mirrored king buckets × 8 material output buckets, `QB = 128`,
   `UseNNUE = true` by default) with per-perspective lazy deferred incremental accumulators in
@@ -46,9 +48,22 @@ cargo build --release && ./target/release/chess-rs bench 10
 
 ## Strength & Tuning Workflow
 
-- **Pentanomial SPRT every search or eval change** using `fastchess` + Stockfish/OpenBench UHO
-  openings (`testdata/UHO_Lichess_4852_v1.epd`, following Danny Hammer's *Proper Chess Engine
-  Testing* guide) before keeping it:
+- **Preferred: Parallel GitHub Actions Pentanomial SPRT (`.github/workflows/sprt-test.yml`)** —
+  use the 18-runner AVX2 workflow instead of long local Mac runs so 2,000–3,000 UHO games finish
+  in ~5–15 minutes without tying up local CPU or cluttering `main`:
+  ```sh
+  git checkout -b exp/sprt && git commit -am "exp: <feature>"
+  git push -f origin exp/sprt
+  gh workflow run sprt-test.yml -f new_ref=exp/sprt -f base_ref=main -f total_games=2000 -f tc=4+0.04 -f shards=18
+  # Standard STC confirmation (8+0.08s, 3000 games):
+  gh workflow run sprt-test.yml -f new_ref=exp/sprt -f base_ref=main -f total_games=3000 -f tc=8+0.08 -f shards=18
+  ```
+  Merge to `main` only when the aggregated pentanomial Elo / LLR passes; otherwise revert/discard
+  `exp/sprt` (reuse the single `exp/sprt` scratch branch so old experiment branches never pile up).
+- **CCRL Blitz Calibration (`.github/workflows/calibrate-elo.yml`):** Run 3,000 disjoint UHO games
+  (`8+0.08s`, `1T`, `16MB`, `shards=18` to leave 2 slots free out of the 20-runner plan cap)
+  against a CCRL-anchored Stash tag (`v34.0 ~3326`, `v35.0 ~3356`, `v36.0 ~3390`).
+- **Local `fastchess` SPRT (`scripts/sprt.sh`):** Use for quick sanity checks or offline testing:
   ```sh
   ./scripts/fetch_uho.sh                                          # one-time 2.63M UHO openings
   ./tools/fastchess/fastchess --compliance ./target/release/chess-rs
@@ -57,13 +72,19 @@ cargo build --release && ./target/release/chess-rs bench 10
   ./scripts/sprt.sh nonreg ./target/release/chess-rs /path/to/base # simplification [-10, 0]
   ```
   Revert changes that fail SPRT (`H0`).
-- Self-play training pipeline (shared across Texel HCE tuning and NNUE training):
+- **Large-Scale NNUE Training (GitHub Actions CPU datagen + Kaggle GPU training):**
+  - Generate shards with 20-runner `.github/workflows/train-nnue.yml` (`skip_train=true` for datagen-only).
+  - Pack shards and train on Kaggle's free NVIDIA P100/T4 GPUs via `kaggle/bullet/` (`jw1912/bullet`
+    CUDA trainer + `kaggle/pack_bullet.py` + `kaggle/chess-rs-bullet-gpu.ipynb`, recommended for
+    100M–1B+ positions) or `kaggle/train_nnue_gpu.py` (PyTorch + C99 decoder); both export drop-in
+    `CNUE` v3 (`nnue_default.cnue`).
+  - Local CPU pipeline (shared across Texel HCE tuning and small NNUE runs):
   ```sh
   ./target/release/chess-rs datagen --output testdata/selfplay.txt --games 16000 --threads 8
   ./target/release/chess-rs tune --dataset testdata/selfplay.txt --joint --epochs 600 --threads 8
   ./target/release/chess-rs train-nnue --dataset testdata/selfplay.txt --output src/eval/nnue_default.cnue --epochs 25 --threads 8 --blend-pct 70 --lr-e4 5
   ```
-- External tools (`tools/fastchess`) and test data (`testdata/gm2001.bin`, `testdata/UHO_Lichess_4852_v1.epd`, self-play datasets) are git-ignored.
+- External tools (`tools/fastchess`, `tools/stash`) and test data (`testdata/gm2001.bin`, `testdata/UHO_Lichess_4852_v1.epd`, self-play datasets) are git-ignored.
 
 ## Repository Conventions
 
