@@ -12,3 +12,13 @@ Track active milestone progress against `plan.md`:
 - [x] **M7:** Lazy SMP multi-threaded search + concurrency stress tests
 - [x] **M8:** Quantized NNUE evaluator + Syzygy tablebase probing interface
 - [x] **M9:** Mutation testing sweep, profiling, release packaging
+
+## Post-M9 & Future Enhancements
+
+- [x] **Stage 1–2:** Search upgrades (CorrHist, Continuation History, Singular/Multi-Cut, ProbCut) + joint 818-param Adam Texel HCE (~2900 Elo)
+- [x] **Stage 3–5:** Embedded quantized SCReLU NNUE (`v0.1.0` 8-bucket → `v0.2.0` Gen-3 mirrored 4-king-bucket, portable SIMD auto-vectorization, Lazy SMP)
+- [x] **Stage 6:** 20-runner x86-64 AVX2 GitHub Actions datagen/training pipeline (Gen-4 13.34M samples, `+98.1 Elo`, ~3260 4-CPU)
+- [ ] **Stage 7 (In Progress):** 8 mirrored king buckets (`(8x768 -> 512)x2 -> 8` vs `(8x768 -> 256)x2 -> 8`) trained on 26.7M Gen-4 + Gen-5 positions
+- [ ] **Review Engine Testing Guide:** Read and apply best practices from [Danny Hammer's Engine Testing Guide](https://dannyhammer.github.io/engine-testing-guide/intro.html) (fastchess / SPRT pentanomial bounds, UHO opening books, STC/LTC methodology, avoiding testing pitfalls)
+- [ ] **Release `v0.3.0`:** Publish Gen-4 / Stage 7 champion to crates.io (`chess-rs-uci`) and GitHub Releases
+- [ ] **Stage 8:** High-Elo search & time-management tuning against NNUE (non-pawn CorrHist, capture-history/threat LMR, SPSA)
