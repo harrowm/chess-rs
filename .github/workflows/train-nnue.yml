@@ -1,12 +1,13 @@
 # Manual x86-64 AVX2 workflow for sharded NNUE self-play datagen + pure-Rust AdamW training.
-# Scales from 1..=20 parallel runners with 5-minute heartbeat reporting on every job.
+# Scales from 0..=20 parallel runners with 5-minute heartbeat reporting on every job, and can
+# merge shards from previous workflow runs (`extra_run_ids`) for multi-generation 25M+ training.
 name: Train NNUE
 
 on:
   workflow_dispatch:
     inputs:
       shards:
-        description: "Number of parallel datagen runners (1..=20)"
+        description: "Number of parallel datagen runners (0 = train-only using extra_run_ids; 1..=20)"
         required: false
         default: "20"
       games_per_shard:
@@ -16,7 +17,16 @@ on:
       nodes:
         description: "Search nodes per move during self-play datagen"
         required: false
-        default: "4000"
+        default: "5000"
+      skip_train:
+        description: "Skip the training job (pure datagen run to build shard artifacts)"
+        type: boolean
+        required: false
+        default: false
+      extra_run_ids:
+        description: "Optional comma-separated previous Train NNUE run IDs whose shards to include"
+        required: false
+        default: ""
       epochs:
         description: "AdamW training epochs"
         required: false
@@ -32,11 +42,15 @@ on:
       seed_offset:
         description: "Base PRNG seed offset (change between runs for fresh independent games)"
         required: false
-        default: "20270000"
+        default: "20290000"
       progress_secs:
         description: "Heartbeat progress log interval in seconds (300 = every 5 minutes)"
         required: false
         default: "300"
+
+permissions:
+  contents: read
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -49,22 +63,35 @@ jobs:
     timeout-minutes: 5
     outputs:
       shards: ${{ steps.make_matrix.outputs.shards }}
+      run_datagen: ${{ steps.make_matrix.outputs.run_datagen }}
     steps:
-      - name: Validate shard count (1..=20)
+      - name: Validate shard count (0..=20)
         id: make_matrix
         run: |
           n="${{ inputs.shards }}"
-          if ! [[ "$n" =~ ^[0-9]+$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt 20 ]; then
-            echo "Invalid shards=$n (must be integer 1..=20)" >&2
+          if ! [[ "$n" =~ ^[0-9]+$ ]] || [ "$n" -lt 0 ] || [ "$n" -gt 20 ]; then
+            echo "Invalid shards=$n (must be integer 0..=20)" >&2
             exit 1
           fi
-          json=$(jq -cn --argjson n "$n" '[range(1; $n + 1)]')
-          echo "shards=$json" >> "$GITHUB_OUTPUT"
-          echo "Planned $n parallel datagen shards: $json"
+          if [ "$n" -eq 0 ]; then
+            if [ -z "${{ inputs.extra_run_ids }}" ]; then
+              echo "shards=0 requires extra_run_ids to be set" >&2
+              exit 1
+            fi
+            echo "shards=[]" >> "$GITHUB_OUTPUT"
+            echo "run_datagen=false" >> "$GITHUB_OUTPUT"
+            echo "Train-only mode using extra_run_ids=${{ inputs.extra_run_ids }}"
+          else
+            json=$(jq -cn --argjson n "$n" '[range(1; $n + 1)]')
+            echo "shards=$json" >> "$GITHUB_OUTPUT"
+            echo "run_datagen=true" >> "$GITHUB_OUTPUT"
+            echo "Planned $n parallel datagen shards: $json"
+          fi
 
   datagen:
     name: Datagen shard ${{ matrix.shard }}
     needs: plan
+    if: ${{ needs.plan.outputs.run_datagen == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     strategy:
@@ -106,8 +133,9 @@ jobs:
           retention-days: 7
 
   train:
-    name: Train CNUE v3 (AVX2)
-    needs: datagen
+    name: Train NNUE (AVX2)
+    needs: [plan, datagen]
+    if: ${{ !inputs.skip_train && always() && needs.plan.result == 'success' && (needs.datagen.result == 'success' || needs.datagen.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -117,29 +145,50 @@ jobs:
         with:
           key: train-nnue-avx2
 
-      - uses: actions/download-artifact@v8
+      - name: Download current run shards
+        if: ${{ needs.plan.outputs.run_datagen == 'true' }}
+        uses: actions/download-artifact@v8
         with:
           pattern: datagen-shard-*
-          path: shards
+          path: shards/current
           merge-multiple: true
+
+      - name: Download extra shards from previous runs
+        if: ${{ inputs.extra_run_ids != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IFS=',' read -ra RUNS <<< "${{ inputs.extra_run_ids }}"
+          for rid in "${RUNS[@]}"; do
+            rid=$(echo "$rid" | xargs)
+            [ -z "$rid" ] && continue
+            echo "[download] fetching datagen-shard-* from run $rid..."
+            mkdir -p "shards/run-$rid"
+            gh run download "$rid" --repo "${{ github.repository }}" -p "datagen-shard-*" -D "shards/run-$rid"
+          done
 
       - name: Decompress shards
         run: |
-          gunzip -f shards/shard-*.txt.gz
-          wc -l shards/shard-*.txt
+          find shards -name '*.txt.gz' -print0 | xargs -0 -r gunzip -f
+          find shards -name '*.txt' | sort
+          find shards -name '*.txt' -print0 | xargs -0 wc -l | tail -n 1
 
       - name: Build release binary (AVX2)
         run: cargo build --release
 
-      - name: Train (4x768 -> 256)x2 -> 8 NNUE (5-min heartbeat)
+      - name: Train NNUE (5-min heartbeat)
         run: |
           set -o pipefail
           threads=$(nproc)
           dataset_args=()
-          for f in shards/shard-*.txt; do
+          while IFS= read -r f; do
             dataset_args+=(--dataset "$f")
-          done
-          echo "[train] starting with ${#dataset_args[@]} dataset flags on $threads threads (progress=${{ inputs.progress_secs }}s)"
+          done < <(find shards -name '*.txt' | sort)
+          if [ "${#dataset_args[@]}" -eq 0 ]; then
+            echo "No shard .txt files found!" >&2
+            exit 1
+          fi
+          echo "[train] starting with $((${#dataset_args[@]} / 2)) shards on $threads threads (progress=${{ inputs.progress_secs }}s)"
           stdbuf -oL ./target/release/chess-rs train-nnue \
             "${dataset_args[@]}" \
             --output nnue_trained.cnue \
@@ -154,7 +203,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: nnue-trained-v3
+          name: nnue-trained
           path: |
             nnue_trained.cnue
             train.log
