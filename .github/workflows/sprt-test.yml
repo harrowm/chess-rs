@@ -1,0 +1,286 @@
+# Sharded parallel A/B pentanomial SPRT & Elo verification workflow (`new_ref` vs `base_ref`).
+# Builds `base`, `new`, and `fastchess` once, then fans out across 1..=20 parallel AVX2 runners
+# on disjoint UHO_Lichess_4852_v1.epd pairs (~5 min for 2,000 games at 4+0.04s).
+name: SPRT A/B Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      new_ref:
+        description: "Git ref (branch, tag, or SHA) of the candidate engine (e.g. exp/sprt)"
+        required: true
+      base_ref:
+        description: "Git ref (branch, tag, or SHA) of the baseline engine"
+        required: false
+        default: "main"
+      total_games:
+        description: "Total fixed games across all shards (e.g. 2000 or 3000)"
+        required: false
+        default: "2000"
+      shards:
+        description: "Number of parallel runners (1..=20; default 18 leaves 2 slots free for CI/releases)"
+        required: false
+        default: "18"
+      tc:
+        description: "Time control in fastchess format (4+0.04 fast STC, 8+0.08 standard STC, 40+0.4 LTC)"
+        required: false
+        default: "4+0.04"
+      hash_mb:
+        description: "Hash table size in MB per engine"
+        required: false
+        default: "16"
+      threads:
+        description: "Threads per engine"
+        required: false
+        default: "1"
+      concurrency:
+        description: "Concurrent games per 4-vCPU runner (2 for 1T, 1 for 2T)"
+        required: false
+        default: "2"
+      book_start:
+        description: "Starting line offset in UHO_Lichess_4852_v1.epd"
+        required: false
+        default: "1"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-C target-feature=+avx2"
+
+jobs:
+  build:
+    name: Build Base, New & fastchess (AVX2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      rounds_per_shard: ${{ steps.plan.outputs.rounds_per_shard }}
+      base_sha: ${{ steps.shas.outputs.base_sha }}
+      new_sha: ${{ steps.shas.outputs.new_sha }}
+    steps:
+      - name: Compute disjoint shard schedule
+        id: plan
+        run: |
+          shards="${{ inputs.shards }}"
+          total="${{ inputs.total_games }}"
+          if ! [[ "$shards" =~ ^[0-9]+$ ]] || [ "$shards" -lt 1 ] || [ "$shards" -gt 20 ]; then
+            echo "Invalid shards=$shards (must be 1..=20)" >&2
+            exit 1
+          fi
+          if ! [[ "$total" =~ ^[0-9]+$ ]] || [ "$total" -lt 2 ]; then
+            echo "Invalid total_games=$total" >&2
+            exit 1
+          fi
+          games_per_shard=$(( (total + shards - 1) / shards ))
+          rounds_per_shard=$(( (games_per_shard + 1) / 2 ))
+          [ "$rounds_per_shard" -lt 1 ] && rounds_per_shard=1
+          actual_games=$(( shards * rounds_per_shard * 2 ))
+          json=$(jq -cn --argjson n "$shards" '[range(1; $n + 1)]')
+          echo "shards=$json" >> "$GITHUB_OUTPUT"
+          echo "rounds_per_shard=$rounds_per_shard" >> "$GITHUB_OUTPUT"
+          echo "Planned $shards shards x $rounds_per_shard rounds ($((rounds_per_shard * 2)) games/shard = $actual_games total games)"
+
+      - name: Checkout Base (${{ inputs.base_ref }})
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.base_ref }}
+          path: base
+
+      - name: Checkout New (${{ inputs.new_ref }})
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.new_ref }}
+          path: new
+
+      - name: Record exact commit SHAs
+        id: shas
+        run: |
+          base_sha="$(git -C base rev-parse --short HEAD)"
+          new_sha="$(git -C new rev-parse --short HEAD)"
+          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
+          echo "new_sha=$new_sha" >> "$GITHUB_OUTPUT"
+          echo "Comparing New ($new_sha / ${{ inputs.new_ref }}) vs Base ($base_sha / ${{ inputs.base_ref }})"
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            base -> target
+            new -> target
+          key: sprt-test-avx2
+
+      - name: Build Base, New & fastchess
+        run: |
+          mkdir -p bin
+          (cd base && cargo build --release)
+          cp base/target/release/chess-rs bin/chess-rs-base
+          (cd new && cargo build --release)
+          cp new/target/release/chess-rs bin/chess-rs-new
+          git clone --depth 1 https://github.com/Disservin/fastchess.git tools/fastchess
+          make -C tools/fastchess -j"$(nproc)"
+          cp tools/fastchess/fastchess bin/fastchess
+          chmod +x bin/chess-rs-base bin/chess-rs-new bin/fastchess
+          ./bin/chess-rs-base bench 11
+          ./bin/chess-rs-new bench 11
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sprt-binaries
+          path: bin/
+          retention-days: 1
+
+  match:
+    name: SPRT shard ${{ matrix.shard }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.build.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.base_ref }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: sprt-binaries
+          path: bin
+
+      - name: Fetch UHO_Lichess_4852_v1.epd
+        run: |
+          chmod +x bin/chess-rs-base bin/chess-rs-new bin/fastchess
+          ./scripts/fetch_uho.sh
+
+      - name: Run fastchess shard (${{ needs.build.outputs.rounds_per_shard }} pairs)
+        run: |
+          set -o pipefail
+          rounds="${{ needs.build.outputs.rounds_per_shard }}"
+          start=$(( ${{ inputs.book_start }} + (${{ matrix.shard }} - 1) * rounds ))
+          echo "[shard ${{ matrix.shard }}] rounds=$rounds ($((rounds * 2)) games) book_start=$start tc=${{ inputs.tc }} Hash=${{ inputs.hash_mb }} Threads=${{ inputs.threads }} concurrency=${{ inputs.concurrency }}"
+          stdbuf -oL ./bin/fastchess \
+            -engine cmd=./bin/chess-rs-new name=New \
+            -engine cmd=./bin/chess-rs-base name=Base \
+            -each "tc=${{ inputs.tc }}" "option.Hash=${{ inputs.hash_mb }}" "option.Threads=${{ inputs.threads }}" \
+            -openings file=testdata/UHO_Lichess_4852_v1.epd format=epd order=sequential "start=$start" \
+            -rounds "$rounds" -repeat \
+            -concurrency "${{ inputs.concurrency }}" \
+            -draw movenumber=40 movecount=8 score=10 \
+            -resign movecount=3 score=500 \
+            -ratinginterval 20 \
+            -recover | tee "shard-${{ matrix.shard }}.log"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sprt-shard-${{ matrix.shard }}
+          path: shard-${{ matrix.shard }}.log
+          retention-days: 7
+
+  summarize:
+    name: Aggregate pentanomial SPRT
+    needs: [build, match]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: sprt-shard-*
+          path: logs
+          merge-multiple: true
+
+      - name: Compute exact aggregated pentanomial Elo, nElo, LOS & LLR
+        run: |
+          python3 - \
+            "${{ inputs.new_ref }} (${{ needs.build.outputs.new_sha }})" \
+            "${{ inputs.base_ref }} (${{ needs.build.outputs.base_sha }})" \
+            "${{ inputs.tc }}" "${{ inputs.threads }}" "${{ inputs.hash_mb }}" <<'PY'
+          import glob, math, os, re, sys
+
+          new_label, base_label, tc, threads, hash_mb = sys.argv[1:6]
+
+          wins = losses = draws = 0
+          penta = [0, 0, 0, 0, 0]
+          shard_count = 0
+
+          g_re = re.compile(r"Games:\s*(\d+),\s*Wins:\s*(\d+),\s*Losses:\s*(\d+),\s*Draws:\s*(\d+)")
+          p_re = re.compile(r"Ptnml\(0-2\):\s*\[(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\]")
+
+          for path in sorted(glob.glob("logs/shard-*.log")):
+              txt = open(path, encoding="utf-8", errors="replace").read()
+              gm = g_re.findall(txt)
+              pm = p_re.findall(txt)
+              if not gm or not pm:
+                  print(f"WARNING: missing summary block in {path}", file=sys.stderr)
+                  continue
+              _, w, l, d = map(int, gm[-1])
+              p = list(map(int, pm[-1]))
+              wins += w
+              losses += l
+              draws += d
+              for i in range(5):
+                  penta[i] += p[i]
+              shard_count += 1
+
+          n_games = wins + losses + draws
+          n_pairs = sum(penta)
+          if n_games == 0 or n_pairs == 0:
+              print("No games parsed!", file=sys.stderr)
+              sys.exit(1)
+
+          scores = [0.0, 0.25, 0.5, 0.75, 1.0]
+          mu = sum(p * s for p, s in zip(penta, scores)) / n_pairs
+          var = sum(p * ((s - mu) ** 2) for p, s in zip(penta, scores)) / n_pairs
+          se = math.sqrt(max(var, 1e-12) / n_pairs)
+
+          def to_elo(x):
+              x = max(1e-6, min(1.0 - 1e-6, x))
+              return -400.0 * math.log10(1.0 / x - 1.0)
+
+          elo = to_elo(mu)
+          elo_lo = to_elo(mu - 1.959964 * se)
+          elo_hi = to_elo(mu + 1.959964 * se)
+          elo_err = (elo_hi - elo_lo) / 2.0
+
+          # Normalized Elo (Fishtest / fastchess convention).
+          sigma_pair = math.sqrt(max(var, 1e-12))
+          nelo_scale = 800.0 / (math.log(10.0) * math.sqrt(2.0))
+          nelo = nelo_scale * (mu - 0.5) / sigma_pair
+          nelo_se = nelo_scale / math.sqrt(n_pairs)
+          nelo_err = 1.959964 * nelo_se
+
+          z = (mu - 0.5) / se
+          los = 50.0 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+          # Pentanomial normalized-Elo LLR matching fastchess nElo bounds.
+          def nelo_llr(e0, e1):
+              return ((nelo - e0) ** 2 - (nelo - e1) ** 2) / (2.0 * (nelo_se ** 2))
+
+          def verdict(llr):
+              if llr >= 2.944:
+                  return "PASS (H1)"
+              if llr <= -2.944:
+                  return "FAIL (H0)"
+              return "INCONCLUSIVE"
+
+          llr_0_10 = nelo_llr(0.0, 10.0)
+          llr_0_5 = nelo_llr(0.0, 5.0)
+          llr_nr = nelo_llr(-10.0, 0.0)
+
+          report = f"""## Parallel Pentanomial SPRT: `{new_label}` vs `{base_label}`
+
+          - **Shards aggregated:** {shard_count}
+          - **Config:** `{tc}`, `Threads={threads}`, `Hash={hash_mb}MB`, `UHO_Lichess_4852_v1.epd`
+          - **Games:** `N: {n_games}` | `W: {wins}` | `L: {losses}` | `D: {draws}` (`{mu * 100:.2f}%`)
+          - **Ptnml(0-2):** `{penta}` (`{n_pairs}` pairs)
+          - **Elo (95% CI):** **`{elo:+.2f} ± {elo_err:.2f}`** (`[{elo_lo:+.2f}, {elo_hi:+.2f}]`)
+          - **nElo (95% CI):** **`{nelo:+.2f} ± {nelo_err:.2f}`** | **LOS:** **`{los:.2f}%`**
+          - **SPRT LLR `[0, 10]` (STC):** `{llr_0_10:+.2f}` — **{verdict(llr_0_10)}**
+          - **SPRT LLR `[0, 5]` (Tight STC):** `{llr_0_5:+.2f}` — **{verdict(llr_0_5)}**
+          - **SPRT LLR `[-10, 0]` (Non-Reg):** `{llr_nr:+.2f}` — **{verdict(llr_nr)}**
+          """
+          print(report)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as out:
+                  out.write(report + "\n")
+          PY
