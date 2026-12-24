@@ -30,6 +30,7 @@ pub struct Undo {
     captured: Option<Piece>,
     castling: CastlingRights,
     ep_square: Option<Square>,
+    ep_hashed: bool,
     halfmove_clock: u16,
     hash: u64,
     pawn_hash: u64,
@@ -41,6 +42,7 @@ pub struct Undo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NullUndo {
     ep_square: Option<Square>,
+    ep_hashed: bool,
     halfmove_clock: u16,
     hash: u64,
     checkers: Bitboard,
@@ -56,6 +58,7 @@ pub struct Position {
     pub(crate) side: Color,
     pub(crate) castling: CastlingRights,
     pub(crate) ep_square: Option<Square>,
+    ep_hashed: bool,
     pub(crate) halfmove_clock: u16,
     pub(crate) fullmove_number: u16,
     hash: u64,
@@ -81,6 +84,7 @@ impl Position {
             side: Color::White,
             castling: CastlingRights::NONE,
             ep_square: None,
+            ep_hashed: false,
             halfmove_clock: 0,
             fullmove_number: 1,
             hash: 0,
@@ -281,8 +285,37 @@ impl Position {
         self.mailbox[to.index()] = Some((color, piece));
     }
 
+    /// Returns true if the side to move has at least one strictly legal en passant capture onto
+    /// `ep`. Under FIDE rules, two positions differing only by an uncapturable en passant square
+    /// are identical for threefold repetition and transposition table lookups.
+    #[inline]
+    pub(crate) fn has_legal_ep_capture(&self, ep: Square) -> bool {
+        let us = self.side;
+        let them = us.flip();
+        let candidates = pawn_attacks(them, ep) & self.piece_bb(us, Piece::Pawn);
+        if candidates.is_empty() {
+            return false;
+        }
+        let occ = self.occupied();
+        let ksq = self.king_square(us);
+        let cap_sq = match us {
+            Color::White => Square::new(ep.raw() - 8),
+            Color::Black => Square::new(ep.raw() + 8),
+        };
+        for from in candidates {
+            let occ_after = (occ ^ from.bitboard() ^ cap_sq.bitboard()) | ep.bitboard();
+            if !self.is_king_attacked_after_ep(ksq, them, occ_after, cap_sq) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Recomputes Zobrist hashes, checkers, and pinned bitboards from scratch.
     pub(crate) fn recompute_derived(&mut self) {
+        self.ep_hashed = self
+            .ep_square
+            .is_some_and(|ep| self.has_legal_ep_capture(ep));
         self.hash = self.compute_hash_from_scratch();
         self.pawn_hash = self.compute_pawn_hash_from_scratch();
         self.update_checkers_and_pins();
@@ -300,7 +333,9 @@ impl Position {
             }
         }
         h ^= castling_key(self.castling);
-        if let Some(ep) = self.ep_square {
+        if let Some(ep) = self.ep_square
+            && self.has_legal_ep_capture(ep)
+        {
             h ^= ep_key(ep);
         }
         if self.side == Color::Black {
@@ -421,6 +456,7 @@ impl Position {
             captured: None,
             castling: self.castling,
             ep_square: self.ep_square,
+            ep_hashed: self.ep_hashed,
             halfmove_clock: self.halfmove_clock,
             hash: self.hash,
             pawn_hash: self.pawn_hash,
@@ -430,7 +466,10 @@ impl Position {
 
         // Remove old en passant & castling contributions from hash.
         if let Some(ep) = self.ep_square {
-            self.hash ^= ep_key(ep);
+            if self.ep_hashed {
+                self.hash ^= ep_key(ep);
+                self.ep_hashed = false;
+            }
             self.ep_square = None;
         }
         self.hash ^= castling_key(self.castling);
@@ -487,7 +526,6 @@ impl Position {
                     Color::Black => Square::new(from.raw() - 8),
                 };
                 self.ep_square = Some(ep);
-                self.hash ^= ep_key(ep);
             } else if flags == flag::KING_CASTLE {
                 let (rf, rt) = match us {
                     Color::White => (Square::H1, Square::F1),
@@ -510,6 +548,12 @@ impl Position {
         self.hash ^= castling_key(self.castling);
         self.side = them;
         self.hash ^= side_key();
+        if let Some(ep) = self.ep_square
+            && self.has_legal_ep_capture(ep)
+        {
+            self.ep_hashed = true;
+            self.hash ^= ep_key(ep);
+        }
         if us == Color::Black {
             self.fullmove_number += 1;
         }
@@ -532,6 +576,7 @@ impl Position {
         }
         self.castling = undo.castling;
         self.ep_square = undo.ep_square;
+        self.ep_hashed = undo.ep_hashed;
         self.halfmove_clock = undo.halfmove_clock;
         self.hash = undo.hash;
         self.pawn_hash = undo.pawn_hash;
@@ -577,13 +622,17 @@ impl Position {
         debug_assert!(!self.in_check());
         let undo = NullUndo {
             ep_square: self.ep_square,
+            ep_hashed: self.ep_hashed,
             halfmove_clock: self.halfmove_clock,
             hash: self.hash,
             checkers: self.checkers,
             pinned: self.pinned,
         };
         if let Some(ep) = self.ep_square {
-            self.hash ^= ep_key(ep);
+            if self.ep_hashed {
+                self.hash ^= ep_key(ep);
+                self.ep_hashed = false;
+            }
             self.ep_square = None;
         }
         self.side = self.side.flip();
@@ -597,6 +646,7 @@ impl Position {
     pub fn unmake_null_move(&mut self, undo: NullUndo) {
         self.side = self.side.flip();
         self.ep_square = undo.ep_square;
+        self.ep_hashed = undo.ep_hashed;
         self.halfmove_clock = undo.halfmove_clock;
         self.hash = undo.hash;
         self.checkers = undo.checkers;
@@ -800,5 +850,41 @@ mod tests {
             assert!(all.as_slice().contains(&mv));
             assert!(mv.is_capture() || mv.promotion() == Some(Piece::Queen));
         }
+    }
+
+    #[test]
+    fn fide_en_passant_zobrist_hashing_matches_legal_captures() {
+        // 1. Uncapturable EP square (`e3` after `1. e4`) must NOT alter Zobrist hash.
+        let with_ep =
+            Position::from_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1")
+                .unwrap();
+        let no_ep =
+            Position::from_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
+                .unwrap();
+        assert_eq!(with_ep.ep_square(), Some(Square::E3));
+        assert_eq!(with_ep.hash(), no_ep.hash());
+
+        // 2. Legal EP capture (`d4xe3`) MUST alter Zobrist hash and round-trip across null move.
+        let mut legal_ep = Position::from_fen("4k3/8/8/8/3p4/8/4P3/4K3 w - - 0 1").unwrap();
+        let mv = legal_ep.parse_uci_move("e2e4").unwrap();
+        let u = legal_ep.make_move(mv);
+        legal_ep.assert_invariants();
+        let without_ep = Position::from_fen("4k3/8/8/8/3pP3/8/8/4K3 b - - 0 1").unwrap();
+        assert_ne!(legal_ep.hash(), without_ep.hash());
+        let nu = legal_ep.make_null_move();
+        legal_ep.assert_invariants();
+        legal_ep.unmake_null_move(nu);
+        legal_ep.assert_invariants();
+        legal_ep.unmake_move(mv, u);
+        legal_ep.assert_invariants();
+
+        // 3. Horizontally pinned EP capture (White pawn on e5 pinned by Black rook on a5 to Kh5)
+        // must NOT alter Zobrist hash after `d7d5`.
+        let mut w_pinned = Position::from_fen("8/3p4/8/r3P2K/8/8/8/4k3 b - - 0 1").unwrap();
+        let mv2 = w_pinned.parse_uci_move("d7d5").unwrap();
+        let _ = w_pinned.make_move(mv2);
+        w_pinned.assert_invariants();
+        let w_pinned_no_ep = Position::from_fen("8/8/8/r2pP2K/8/8/8/4k3 w - - 0 1").unwrap();
+        assert_eq!(w_pinned.hash(), w_pinned_no_ep.hash());
     }
 }
