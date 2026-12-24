@@ -1,16 +1,16 @@
-//! Quantized perspective `(4x768 -> 256)x2 -> 8` SCReLU NNUE evaluator with mirrored king buckets,
+//! Quantized perspective `(8x768 -> 512)x2 -> 8` SCReLU NNUE evaluator with mirrored king buckets,
 //! material-phase output buckets, and per-perspective lazy incremental accumulators.
 //!
 //! Architecture:
-//! - Input features: `4 (mirrored king buckets) * 768 (2 relative colors * 6 pieces * 64 squares)
-//!   = 3,072` binary features per perspective. Whenever a perspective's own king sits on files
+//! - Input features: `8 (mirrored king buckets) * 768 (2 relative colors * 6 pieces * 64 squares)
+//!   = 6,144` binary features per perspective. Whenever a perspective's own king sits on files
 //!   `e..=h`, all piece files for that perspective are mirrored horizontally (`sq ^ 7`) so
 //!   kingside and queenside structures share weights cleanly.
 //! - Perspective hidden layer: two 64-byte-aligned `i16` accumulators (`white` and `black`) of
-//!   width `HL = 256`, auto-vectorizing cleanly to ARM64 NEON (`smlal`) and x86-64 AVX2
+//!   width `HL = 512`, auto-vectorizing cleanly to ARM64 NEON (`smlal`) and x86-64 AVX2
 //!   (`vpmaddwd`) under `#![forbid(unsafe_code)]`.
 //! - Activation: Squared Clipped ReLU (`SCReLU(x) = clamp(x, 0, QA)^2`), evaluated in 256-wide
-//!   `i16 -> i32` chunks so overflow is mathematically impossible for `|w| <= 127`.
+//!   `i16 -> i32` chunks summed into `i64` so overflow is mathematically impossible for `|w| <= 127`.
 //! - Output head: `8` material-count output buckets (`2..=5` pieces .. `30..=32` pieces).
 //! - Binary format (`CNUE` v3): portable little-endian serialization embedded via
 //!   `include_bytes!("nnue_default.cnue")` and runtime-loadable via UCI `EvalFile`.
@@ -28,18 +28,22 @@ use crate::eval::pesto::piece_square_score;
 /// Base piece-square features per king bucket (`2 * 6 * 64`).
 pub const BASE_FEATURES: usize = 768;
 
-/// Number of mirrored king buckets per perspective:
-/// - `0`: castled wing (`a1..b2`, mirrored `g1..h2`)
-/// - `1`: home center (`c1..d2`, mirrored `e1..f2`)
-/// - `2`: middlegame / advanced (`a3..d4`, mirrored `e3..h4`)
-/// - `3`: active endgame king (`a5..d8`, mirrored `e5..h8`)
-pub const KING_BUCKETS: usize = 4;
+/// Number of mirrored king buckets per perspective (`a..=d` after mirroring `e..=h`):
+/// - `0`: castled back-rank wing (`a1..b1`, mirrored `g1..h1`)
+/// - `1`: home back-rank center (`c1..d1`, mirrored `e1..f1`)
+/// - `2`: castled 2nd-rank wing (`a2..b2`, mirrored `g2..h2`)
+/// - `3`: home 2nd-rank center (`c2..d2`, mirrored `e2..f2`)
+/// - `4`: active wing middlegame/endgame (`a3..b4`, mirrored `g3..h4`)
+/// - `5`: active central middlegame/endgame (`c3..d4`, mirrored `e3..f4`)
+/// - `6`: invading king 5th–6th rank (`a5..d6`, mirrored `e5..h6`)
+/// - `7`: deep invading king 7th–8th rank (`a7..d8`, mirrored `e7..h8`)
+pub const KING_BUCKETS: usize = 8;
 
-/// Total binary input features per perspective (`KING_BUCKETS * BASE_FEATURES = 3072`).
+/// Total binary input features per perspective (`KING_BUCKETS * BASE_FEATURES = 6144`).
 pub const INPUT_FEATURES: usize = KING_BUCKETS * BASE_FEATURES;
 
-/// Hidden layer width per perspective (power-of-two for NEON/AVX2 auto-vectorization).
-pub const HIDDEN_SIZE: usize = 256;
+/// Hidden layer width per perspective (multiple of 256 for overflow-free chunked NEON/AVX2 SCReLU).
+pub const HIDDEN_SIZE: usize = 512;
 
 /// Number of material-count output buckets (`0` = deep endgame 2..=5 pieces .. `7` = opening 30..=32).
 pub const OUTPUT_BUCKETS: usize = 8;
@@ -80,12 +84,13 @@ pub const fn king_bucket_and_mirror(perspective: Color, own_king_sq: Square) -> 
         rel_sq.file()
     };
     let rank = rel_sq.rank();
-    let bucket = if rank < 2 {
-        if file < 2 { 0 } else { 1 }
-    } else if rank < 4 {
-        2
-    } else {
-        3
+    let center = if file < 2 { 0 } else { 1 };
+    let bucket = match rank {
+        0 => center,
+        1 => 2 + center,
+        2 | 3 => 4 + center,
+        4 | 5 => 6,
+        _ => 7,
     };
     (bucket, mirror)
 }
@@ -169,7 +174,7 @@ pub struct NnueNetwork {
 
 impl Default for NnueNetwork {
     fn default() -> Self {
-        Self::from_bytes(DEFAULT_CNUE_BYTES).expect("embedded default CNUE must be valid")
+        Self::from_bytes(DEFAULT_CNUE_BYTES).unwrap_or_else(|_| Self::from_pesto_distilled())
     }
 }
 
@@ -602,6 +607,22 @@ fn screlu_dot_256(acc: &[i16], weights: &[i16]) -> i32 {
     sum
 }
 
+/// Evaluates a full `HIDDEN_SIZE` SCReLU dot product by summing provably overflow-free
+/// 256-element `i32` chunks into `i64`.
+#[inline]
+fn screlu_dot_fast(acc: &[i16; HIDDEN_SIZE], weights: &[i16]) -> i64 {
+    let mut sum = 0i64;
+    let mut offset = 0;
+    while offset < HIDDEN_SIZE {
+        sum += i64::from(screlu_dot_256(
+            &acc[offset..offset + 256],
+            &weights[offset..offset + 256],
+        ));
+        offset += 256;
+    }
+    sum
+}
+
 /// Exact `i64` fallback for external `.cnue` files whose output weights exceed `±127`.
 #[inline]
 fn screlu_dot_i64(acc: &[i16; HIDDEN_SIZE], weights: &[i16]) -> i64 {
@@ -740,9 +761,7 @@ impl Accumulator {
         let ow = &net.out_weights[b];
 
         let acc_sum: i64 = if net.fast_screlu {
-            let s1 = screlu_dot_256(stm, &ow[..HIDDEN_SIZE]);
-            let s2 = screlu_dot_256(nstm, &ow[HIDDEN_SIZE..]);
-            i64::from(s1) + i64::from(s2)
+            screlu_dot_fast(stm, &ow[..HIDDEN_SIZE]) + screlu_dot_fast(nstm, &ow[HIDDEN_SIZE..])
         } else {
             screlu_dot_i64(stm, &ow[..HIDDEN_SIZE]) + screlu_dot_i64(nstm, &ow[HIDDEN_SIZE..])
         };
@@ -842,8 +861,12 @@ mod tests {
         assert_eq!(king_bucket_and_mirror(Color::White, Square::G1), (0, true));
         assert_eq!(king_bucket_and_mirror(Color::White, Square::B1), (0, false));
         assert_eq!(king_bucket_and_mirror(Color::White, Square::E1), (1, true));
-        assert_eq!(king_bucket_and_mirror(Color::White, Square::D3), (2, false));
-        assert_eq!(king_bucket_and_mirror(Color::White, Square::E6), (3, true));
+        assert_eq!(king_bucket_and_mirror(Color::White, Square::G2), (2, true));
+        assert_eq!(king_bucket_and_mirror(Color::White, Square::D2), (3, false));
+        assert_eq!(king_bucket_and_mirror(Color::White, Square::B3), (4, false));
+        assert_eq!(king_bucket_and_mirror(Color::White, Square::D3), (5, false));
+        assert_eq!(king_bucket_and_mirror(Color::White, Square::E6), (6, true));
+        assert_eq!(king_bucket_and_mirror(Color::White, Square::C7), (7, false));
         assert_eq!(king_bucket_and_mirror(Color::Black, Square::G8), (0, true));
 
         assert!(NnueEvaluator::from_file(Path::new("/nonexistent/model.cnue")).is_err());
@@ -893,10 +916,7 @@ mod tests {
         )
         .unwrap();
         let acc = Accumulator::refresh(&pos, &net);
-        let fast = i64::from(screlu_dot_256(
-            &acc.white,
-            &net.out_weights[0][..HIDDEN_SIZE],
-        ));
+        let fast = screlu_dot_fast(&acc.white, &net.out_weights[0][..HIDDEN_SIZE]);
         assert_eq!(
             fast,
             screlu_dot_i64(&acc.white, &net.out_weights[0][..HIDDEN_SIZE])

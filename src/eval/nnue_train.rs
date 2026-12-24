@@ -420,6 +420,11 @@ where
     let train_start = Instant::now();
     let mut last_report = Instant::now();
     let total_batches = indices.len().div_ceil(batch_size);
+    // Pre-allocate per-worker FT gradient buffers once across all epochs/batches to avoid
+    // tens of thousands of multi-megabyte heap allocations when scaling to 8kb x 512.
+    let mut worker_ft: Vec<Vec<[f32; HIDDEN_SIZE]>> = (0..threads)
+        .map(|_| vec![[0.0f32; HIDDEN_SIZE]; INPUT_FEATURES])
+        .collect();
 
     for epoch in 1..=config.epochs {
         // Fisher-Yates shuffle of training sample indices.
@@ -443,13 +448,19 @@ where
             let num_workers = threads.min(batch_ids.len());
             let worker_chunk = batch_ids.len().div_ceil(num_workers);
 
-            let (b_sq, g_ft, g_fb, g_ow, g_ob) = thread::scope(|scope| {
+            let (b_sq, g_fb, g_ow, g_ob) = thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(num_workers);
                 let net_ref = &net;
-                for sub in batch_ids.chunks(worker_chunk) {
+                for (l_ft, sub) in worker_ft
+                    .iter_mut()
+                    .take(num_workers)
+                    .zip(batch_ids.chunks(worker_chunk))
+                {
                     handles.push(scope.spawn(move || {
+                        for row in l_ft.iter_mut() {
+                            row.fill(0.0);
+                        }
                         let mut l_sq = 0.0f64;
-                        let mut l_ft = vec![[0.0f32; HIDDEN_SIZE]; INPUT_FEATURES];
                         let mut l_fb = [0.0f32; HIDDEN_SIZE];
                         let mut l_ow = [[0.0f32; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS];
                         let mut l_ob = [0.0f32; OUTPUT_BUCKETS];
@@ -509,17 +520,16 @@ where
                                 }
                             }
                         }
-                        (l_sq, l_ft, l_fb, l_ow, l_ob)
+                        (l_sq, l_fb, l_ow, l_ob)
                     }));
                 }
 
                 let mut tot_sq = 0.0f64;
-                let mut acc_ft = vec![[0.0f32; HIDDEN_SIZE]; INPUT_FEATURES];
                 let mut acc_fb = [0.0f32; HIDDEN_SIZE];
                 let mut acc_ow = [[0.0f32; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS];
                 let mut acc_ob = [0.0f32; OUTPUT_BUCKETS];
                 for h in handles {
-                    let (sq, ft, fb, ow, ob) = h.join().unwrap();
+                    let (sq, fb, ow, ob) = h.join().unwrap();
                     tot_sq += sq;
                     for b in 0..OUTPUT_BUCKETS {
                         acc_ob[b] += ob[b];
@@ -530,15 +540,8 @@ where
                     for j in 0..HIDDEN_SIZE {
                         acc_fb[j] += fb[j];
                     }
-                    for f in 0..INPUT_FEATURES {
-                        let dst = &mut acc_ft[f];
-                        let src = &ft[f];
-                        for j in 0..HIDDEN_SIZE {
-                            dst[j] += src[j];
-                        }
-                    }
                 }
-                (tot_sq, acc_ft, acc_fb, acc_ow, acc_ob)
+                (tot_sq, acc_fb, acc_ow, acc_ob)
             });
 
             epoch_sq += b_sq;
@@ -548,33 +551,78 @@ where
 
             let decay = 1.0 - lr * weight_decay;
             let res_decay = 1.0 - lr * bucket_decay;
-            // Shared base feature gradient is the sum across all king buckets for each base feature.
-            for bf in 0..BASE_FEATURES {
-                for j in 0..HIDDEN_SIZE {
-                    let mut g_sum = 0.0f32;
-                    let mut fi = bf;
-                    while fi < INPUT_FEATURES {
-                        g_sum += g_ft[fi][j];
-                        fi += BASE_FEATURES;
-                    }
-                    let g = g_sum * inv_b;
-                    m_sh[bf][j] = beta1 * m_sh[bf][j] + (1.0 - beta1) * g;
-                    v_sh[bf][j] = beta2 * v_sh[bf][j] + (1.0 - beta2) * g * g;
-                    net.ft_shared[bf][j] = (net.ft_shared[bf][j] * decay
-                        - lr * (m_sh[bf][j] / bc1) / ((v_sh[bf][j] / bc2).sqrt() + eps))
-                        .clamp(-1.98, 1.98);
+            let active_ft = &worker_ft[..num_workers];
+
+            // Parallelized reduction + factorized AdamW update for both `ft_shared` and `ft_weights`.
+            thread::scope(|scope| {
+                let sh_chunk = BASE_FEATURES.div_ceil(threads);
+                for (ci, ((w_sh, m_c), v_c)) in net
+                    .ft_shared
+                    .chunks_mut(sh_chunk)
+                    .zip(m_sh.chunks_mut(sh_chunk))
+                    .zip(v_sh.chunks_mut(sh_chunk))
+                    .enumerate()
+                {
+                    let base_offset = ci * sh_chunk;
+                    scope.spawn(move || {
+                        for local in 0..w_sh.len() {
+                            let bf = base_offset + local;
+                            let mut g_row = [0.0f32; HIDDEN_SIZE];
+                            for w_buf in active_ft {
+                                let mut fi = bf;
+                                while fi < INPUT_FEATURES {
+                                    let src = &w_buf[fi];
+                                    for j in 0..HIDDEN_SIZE {
+                                        g_row[j] += src[j];
+                                    }
+                                    fi += BASE_FEATURES;
+                                }
+                            }
+                            for j in 0..HIDDEN_SIZE {
+                                let g = g_row[j] * inv_b;
+                                m_c[local][j] = beta1 * m_c[local][j] + (1.0 - beta1) * g;
+                                v_c[local][j] = beta2 * v_c[local][j] + (1.0 - beta2) * g * g;
+                                w_sh[local][j] = (w_sh[local][j] * decay
+                                    - lr * (m_c[local][j] / bc1)
+                                        / ((v_c[local][j] / bc2).sqrt() + eps))
+                                    .clamp(-1.98, 1.98);
+                            }
+                        }
+                    });
                 }
-            }
-            for f in 0..INPUT_FEATURES {
-                for j in 0..HIDDEN_SIZE {
-                    let g = g_ft[f][j] * inv_b;
-                    m_ft[f][j] = beta1 * m_ft[f][j] + (1.0 - beta1) * g;
-                    v_ft[f][j] = beta2 * v_ft[f][j] + (1.0 - beta2) * g * g;
-                    net.ft_weights[f][j] = (net.ft_weights[f][j] * res_decay
-                        - lr * (m_ft[f][j] / bc1) / ((v_ft[f][j] / bc2).sqrt() + eps))
-                        .clamp(-1.98, 1.98);
+
+                let ft_chunk = INPUT_FEATURES.div_ceil(threads);
+                for (ci, ((w_ft, m_c), v_c)) in net
+                    .ft_weights
+                    .chunks_mut(ft_chunk)
+                    .zip(m_ft.chunks_mut(ft_chunk))
+                    .zip(v_ft.chunks_mut(ft_chunk))
+                    .enumerate()
+                {
+                    let base_offset = ci * ft_chunk;
+                    scope.spawn(move || {
+                        for local in 0..w_ft.len() {
+                            let f = base_offset + local;
+                            let mut g_row = [0.0f32; HIDDEN_SIZE];
+                            for w_buf in active_ft {
+                                let src = &w_buf[f];
+                                for j in 0..HIDDEN_SIZE {
+                                    g_row[j] += src[j];
+                                }
+                            }
+                            for j in 0..HIDDEN_SIZE {
+                                let g = g_row[j] * inv_b;
+                                m_c[local][j] = beta1 * m_c[local][j] + (1.0 - beta1) * g;
+                                v_c[local][j] = beta2 * v_c[local][j] + (1.0 - beta2) * g * g;
+                                w_ft[local][j] = (w_ft[local][j] * res_decay
+                                    - lr * (m_c[local][j] / bc1)
+                                        / ((v_c[local][j] / bc2).sqrt() + eps))
+                                    .clamp(-1.98, 1.98);
+                            }
+                        }
+                    });
                 }
-            }
+            });
             for j in 0..HIDDEN_SIZE {
                 let g = g_fb[j] * inv_b;
                 m_fb[j] = beta1 * m_fb[j] + (1.0 - beta1) * g;
