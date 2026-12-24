@@ -138,7 +138,7 @@ pub const fn feature_indices_for_kings(
     )
 }
 
-/// Embedded self-play-trained default `(4x768 -> 512)x2 -> 8` SCReLU network (`CNUE` v3).
+/// Embedded self-play-trained default `(8x768 -> 256)x2 -> 8` SCReLU network (`CNUE` v3).
 const DEFAULT_CNUE_BYTES: &[u8] = include_bytes!("nnue_default.cnue");
 
 /// Smooth 50-move urgency decay applied once `halfmove_clock > 20` (matching HCE),
@@ -154,7 +154,7 @@ pub(crate) fn apply_fifty_move_decay(score: i32, halfmove_clock: u16) -> i32 {
     }
 }
 
-/// Quantized NNUE weights (`(4x768 -> 512)x2 -> 8`), 64-byte aligned for SIMD loads.
+/// Quantized NNUE weights (`(8x768 -> 256)x2 -> 8`), 64-byte aligned for SIMD loads.
 #[repr(align(64))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NnueNetwork {
@@ -174,7 +174,7 @@ pub struct NnueNetwork {
 
 impl Default for NnueNetwork {
     fn default() -> Self {
-        Self::from_bytes(DEFAULT_CNUE_BYTES).unwrap_or_else(|_| Self::from_pesto_distilled())
+        Self::from_bytes(DEFAULT_CNUE_BYTES).expect("embedded default CNUE must be valid")
     }
 }
 
