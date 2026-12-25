@@ -14,11 +14,11 @@ use std::time::Instant;
 
 use crate::board::Position;
 use crate::board::moves::{MAX_MOVES, Move, MoveList};
-use crate::board::types::{Piece, Square};
+use crate::board::types::Piece;
 use crate::eval::Evaluator;
 use crate::eval::nnue::{Accumulator, NnueMoveDelta};
 use crate::search::history::{ContKey, HistoryTables, history_bonus};
-use crate::search::ordering::{pick_next, score_main_moves, score_qsearch_moves};
+use crate::search::ordering::{MovePicker, PlyScratch, pick_next, score_qsearch_moves};
 use crate::search::params::{
     FUTILITY_BASE, FUTILITY_MAX_DEPTH, FUTILITY_PER_DEPTH, HISTORY_PRUNE_MARGIN,
     HISTORY_PRUNE_MAX_DEPTH, IIR_MIN_DEPTH, LMP_MAX_DEPTH, NMP_MIN_DEPTH, PROBCUT_MARGIN,
@@ -245,6 +245,9 @@ pub struct Searcher<'a, E: Evaluator> {
     nnue_white_valid: [bool; MAX_PLY],
     nnue_black_valid: [bool; MAX_PLY],
     root_nodes: Box<[u64; 4096]>,
+    // Intentionally boxed so `pop()`/`push()` moves an 8-byte pointer instead of 3.5 KB.
+    #[allow(clippy::vec_box)]
+    scratch_pool: Vec<Box<PlyScratch>>,
     pv: PvTable,
 }
 
@@ -322,8 +325,18 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             nnue_white_valid: [false; MAX_PLY],
             nnue_black_valid: [false; MAX_PLY],
             root_nodes: Box::new([0; 4096]),
+            scratch_pool: (0..MAX_PLY + 32)
+                .map(|_| Box::new(PlyScratch::new()))
+                .collect(),
             pv: PvTable::new(),
         }
+    }
+
+    #[inline]
+    fn acquire_scratch(&mut self) -> Box<PlyScratch> {
+        self.scratch_pool
+            .pop()
+            .unwrap_or_else(|| Box::new(PlyScratch::new()))
     }
 
     /// Extracts the searcher's `HistoryTables` so the caller can reuse them on the next move.
@@ -864,65 +877,81 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     && tt_score < pc_beta
                     && matches!(tt_bound, Some(Bound::Upper | Bound::Exact));
                 if !tt_blocks_pc {
-                    let mut pc_moves = MoveList::new();
-                    pos.generate_captures(&mut pc_moves);
-                    let mut pc_scores = [0i32; MAX_MOVES];
-                    score_qsearch_moves(pos, &pc_moves, &mut pc_scores, tt_move);
-                    let us_pc = pos.side_to_move();
-                    let pc_see_thresh = (pc_beta - static_eval).max(1);
-                    self.history_hashes.push(hash);
+                    let mut pc_scratch = self.acquire_scratch();
+                    let pc_ret = 'probcut: {
+                        pos.generate_captures(&mut pc_scratch.moves);
+                        score_qsearch_moves(
+                            pos,
+                            &pc_scratch.moves,
+                            &mut pc_scratch.scores,
+                            tt_move,
+                        );
+                        let us_pc = pos.side_to_move();
+                        let pc_see_thresh = (pc_beta - static_eval).max(1);
+                        self.history_hashes.push(hash);
 
-                    for idx in 0..pc_moves.len() {
-                        let (mv, _) = pick_next(pc_moves.as_mut_slice(), &mut pc_scores, idx);
-                        if !see_ge(pos, mv, pc_see_thresh) {
-                            continue;
-                        }
-                        let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
-                        let moved_piece = mv.promotion().unwrap_or(attacker);
-                        let delta = if self.eval.as_nnue().is_some() {
-                            NnueMoveDelta::from_move(pos, mv)
-                        } else {
-                            NnueMoveDelta::NULL
-                        };
-                        let undo = pos.make_move(mv);
-                        self.record_nnue_after_move(pos, delta, ply);
-                        self.cont_keys[ply] = ContKey::new(us_pc, moved_piece, mv.to());
-                        let mut pc_score = -self.quiescence(pos, ply + 1, -pc_beta, -pc_beta + 1);
-                        if pc_score >= pc_beta && !self.aborted {
-                            pc_score = -self.pvs(
-                                pos,
-                                pc_depth,
-                                ply + 1,
-                                -pc_beta,
-                                -pc_beta + 1,
-                                mv,
-                                true,
-                                !cut_node,
+                        for idx in 0..pc_scratch.moves.len() {
+                            let (mv, _) = pick_next(
+                                pc_scratch.moves.as_mut_slice(),
+                                &mut pc_scratch.scores,
+                                idx,
                             );
-                        }
-                        pos.unmake_move(mv, undo);
-
-                        if self.aborted {
-                            self.history_hashes.pop();
-                            return 0;
-                        }
-                        if pc_score >= pc_beta {
-                            self.history_hashes.pop();
-                            if self.config.use_tt {
-                                self.tt.store(
-                                    hash,
-                                    ply,
+                            if !see_ge(pos, mv, pc_see_thresh) {
+                                continue;
+                            }
+                            let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
+                            let moved_piece = mv.promotion().unwrap_or(attacker);
+                            let delta = if self.eval.as_nnue().is_some() {
+                                NnueMoveDelta::from_move(pos, mv)
+                            } else {
+                                NnueMoveDelta::NULL
+                            };
+                            let undo = pos.make_move(mv);
+                            self.record_nnue_after_move(pos, delta, ply);
+                            self.cont_keys[ply] = ContKey::new(us_pc, moved_piece, mv.to());
+                            let mut pc_score =
+                                -self.quiescence(pos, ply + 1, -pc_beta, -pc_beta + 1);
+                            if pc_score >= pc_beta && !self.aborted {
+                                pc_score = -self.pvs(
+                                    pos,
+                                    pc_depth,
+                                    ply + 1,
+                                    -pc_beta,
+                                    -pc_beta + 1,
                                     mv,
-                                    pc_score,
-                                    Some(raw_eval),
-                                    pc_depth + 1,
-                                    Bound::Lower,
+                                    true,
+                                    !cut_node,
                                 );
                             }
-                            return pc_score;
+                            pos.unmake_move(mv, undo);
+
+                            if self.aborted {
+                                self.history_hashes.pop();
+                                break 'probcut Some(0);
+                            }
+                            if pc_score >= pc_beta {
+                                self.history_hashes.pop();
+                                if self.config.use_tt {
+                                    self.tt.store(
+                                        hash,
+                                        ply,
+                                        mv,
+                                        pc_score,
+                                        Some(raw_eval),
+                                        pc_depth + 1,
+                                        Bound::Lower,
+                                    );
+                                }
+                                break 'probcut Some(pc_score);
+                            }
                         }
+                        self.history_hashes.pop();
+                        None
+                    };
+                    self.scratch_pool.push(pc_scratch);
+                    if let Some(score) = pc_ret {
+                        return score;
                     }
-                    self.history_hashes.pop();
                 }
             }
         }
@@ -937,16 +966,6 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             depth -= 1;
         }
 
-        let mut moves = MoveList::new();
-        pos.generate_legal(&mut moves);
-        if moves.is_empty() {
-            return if in_check {
-                -MATE_SCORE + ply as i32
-            } else {
-                0
-            };
-        }
-
         let prev2 = if ply >= 2 {
             self.cont_keys[ply - 2]
         } else {
@@ -959,293 +978,299 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         };
         let cont = [prev1, prev2, prev4];
 
-        let mut scores = [0i32; MAX_MOVES];
-        score_main_moves(
-            pos,
-            &moves,
-            &mut scores,
-            tt_move,
-            ply,
-            prev_move,
-            cont,
-            &self.heuristics,
-        );
-
         let killers = self.heuristics.killers(ply);
         let counter = self.heuristics.countermove(prev_move);
+        let mut picker = MovePicker::new(tt_move, excluded, killers, counter, cont);
         let mut best_score = -INFINITY;
         let mut best_move = Move::NONE;
-        let mut quiets_tried = [(Move::NONE, Piece::Pawn); MAX_MOVES];
         let mut quiet_count = 0usize;
-        let mut captures_tried = [(Piece::Pawn, Square::A1, Piece::Pawn); MAX_MOVES];
         let mut capture_count = 0usize;
 
+        let mut scratch = self.acquire_scratch();
         self.history_hashes.push(hash);
-        let count = moves.len();
+        let mut move_index = 0usize;
 
-        for i in 0..count {
-            let (mv, _) = pick_next(moves.as_mut_slice(), &mut scores, i);
-            if mv == excluded {
-                continue;
-            }
-            let is_quiet = !mv.is_capture() && !mv.is_promotion();
-            let is_killer_or_counter = mv == killers[0] || mv == killers[1] || mv == counter;
-            let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
-            let quiet_hist = if is_quiet {
-                self.heuristics.combined_quiet_score(us, mv, attacker, cont)
-            } else {
-                0
-            };
+        let early_ret = 'moves: {
+            while let Some(picked) = picker.next(pos, &self.heuristics, &mut scratch) {
+                let mv = picked.mv;
+                let i = move_index;
+                move_index += 1;
+                let is_quiet = !mv.is_capture() && !mv.is_promotion();
+                let is_killer_or_counter = mv == killers[0] || mv == killers[1] || mv == counter;
+                let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
+                let quiet_hist = if is_quiet {
+                    picked.quiet_hist.unwrap_or_else(|| {
+                        self.heuristics.combined_quiet_score(us, mv, attacker, cont)
+                    })
+                } else {
+                    0
+                };
 
-            let can_prune_candidate = !is_root && !is_pv && !in_check && best_score > -MATE_BOUND;
-            let mut prune_if_not_check = false;
-            if can_prune_candidate {
-                if is_quiet {
-                    // 5. Late Move Pruning (LMP).
-                    if self.config.use_lmp
-                        && depth <= LMP_MAX_DEPTH
-                        && quiet_count >= lmp_threshold(depth, improving)
-                    {
-                        prune_if_not_check = true;
-                    }
-                    // 6. Futility Pruning.
-                    if self.config.use_futility
-                        && depth <= FUTILITY_MAX_DEPTH
-                        && static_eval + FUTILITY_BASE + FUTILITY_PER_DEPTH * i32::from(depth)
-                            <= alpha
-                    {
-                        prune_if_not_check = true;
-                    }
-                    // 6b. History leaf pruning for deeply negative quiet moves at shallow depth.
-                    if !prune_if_not_check
-                        && !is_killer_or_counter
-                        && depth <= HISTORY_PRUNE_MAX_DEPTH
-                        && quiet_count > 0
-                        && quiet_hist < HISTORY_PRUNE_MARGIN * i32::from(depth)
-                    {
-                        prune_if_not_check = true;
-                    }
-                    // 7a. Main-search SEE quiet pruning (drops moves that immediately hang pieces).
-                    if !prune_if_not_check
-                        && self.config.use_see_pruning
+                let can_prune_candidate =
+                    !is_root && !is_pv && !in_check && best_score > -MATE_BOUND;
+                let mut prune_if_not_check = false;
+                if can_prune_candidate {
+                    if is_quiet {
+                        // 5. Late Move Pruning (LMP).
+                        if self.config.use_lmp
+                            && depth <= LMP_MAX_DEPTH
+                            && quiet_count >= lmp_threshold(depth, improving)
+                        {
+                            prune_if_not_check = true;
+                        }
+                        // 6. Futility Pruning.
+                        if self.config.use_futility
+                            && depth <= FUTILITY_MAX_DEPTH
+                            && static_eval + FUTILITY_BASE + FUTILITY_PER_DEPTH * i32::from(depth)
+                                <= alpha
+                        {
+                            prune_if_not_check = true;
+                        }
+                        // 6b. History leaf pruning for deeply negative quiet moves at shallow depth.
+                        if !prune_if_not_check
+                            && !is_killer_or_counter
+                            && depth <= HISTORY_PRUNE_MAX_DEPTH
+                            && quiet_count > 0
+                            && quiet_hist < HISTORY_PRUNE_MARGIN * i32::from(depth)
+                        {
+                            prune_if_not_check = true;
+                        }
+                        // 7a. Main-search SEE quiet pruning (drops moves that immediately hang pieces).
+                        if !prune_if_not_check
+                            && self.config.use_see_pruning
+                            && depth <= SEE_PRUNE_MAX_DEPTH
+                            && !see_ge(
+                                pos,
+                                mv,
+                                -SEE_QUIET_MARGIN_SQ * i32::from(depth) * i32::from(depth),
+                            )
+                        {
+                            prune_if_not_check = true;
+                        }
+                    } else if self.config.use_see_pruning
+                        && mv.is_capture()
+                        && !mv.is_promotion()
                         && depth <= SEE_PRUNE_MAX_DEPTH
-                        && !see_ge(
-                            pos,
-                            mv,
-                            -SEE_QUIET_MARGIN_SQ * i32::from(depth) * i32::from(depth),
-                        )
+                        && !see_ge(pos, mv, -SEE_CAPTURE_MARGIN_PER_DEPTH * i32::from(depth))
                     {
+                        // 7b. Main-search SEE capture pruning.
                         prune_if_not_check = true;
                     }
-                } else if self.config.use_see_pruning
-                    && mv.is_capture()
-                    && !mv.is_promotion()
-                    && depth <= SEE_PRUNE_MAX_DEPTH
-                    && !see_ge(pos, mv, -SEE_CAPTURE_MARGIN_PER_DEPTH * i32::from(depth))
-                {
-                    // 7b. Main-search SEE capture pruning.
-                    prune_if_not_check = true;
                 }
-            }
 
-            let victim = if mv.is_en_passant() {
-                Some(Piece::Pawn)
-            } else if mv.is_capture() {
-                pos.piece_on(mv.to()).map(|(_, p)| p)
-            } else {
-                None
-            };
+                let victim = if mv.is_en_passant() {
+                    Some(Piece::Pawn)
+                } else if mv.is_capture() {
+                    pos.piece_on(mv.to()).map(|(_, p)| p)
+                } else {
+                    None
+                };
 
-            // 7c. Singular Extensions + Multi-Cut on promising TT moves (strictly capped per line).
-            let mut extension = 0i8;
-            let parent_se = if ply > 0 { self.se_counts[ply - 1] } else { 0 };
-            if self.config.use_singular_ext
-                && !is_root
-                && !in_check
-                && depth >= SINGULAR_MIN_DEPTH
-                && mv == tt_move
-                && excluded.is_none()
-                && tt_depth >= depth - 3
-                && matches!(tt_bound, Some(Bound::Lower | Bound::Exact))
-                && tt_score.abs() < MATE_BOUND
-                && parent_se < 2
-                && ply < MAX_PLY - 8
-            {
-                let singular_beta =
-                    (tt_score - SINGULAR_MARGIN_PER_DEPTH * i32::from(depth)).max(-MATE_BOUND + 1);
-                let singular_depth = (depth - 1) / 2;
-                self.history_hashes.pop();
-                self.excluded_moves[ply] = mv;
-                let singular_score = self.pvs(
-                    pos,
-                    singular_depth,
-                    ply,
-                    singular_beta - 1,
-                    singular_beta,
-                    prev_move,
-                    false,
-                    cut_node,
-                );
-                self.excluded_moves[ply] = Move::NONE;
-                self.history_hashes.push(hash);
-
-                if self.aborted {
-                    self.history_hashes.pop();
-                    return 0;
-                }
-                if singular_score < singular_beta {
-                    extension = 1;
-                    if !is_pv && singular_score < singular_beta - 20 {
-                        extension = 2;
-                    }
-                } else if singular_beta >= beta {
-                    // Multi-Cut: at least one alternative move already beats beta.
-                    self.history_hashes.pop();
-                    return singular_beta;
-                } else if tt_score >= beta {
-                    extension = -1;
-                }
-            }
-            self.se_counts[ply] = parent_se + u8::from(extension > 0);
-
-            let w_king = pos.king_square(crate::board::types::Color::White);
-            let b_king = pos.king_square(crate::board::types::Color::Black);
-            let undo = pos.make_move(mv);
-            let gives_check = pos.in_check();
-            if prune_if_not_check && !gives_check {
-                pos.unmake_move(mv, undo);
-                continue;
-            }
-            if self.eval.as_nnue().is_some() && ply + 1 < MAX_PLY {
-                let delta = NnueMoveDelta::from_parts(w_king, b_king, us, attacker, mv, victim);
-                self.record_nnue_after_move(pos, delta, ply);
-            }
-            let moved_piece = mv.promotion().unwrap_or(attacker);
-            self.cont_keys[ply] = ContKey::new(us, moved_piece, mv.to());
-            let new_depth =
-                (i32::from(depth) - 1 + i32::from(extension)).clamp(0, (MAX_PLY - 2) as i32) as u8;
-            let nodes_before = self.nodes;
-
-            let score = if !self.config.use_pvs || i == 0 {
-                -self.pvs(
-                    pos,
-                    new_depth,
-                    ply + 1,
-                    -beta,
-                    -alpha,
-                    mv,
-                    true,
-                    if is_pv && i == 0 { false } else { !cut_node },
-                )
-            } else {
-                // 8. Late Move Reductions (LMR).
-                let mut reduction = 0i32;
-                let lmr_min_move = if is_pv { 3 } else { 2 };
-                if self.config.use_lmr
-                    && depth >= 3
-                    && i >= lmr_min_move
-                    && is_quiet
+                // 7c. Singular Extensions + Multi-Cut on promising TT moves (strictly capped per line).
+                let mut extension = 0i8;
+                let parent_se = if ply > 0 { self.se_counts[ply - 1] } else { 0 };
+                if self.config.use_singular_ext
+                    && !is_root
                     && !in_check
-                    && !gives_check
+                    && depth >= SINGULAR_MIN_DEPTH
+                    && mv == tt_move
+                    && excluded.is_none()
+                    && tt_depth >= depth - 3
+                    && matches!(tt_bound, Some(Bound::Lower | Bound::Exact))
+                    && tt_score.abs() < MATE_BOUND
+                    && parent_se < 2
+                    && ply < MAX_PLY - 8
                 {
-                    reduction = lmr_reduction(depth, i + 1);
-                    if is_pv {
-                        reduction -= 1;
-                    } else if !improving {
-                        reduction += 1;
-                    }
-                    if cut_node {
-                        reduction += 1;
-                    }
-                    if is_killer_or_counter {
-                        reduction -= 1;
-                    }
-                    reduction -= quiet_hist / 8192;
-                    reduction = reduction.clamp(0, i32::from(new_depth.saturating_sub(1)));
-                }
+                    let singular_beta = (tt_score - SINGULAR_MARGIN_PER_DEPTH * i32::from(depth))
+                        .max(-MATE_BOUND + 1);
+                    let singular_depth = (depth - 1) / 2;
+                    self.history_hashes.pop();
+                    self.excluded_moves[ply] = mv;
+                    let singular_score = self.pvs(
+                        pos,
+                        singular_depth,
+                        ply,
+                        singular_beta - 1,
+                        singular_beta,
+                        prev_move,
+                        false,
+                        cut_node,
+                    );
+                    self.excluded_moves[ply] = Move::NONE;
+                    self.history_hashes.push(hash);
 
-                let reduced_depth = new_depth - reduction as u8;
-                let mut s = -self.pvs(
-                    pos,
-                    reduced_depth,
-                    ply + 1,
-                    -alpha - 1,
-                    -alpha,
-                    mv,
-                    true,
-                    true,
-                );
-                if s > alpha && reduction > 0 && !self.aborted {
-                    s = -self.pvs(
+                    if self.aborted {
+                        self.history_hashes.pop();
+                        break 'moves Some(0);
+                    }
+                    if singular_score < singular_beta {
+                        extension = 1;
+                        if !is_pv && singular_score < singular_beta - 20 {
+                            extension = 2;
+                        }
+                    } else if singular_beta >= beta {
+                        // Multi-Cut: at least one alternative move already beats beta.
+                        self.history_hashes.pop();
+                        break 'moves Some(singular_beta);
+                    } else if tt_score >= beta {
+                        extension = -1;
+                    }
+                }
+                self.se_counts[ply] = parent_se + u8::from(extension > 0);
+
+                let w_king = pos.king_square(crate::board::types::Color::White);
+                let b_king = pos.king_square(crate::board::types::Color::Black);
+                let undo = pos.make_move(mv);
+                let gives_check = pos.in_check();
+                if prune_if_not_check && !gives_check {
+                    pos.unmake_move(mv, undo);
+                    continue;
+                }
+                if self.eval.as_nnue().is_some() && ply + 1 < MAX_PLY {
+                    let delta = NnueMoveDelta::from_parts(w_king, b_king, us, attacker, mv, victim);
+                    self.record_nnue_after_move(pos, delta, ply);
+                }
+                let moved_piece = mv.promotion().unwrap_or(attacker);
+                self.cont_keys[ply] = ContKey::new(us, moved_piece, mv.to());
+                let new_depth = (i32::from(depth) - 1 + i32::from(extension))
+                    .clamp(0, (MAX_PLY - 2) as i32) as u8;
+                let nodes_before = self.nodes;
+
+                let score = if !self.config.use_pvs || i == 0 {
+                    -self.pvs(
                         pos,
                         new_depth,
+                        ply + 1,
+                        -beta,
+                        -alpha,
+                        mv,
+                        true,
+                        if is_pv && i == 0 { false } else { !cut_node },
+                    )
+                } else {
+                    // 8. Late Move Reductions (LMR).
+                    let mut reduction = 0i32;
+                    let lmr_min_move = if is_pv { 3 } else { 2 };
+                    if self.config.use_lmr
+                        && depth >= 3
+                        && i >= lmr_min_move
+                        && is_quiet
+                        && !in_check
+                        && !gives_check
+                    {
+                        reduction = lmr_reduction(depth, i + 1);
+                        if is_pv {
+                            reduction -= 1;
+                        } else if !improving {
+                            reduction += 1;
+                        }
+                        if cut_node {
+                            reduction += 1;
+                        }
+                        if is_killer_or_counter {
+                            reduction -= 1;
+                        }
+                        reduction -= quiet_hist / 8192;
+                        reduction = reduction.clamp(0, i32::from(new_depth.saturating_sub(1)));
+                    }
+
+                    let reduced_depth = new_depth - reduction as u8;
+                    let mut s = -self.pvs(
+                        pos,
+                        reduced_depth,
                         ply + 1,
                         -alpha - 1,
                         -alpha,
                         mv,
                         true,
-                        !cut_node,
+                        true,
                     );
+                    if s > alpha && reduction > 0 && !self.aborted {
+                        s = -self.pvs(
+                            pos,
+                            new_depth,
+                            ply + 1,
+                            -alpha - 1,
+                            -alpha,
+                            mv,
+                            true,
+                            !cut_node,
+                        );
+                    }
+                    if s > alpha && s < beta && !self.aborted {
+                        s = -self.pvs(pos, new_depth, ply + 1, -beta, -alpha, mv, true, false);
+                    }
+                    s
+                };
+                pos.unmake_move(mv, undo);
+                if is_root {
+                    let idx = (mv.from().index() << 6) | mv.to().index();
+                    self.root_nodes[idx] += self.nodes - nodes_before;
                 }
-                if s > alpha && s < beta && !self.aborted {
-                    s = -self.pvs(pos, new_depth, ply + 1, -beta, -alpha, mv, true, false);
+
+                if self.aborted {
+                    self.history_hashes.pop();
+                    break 'moves Some(0);
                 }
-                s
-            };
-            pos.unmake_move(mv, undo);
-            if is_root {
-                let idx = (mv.from().index() << 6) | mv.to().index();
-                self.root_nodes[idx] += self.nodes - nodes_before;
-            }
 
-            if self.aborted {
-                self.history_hashes.pop();
-                return 0;
-            }
-
-            if score > best_score {
-                best_score = score;
-                best_move = mv;
-                if score > alpha {
-                    alpha = score;
-                    self.pv.update(ply, mv);
-                    if alpha >= beta {
-                        let bonus_depth = depth + u8::from(!in_check && static_eval <= orig_alpha);
-                        let bonus = history_bonus(bonus_depth);
-                        if is_quiet {
-                            self.heuristics.record_killer(ply, mv);
-                            self.heuristics.record_countermove(prev_move, mv);
-                            self.heuristics
-                                .update_quiet_all(us, mv, attacker, cont, bonus);
-                            for &(failed_q, failed_p) in &quiets_tried[..quiet_count] {
+                if score > best_score {
+                    best_score = score;
+                    best_move = mv;
+                    if score > alpha {
+                        alpha = score;
+                        self.pv.update(ply, mv);
+                        if alpha >= beta {
+                            let bonus_depth =
+                                depth + u8::from(!in_check && static_eval <= orig_alpha);
+                            let bonus = history_bonus(bonus_depth);
+                            if is_quiet {
+                                self.heuristics.record_killer(ply, mv);
+                                self.heuristics.record_countermove(prev_move, mv);
                                 self.heuristics
-                                    .update_quiet_all(us, failed_q, failed_p, cont, -bonus);
+                                    .update_quiet_all(us, mv, attacker, cont, bonus);
+                                for &(failed_q, failed_p) in &scratch.quiets_tried[..quiet_count] {
+                                    self.heuristics
+                                        .update_quiet_all(us, failed_q, failed_p, cont, -bonus);
+                                }
+                            } else if let Some(v) = victim {
+                                self.heuristics.update_capture(attacker, mv.to(), v, bonus);
                             }
-                        } else if let Some(v) = victim {
-                            self.heuristics.update_capture(attacker, mv.to(), v, bonus);
+                            for &(fa, ft, fv) in &scratch.captures_tried[..capture_count] {
+                                self.heuristics.update_capture(fa, ft, fv, -bonus);
+                            }
+                            break;
                         }
-                        for &(fa, ft, fv) in &captures_tried[..capture_count] {
-                            self.heuristics.update_capture(fa, ft, fv, -bonus);
-                        }
-                        break;
                     }
                 }
-            }
 
-            if is_quiet {
-                if quiet_count < MAX_MOVES {
-                    quiets_tried[quiet_count] = (mv, attacker);
-                    quiet_count += 1;
+                if is_quiet {
+                    if quiet_count < MAX_MOVES {
+                        scratch.quiets_tried[quiet_count] = (mv, attacker);
+                        quiet_count += 1;
+                    }
+                } else if let Some(v) = victim
+                    && capture_count < MAX_MOVES
+                {
+                    scratch.captures_tried[capture_count] = (attacker, mv.to(), v);
+                    capture_count += 1;
                 }
-            } else if let Some(v) = victim
-                && capture_count < MAX_MOVES
-            {
-                captures_tried[capture_count] = (attacker, mv.to(), v);
-                capture_count += 1;
             }
+            None
+        };
+        self.scratch_pool.push(scratch);
+        if let Some(score) = early_ret {
+            return score;
         }
 
         self.history_hashes.pop();
+
+        if move_index == 0 && excluded.is_none() {
+            return if in_check {
+                -MATE_SCORE + ply as i32
+            } else {
+                0
+            };
+        }
 
         if self.config.use_tt && excluded.is_none() && !self.aborted {
             let bound = if best_score <= orig_alpha {
@@ -1340,70 +1365,72 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             -INFINITY
         };
 
-        let mut moves = MoveList::new();
-        if in_check {
-            pos.generate_legal(&mut moves);
-            if moves.is_empty() {
-                return -MATE_SCORE + ply as i32;
+        let mut scratch = self.acquire_scratch();
+        let q_result = 'qmoves: {
+            if in_check {
+                pos.generate_legal(&mut scratch.moves);
+                if scratch.moves.is_empty() {
+                    break 'qmoves -MATE_SCORE + ply as i32;
+                }
+            } else {
+                pos.generate_captures(&mut scratch.moves);
             }
-        } else {
-            pos.generate_captures(&mut moves);
-        }
 
-        let mut scores = [0i32; MAX_MOVES];
-        score_qsearch_moves(pos, &moves, &mut scores, tt_move);
+            score_qsearch_moves(pos, &scratch.moves, &mut scratch.scores, tt_move);
 
-        let us = pos.side_to_move();
-        let count = moves.len();
-        for i in 0..count {
-            let (mv, _) = pick_next(moves.as_mut_slice(), &mut scores, i);
+            let us = pos.side_to_move();
+            let count = scratch.moves.len();
+            for i in 0..count {
+                let (mv, _) = pick_next(scratch.moves.as_mut_slice(), &mut scratch.scores, i);
 
-            if !in_check {
-                if self.config.use_delta_pruning && !mv.is_promotion() {
-                    let victim_val = if mv.is_en_passant() {
-                        SEE_VALUE[Piece::Pawn.index()]
-                    } else {
-                        pos.piece_on(mv.to())
-                            .map_or(0, |(_, p)| SEE_VALUE[p.index()])
-                    };
-                    if stand_pat + victim_val + 200 < alpha {
+                if !in_check {
+                    if self.config.use_delta_pruning && !mv.is_promotion() {
+                        let victim_val = if mv.is_en_passant() {
+                            SEE_VALUE[Piece::Pawn.index()]
+                        } else {
+                            pos.piece_on(mv.to())
+                                .map_or(0, |(_, p)| SEE_VALUE[p.index()])
+                        };
+                        if stand_pat + victim_val + 200 < alpha {
+                            continue;
+                        }
+                    }
+                    if self.config.use_see_qsearch && mv.is_capture() && !see_ge(pos, mv, 0) {
                         continue;
                     }
                 }
-                if self.config.use_see_qsearch && mv.is_capture() && !see_ge(pos, mv, 0) {
-                    continue;
+
+                let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
+                let moved_piece = mv.promotion().unwrap_or(attacker);
+                let delta = if self.eval.as_nnue().is_some() {
+                    NnueMoveDelta::from_move(pos, mv)
+                } else {
+                    NnueMoveDelta::NULL
+                };
+                let undo = pos.make_move(mv);
+                self.record_nnue_after_move(pos, delta, ply);
+                self.cont_keys[ply] = ContKey::new(us, moved_piece, mv.to());
+                let score = -self.quiescence(pos, ply + 1, -beta, -alpha);
+                pos.unmake_move(mv, undo);
+
+                if self.aborted {
+                    break 'qmoves 0;
                 }
-            }
 
-            let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
-            let moved_piece = mv.promotion().unwrap_or(attacker);
-            let delta = if self.eval.as_nnue().is_some() {
-                NnueMoveDelta::from_move(pos, mv)
-            } else {
-                NnueMoveDelta::NULL
-            };
-            let undo = pos.make_move(mv);
-            self.record_nnue_after_move(pos, delta, ply);
-            self.cont_keys[ply] = ContKey::new(us, moved_piece, mv.to());
-            let score = -self.quiescence(pos, ply + 1, -beta, -alpha);
-            pos.unmake_move(mv, undo);
-
-            if self.aborted {
-                return 0;
-            }
-
-            if score > best_score {
-                best_score = score;
-                if score > alpha {
-                    alpha = score;
-                    if alpha >= beta {
-                        break;
+                if score > best_score {
+                    best_score = score;
+                    if score > alpha {
+                        alpha = score;
+                        if alpha >= beta {
+                            break;
+                        }
                     }
                 }
             }
-        }
-
-        best_score
+            best_score
+        };
+        self.scratch_pool.push(scratch);
+        q_result
     }
 }
 

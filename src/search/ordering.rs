@@ -11,7 +11,7 @@
 
 use crate::board::Position;
 use crate::board::moves::{MAX_MOVES, Move, MoveList};
-use crate::board::types::Piece;
+use crate::board::types::{Piece, Square};
 use crate::search::history::{ContKey, HistoryTables};
 use crate::search::see::{SEE_VALUE, see_ge};
 
@@ -21,7 +21,279 @@ const QUEEN_PROMO_SCORE: i32 = 1_900_000;
 const KILLER_1_SCORE: i32 = 1_000_000;
 const KILLER_2_SCORE: i32 = 900_000;
 const COUNTERMOVE_SCORE: i32 = 800_000;
+const UNDERPROMO_SCORE: i32 = -500_000;
 const BAD_CAPTURE_BASE: i32 = -1_000_000;
+
+/// Maximum deferred losing captures held across staged picking.
+const MAX_BAD_CAPTURES: usize = 96;
+
+/// Reusable per-node scratch buffers for move generation, scoring, and history updates.
+///
+/// Pooled LIFO inside `Searcher` to eliminate kilobytes of stack zero-initialization per node.
+pub struct PlyScratch {
+    pub moves: MoveList,
+    pub scores: [i32; MAX_MOVES],
+    pub bad_captures: [Move; MAX_BAD_CAPTURES],
+    pub quiets_tried: [(Move, Piece); MAX_MOVES],
+    pub captures_tried: [(Piece, Square, Piece); MAX_MOVES],
+}
+
+impl Default for PlyScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlyScratch {
+    /// Allocates one reusable scratch buffer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            moves: MoveList::new(),
+            scores: [0; MAX_MOVES],
+            bad_captures: [Move::NONE; MAX_BAD_CAPTURES],
+            quiets_tried: [(Move::NONE, Piece::Pawn); MAX_MOVES],
+            captures_tried: [(Piece::Pawn, Square::A1, Piece::Pawn); MAX_MOVES],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerStage {
+    TtMove,
+    GenerateCaptures,
+    GoodCaptures,
+    Killer1,
+    Killer2,
+    Countermove,
+    GenerateQuiets,
+    Quiets,
+    BadCaptures,
+    Done,
+}
+
+/// Move yielded by [`MovePicker`], optionally carrying its precomputed quiet history score.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PickedMove {
+    pub mv: Move,
+    pub quiet_hist: Option<i32>,
+}
+
+/// Staged lazy move generator and selector for main PVS search.
+///
+/// Order: TT move -> good captures (`SEE >= 0`) & queen promotions -> killers -> countermove ->
+/// quiet moves (ordered by combined butterfly + continuation history) -> losing captures (`SEE < 0`).
+/// Avoids generating and scoring quiet moves whenever an earlier stage causes a beta cutoff.
+pub struct MovePicker {
+    stage: PickerStage,
+    tt_move: Move,
+    excluded: Move,
+    killers: [Move; 2],
+    counter: Move,
+    cont: [ContKey; 3],
+    idx: usize,
+    bad_len: usize,
+    bad_idx: usize,
+}
+
+impl MovePicker {
+    /// Creates a staged move picker for the current node without generating any moves yet.
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        tt_move: Move,
+        excluded: Move,
+        killers: [Move; 2],
+        counter: Move,
+        cont: [ContKey; 3],
+    ) -> Self {
+        Self {
+            stage: PickerStage::TtMove,
+            tt_move,
+            excluded,
+            killers,
+            counter,
+            cont,
+            idx: 0,
+            bad_len: 0,
+            bad_idx: 0,
+        }
+    }
+
+    /// Returns the next highest-priority legal move (never yielding `excluded` or duplicates).
+    #[inline]
+    pub fn next(
+        &mut self,
+        pos: &Position,
+        history: &HistoryTables,
+        scratch: &mut PlyScratch,
+    ) -> Option<PickedMove> {
+        loop {
+            match self.stage {
+                PickerStage::TtMove => {
+                    self.stage = PickerStage::GenerateCaptures;
+                    if !self.tt_move.is_none()
+                        && self.tt_move != self.excluded
+                        && pos.is_legal(self.tt_move)
+                    {
+                        return Some(PickedMove {
+                            mv: self.tt_move,
+                            quiet_hist: None,
+                        });
+                    }
+                }
+                PickerStage::GenerateCaptures => {
+                    pos.generate_captures(&mut scratch.moves);
+                    for (i, mv) in scratch.moves.iter().enumerate() {
+                        if mv == self.tt_move || mv == self.excluded {
+                            scratch.scores[i] = i32::MIN;
+                        } else if mv.is_capture() {
+                            let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
+                            let victim = if mv.is_en_passant() {
+                                Piece::Pawn
+                            } else {
+                                pos.piece_on(mv.to()).map_or(Piece::Pawn, |(_, p)| p)
+                            };
+                            let mvv_lva =
+                                SEE_VALUE[victim.index()] * 16 - SEE_VALUE[attacker.index()];
+                            let cap_hist = history.capture_score(attacker, mv.to(), victim);
+                            scratch.scores[i] = GOOD_CAPTURE_BASE + mvv_lva + cap_hist;
+                        } else {
+                            scratch.scores[i] = QUEEN_PROMO_SCORE;
+                        }
+                    }
+                    self.idx = 0;
+                    self.stage = PickerStage::GoodCaptures;
+                }
+                PickerStage::GoodCaptures => {
+                    while self.idx < scratch.moves.len() {
+                        let (mv, score) =
+                            pick_next(scratch.moves.as_mut_slice(), &mut scratch.scores, self.idx);
+                        self.idx += 1;
+                        if score == i32::MIN {
+                            break;
+                        }
+                        if mv.is_capture() && !see_ge(pos, mv, 0) {
+                            if self.bad_len < MAX_BAD_CAPTURES {
+                                scratch.bad_captures[self.bad_len] = mv;
+                                self.bad_len += 1;
+                            }
+                            continue;
+                        }
+                        return Some(PickedMove {
+                            mv,
+                            quiet_hist: None,
+                        });
+                    }
+                    self.stage = PickerStage::Killer1;
+                }
+                PickerStage::Killer1 => {
+                    self.stage = PickerStage::Killer2;
+                    let mv = self.killers[0];
+                    if !mv.is_none()
+                        && mv != self.tt_move
+                        && mv != self.excluded
+                        && !mv.is_capture()
+                        && !mv.is_promotion()
+                        && pos.is_legal(mv)
+                    {
+                        return Some(PickedMove {
+                            mv,
+                            quiet_hist: None,
+                        });
+                    }
+                }
+                PickerStage::Killer2 => {
+                    self.stage = PickerStage::Countermove;
+                    let mv = self.killers[1];
+                    if !mv.is_none()
+                        && mv != self.tt_move
+                        && mv != self.excluded
+                        && mv != self.killers[0]
+                        && !mv.is_capture()
+                        && !mv.is_promotion()
+                        && pos.is_legal(mv)
+                    {
+                        return Some(PickedMove {
+                            mv,
+                            quiet_hist: None,
+                        });
+                    }
+                }
+                PickerStage::Countermove => {
+                    self.stage = PickerStage::GenerateQuiets;
+                    let mv = self.counter;
+                    if !mv.is_none()
+                        && mv != self.tt_move
+                        && mv != self.excluded
+                        && mv != self.killers[0]
+                        && mv != self.killers[1]
+                        && !mv.is_capture()
+                        && !mv.is_promotion()
+                        && pos.is_legal(mv)
+                    {
+                        return Some(PickedMove {
+                            mv,
+                            quiet_hist: None,
+                        });
+                    }
+                }
+                PickerStage::GenerateQuiets => {
+                    pos.generate_quiets(&mut scratch.moves);
+                    let us = pos.side_to_move();
+                    for (i, mv) in scratch.moves.iter().enumerate() {
+                        if mv == self.tt_move
+                            || mv == self.excluded
+                            || mv == self.killers[0]
+                            || mv == self.killers[1]
+                            || mv == self.counter
+                        {
+                            scratch.scores[i] = i32::MIN;
+                        } else if mv.is_capture() || mv.is_promotion() {
+                            scratch.scores[i] = UNDERPROMO_SCORE;
+                        } else {
+                            let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
+                            scratch.scores[i] =
+                                history.combined_quiet_score(us, mv, attacker, self.cont);
+                        }
+                    }
+                    self.idx = 0;
+                    self.stage = PickerStage::Quiets;
+                }
+                PickerStage::Quiets => {
+                    if self.idx < scratch.moves.len() {
+                        let (mv, score) =
+                            pick_next(scratch.moves.as_mut_slice(), &mut scratch.scores, self.idx);
+                        self.idx += 1;
+                        if score != i32::MIN {
+                            let quiet_hist = if !mv.is_capture() && !mv.is_promotion() {
+                                Some(score)
+                            } else {
+                                None
+                            };
+                            return Some(PickedMove { mv, quiet_hist });
+                        }
+                    }
+                    self.bad_idx = 0;
+                    self.stage = PickerStage::BadCaptures;
+                }
+                PickerStage::BadCaptures => {
+                    if self.bad_idx < self.bad_len {
+                        let mv = scratch.bad_captures[self.bad_idx];
+                        self.bad_idx += 1;
+                        return Some(PickedMove {
+                            mv,
+                            quiet_hist: None,
+                        });
+                    }
+                    self.stage = PickerStage::Done;
+                    return None;
+                }
+                PickerStage::Done => return None,
+            }
+        }
+    }
+}
 
 /// Scores all moves in `moves` into `scores[..moves.len()]` for main search ordering.
 #[allow(clippy::too_many_arguments)]
@@ -161,5 +433,43 @@ mod tests {
         // Bad capture should rank below all quiet moves.
         let bad_idx = list.iter().position(|m| m == bad_cap).unwrap();
         assert!(scores[bad_idx] < -500_000);
+
+        // Staged MovePicker must yield the exact same priority hierarchy and full legal move set.
+        let mut scratch = PlyScratch::new();
+        let mut picker = MovePicker::new(
+            tt_mv,
+            Move::NONE,
+            hist.killers(1),
+            Move::NONE,
+            [ContKey::NONE; 3],
+        );
+        let mut picked = Vec::new();
+        while let Some(pm) = picker.next(&pos, &hist, &mut scratch) {
+            picked.push(pm.mv);
+        }
+        assert_eq!(picked.len(), list.len());
+        assert_eq!(picked[0], tt_mv);
+        assert_eq!(picked[1], good_cap);
+        assert_eq!(picked[2], killer);
+        assert_eq!(*picked.last().unwrap(), bad_cap);
+        for mv in list.iter() {
+            assert_eq!(picked.iter().filter(|&&m| m == mv).count(), 1);
+        }
+
+        // Excluding tt_move omits only that move.
+        let mut picker_ex = MovePicker::new(
+            tt_mv,
+            tt_mv,
+            hist.killers(1),
+            Move::NONE,
+            [ContKey::NONE; 3],
+        );
+        let mut picked_ex = Vec::new();
+        while let Some(pm) = picker_ex.next(&pos, &hist, &mut scratch) {
+            picked_ex.push(pm.mv);
+        }
+        assert_eq!(picked_ex.len(), list.len() - 1);
+        assert!(!picked_ex.contains(&tt_mv));
+        assert_eq!(picked_ex[0], good_cap);
     }
 }
