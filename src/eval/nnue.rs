@@ -20,6 +20,7 @@ use std::path::Path;
 
 use crate::ChessError;
 use crate::board::Position;
+use crate::board::bitboard::Bitboard;
 use crate::board::moves::Move;
 use crate::board::types::{Color, Piece, Square};
 use crate::eval::Evaluator;
@@ -777,6 +778,112 @@ impl Accumulator {
     }
 }
 
+/// Single cached `(perspective, mirror, king_bucket)` accumulator state for Finny Table refreshes.
+#[repr(align(64))]
+#[derive(Clone)]
+struct FinnyEntry {
+    acc: [i16; HIDDEN_SIZE],
+    pieces: [Bitboard; 6],
+    colors: [Bitboard; 2],
+}
+
+/// Per-searcher Finny Table (`[perspective][mirror][king_bucket]` = 32 cached accumulators).
+///
+/// On king-bucket or horizontal-mirror transitions, computes only the symmetric-difference
+/// pieces against the last cached position in that bucket instead of rebuilding all 20–32 pieces
+/// from `ft_bias`. Bit-for-bit identical to [`Accumulator::refresh_side`].
+pub struct FinnyTable {
+    entries: Box<[[[FinnyEntry; KING_BUCKETS]; 2]; 2]>,
+}
+
+impl FinnyTable {
+    /// Initializes all 32 bucket entries to an empty board with `net.ft_bias`.
+    #[must_use]
+    pub fn new(net: &NnueNetwork) -> Self {
+        let empty = FinnyEntry {
+            acc: net.ft_bias,
+            pieces: [Bitboard::EMPTY; 6],
+            colors: [Bitboard::EMPTY; 2],
+        };
+        Self {
+            entries: Box::new(std::array::from_fn(|_| {
+                std::array::from_fn(|_| std::array::from_fn(|_| empty.clone()))
+            })),
+        }
+    }
+
+    /// Refreshes `dst` for `perspective` at `pos` via differential update against the cached
+    /// `(perspective, mirror, king_bucket)` accumulator, updating the cache entry in place.
+    #[inline]
+    pub fn refresh_side(
+        &mut self,
+        dst: &mut [i16; HIDDEN_SIZE],
+        pos: &Position,
+        perspective: Color,
+        net: &NnueNetwork,
+    ) {
+        let (bucket, mirror) = king_bucket_and_mirror(perspective, pos.king_square(perspective));
+        let entry = &mut self.entries[perspective.index()][usize::from(mirror)][bucket];
+
+        let mut adds = [0u16; 32];
+        let mut n_add = 0usize;
+        let mut subs = [0u16; 32];
+        let mut n_sub = 0usize;
+
+        for color in Color::ALL {
+            let old_c = entry.colors[color.index()];
+            for piece in Piece::ALL {
+                let new_bb = pos.piece_bb(color, piece);
+                let old_bb = entry.pieces[piece.index()] & old_c;
+                for sq in new_bb & !old_bb {
+                    adds[n_add] =
+                        perspective_feature(perspective, bucket, mirror, color, piece, sq) as u16;
+                    n_add += 1;
+                }
+                for sq in old_bb & !new_bb {
+                    subs[n_sub] =
+                        perspective_feature(perspective, bucket, mirror, color, piece, sq) as u16;
+                    n_sub += 1;
+                }
+            }
+        }
+
+        let acc = &mut entry.acc;
+        let mut a = 0usize;
+        let mut s = 0usize;
+        while a < n_add && s < n_sub {
+            let add_row = &net.ft_weights[usize::from(adds[a])];
+            let sub_row = &net.ft_weights[usize::from(subs[s])];
+            for i in 0..HIDDEN_SIZE {
+                acc[i] = acc[i].wrapping_sub(sub_row[i]).wrapping_add(add_row[i]);
+            }
+            a += 1;
+            s += 1;
+        }
+        while a < n_add {
+            let add_row = &net.ft_weights[usize::from(adds[a])];
+            for i in 0..HIDDEN_SIZE {
+                acc[i] = acc[i].wrapping_add(add_row[i]);
+            }
+            a += 1;
+        }
+        while s < n_sub {
+            let sub_row = &net.ft_weights[usize::from(subs[s])];
+            for i in 0..HIDDEN_SIZE {
+                acc[i] = acc[i].wrapping_sub(sub_row[i]);
+            }
+            s += 1;
+        }
+
+        entry.colors = [pos.color_bb(Color::White), pos.color_bb(Color::Black)];
+        for piece in Piece::ALL {
+            entry.pieces[piece.index()] =
+                pos.piece_bb(Color::White, piece) | pos.piece_bb(Color::Black, piece);
+        }
+        *dst = *acc;
+    }
+}
+
 /// `Evaluator` wrapper around an `NnueNetwork`.
 #[derive(Debug, Clone, Default)]
 pub struct NnueEvaluator {
@@ -954,5 +1061,28 @@ mod tests {
         let decayed_cp = trained.evaluate(&q_up_late);
         assert!(decayed_cp > 0 && decayed_cp < q_up_cp);
         let _ = trained.network();
+    }
+
+    #[test]
+    fn finny_table_matches_full_refresh_across_buckets_and_captures() {
+        let net = NnueNetwork::default();
+        let mut finny = FinnyTable::new(&net);
+        let fens = [
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R4RK1 b kq - 1 1",
+            "4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1",
+            "4k3/8/8/8/8/8/3Q4/3K4 b - - 1 1",
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        ];
+        for fen in fens {
+            let pos = Position::from_fen(fen).unwrap();
+            let expected = Accumulator::refresh(&pos, &net);
+            let mut w = [0i16; HIDDEN_SIZE];
+            let mut b = [0i16; HIDDEN_SIZE];
+            finny.refresh_side(&mut w, &pos, Color::White, &net);
+            finny.refresh_side(&mut b, &pos, Color::Black, &net);
+            assert_eq!(w, expected.white, "white Finny mismatch on {fen}");
+            assert_eq!(b, expected.black, "black Finny mismatch on {fen}");
+        }
     }
 }

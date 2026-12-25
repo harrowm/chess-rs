@@ -16,7 +16,7 @@ use crate::board::Position;
 use crate::board::moves::{MAX_MOVES, Move, MoveList};
 use crate::board::types::Piece;
 use crate::eval::Evaluator;
-use crate::eval::nnue::{Accumulator, NnueMoveDelta};
+use crate::eval::nnue::{Accumulator, FinnyTable, NnueMoveDelta};
 use crate::search::history::{ContKey, HistoryTables, history_bonus};
 use crate::search::ordering::{MovePicker, PlyScratch, pick_next, score_qsearch_moves};
 use crate::search::params::{
@@ -242,8 +242,9 @@ pub struct Searcher<'a, E: Evaluator> {
     se_counts: [u8; MAX_PLY],
     nnue_stack: Vec<Accumulator>,
     nnue_deltas: [NnueMoveDelta; MAX_PLY],
-    nnue_white_valid: [bool; MAX_PLY],
-    nnue_black_valid: [bool; MAX_PLY],
+    nnue_white_state: [u8; MAX_PLY],
+    nnue_black_state: [u8; MAX_PLY],
+    finny: Option<FinnyTable>,
     root_nodes: Box<[u64; 4096]>,
     // Intentionally boxed so `pop()`/`push()` moves an 8-byte pointer instead of 3.5 KB.
     #[allow(clippy::vec_box)]
@@ -294,10 +295,13 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         heuristics: HistoryTables,
         heuristics_dirty: bool,
     ) -> Self {
-        let nnue_stack = if eval.as_nnue().is_some() {
-            vec![Accumulator::zeroed(); MAX_PLY]
+        let (nnue_stack, finny) = if let Some(net) = eval.as_nnue() {
+            (
+                vec![Accumulator::zeroed(); MAX_PLY],
+                Some(FinnyTable::new(net)),
+            )
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         Self {
             eval,
@@ -322,8 +326,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             se_counts: [0; MAX_PLY],
             nnue_stack,
             nnue_deltas: [NnueMoveDelta::NULL; MAX_PLY],
-            nnue_white_valid: [false; MAX_PLY],
-            nnue_black_valid: [false; MAX_PLY],
+            nnue_white_state: [0; MAX_PLY],
+            nnue_black_state: [0; MAX_PLY],
+            finny,
             root_nodes: Box::new([0; 4096]),
             scratch_pool: (0..MAX_PLY + 32)
                 .map(|_| Box::new(PlyScratch::new()))
@@ -395,9 +400,24 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         }
         self.heuristics_dirty = true;
         if let Some(net) = self.eval.as_nnue() {
-            self.nnue_stack[0] = Accumulator::refresh(pos, net);
-            self.nnue_white_valid[0] = true;
-            self.nnue_black_valid[0] = true;
+            if let Some(finny) = self.finny.as_mut() {
+                finny.refresh_side(
+                    &mut self.nnue_stack[0].white,
+                    pos,
+                    crate::board::types::Color::White,
+                    net,
+                );
+                finny.refresh_side(
+                    &mut self.nnue_stack[0].black,
+                    pos,
+                    crate::board::types::Color::Black,
+                    net,
+                );
+            } else {
+                self.nnue_stack[0] = Accumulator::refresh(pos, net);
+            }
+            self.nnue_white_state[0] = 1;
+            self.nnue_black_state[0] = 1;
         }
         if self.config.use_tt && !self.is_helper {
             self.tt.new_search();
@@ -602,38 +622,62 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
     #[inline]
     fn eval_pos(&mut self, pos: &Position, ply: usize) -> i32 {
         if let Some(net) = self.eval.as_nnue() {
-            // Per-perspective lazy accumulator materialization: walk back to the nearest valid
-            // ancestor and apply only the deferred deltas needed for this evaluation.
-            if !self.nnue_white_valid[ply] {
-                let mut k = ply - 1;
-                while !self.nnue_white_valid[k] {
+            // Per-perspective lazy accumulator materialization with deferred Finny Table
+            // king-bucket refreshes (state: 0 = needs delta, 1 = valid, 2 = needs refresh).
+            if self.nnue_white_state[ply] != 1 {
+                let mut k = ply;
+                while self.nnue_white_state[k] == 0 {
                     k -= 1;
                 }
-                for p in k..ply {
-                    let (left, right) = self.nnue_stack.split_at_mut(p + 1);
-                    Accumulator::apply_side_delta(
-                        &mut right[0].white,
-                        &left[p].white,
-                        self.nnue_deltas[p + 1].white,
-                        net,
-                    );
-                    self.nnue_white_valid[p + 1] = true;
+                if self.nnue_white_state[k] == 2 {
+                    if let Some(finny) = self.finny.as_mut() {
+                        finny.refresh_side(
+                            &mut self.nnue_stack[ply].white,
+                            pos,
+                            crate::board::types::Color::White,
+                            net,
+                        );
+                    }
+                    self.nnue_white_state[ply] = 1;
+                } else {
+                    for p in k..ply {
+                        let (left, right) = self.nnue_stack.split_at_mut(p + 1);
+                        Accumulator::apply_side_delta(
+                            &mut right[0].white,
+                            &left[p].white,
+                            self.nnue_deltas[p + 1].white,
+                            net,
+                        );
+                        self.nnue_white_state[p + 1] = 1;
+                    }
                 }
             }
-            if !self.nnue_black_valid[ply] {
-                let mut k = ply - 1;
-                while !self.nnue_black_valid[k] {
+            if self.nnue_black_state[ply] != 1 {
+                let mut k = ply;
+                while self.nnue_black_state[k] == 0 {
                     k -= 1;
                 }
-                for p in k..ply {
-                    let (left, right) = self.nnue_stack.split_at_mut(p + 1);
-                    Accumulator::apply_side_delta(
-                        &mut right[0].black,
-                        &left[p].black,
-                        self.nnue_deltas[p + 1].black,
-                        net,
-                    );
-                    self.nnue_black_valid[p + 1] = true;
+                if self.nnue_black_state[k] == 2 {
+                    if let Some(finny) = self.finny.as_mut() {
+                        finny.refresh_side(
+                            &mut self.nnue_stack[ply].black,
+                            pos,
+                            crate::board::types::Color::Black,
+                            net,
+                        );
+                    }
+                    self.nnue_black_state[ply] = 1;
+                } else {
+                    for p in k..ply {
+                        let (left, right) = self.nnue_stack.split_at_mut(p + 1);
+                        Accumulator::apply_side_delta(
+                            &mut right[0].black,
+                            &left[p].black,
+                            self.nnue_deltas[p + 1].black,
+                            net,
+                        );
+                        self.nnue_black_state[p + 1] = 1;
+                    }
                 }
             }
             let bucket = crate::eval::nnue::output_bucket(pos.occupied().count());
@@ -647,31 +691,11 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
     }
 
     #[inline]
-    fn record_nnue_after_move(&mut self, pos_after: &Position, delta: NnueMoveDelta, ply: usize) {
-        if let Some(net) = self.eval.as_nnue()
-            && ply + 1 < MAX_PLY
-        {
+    fn record_nnue_after_move(&mut self, _pos_after: &Position, delta: NnueMoveDelta, ply: usize) {
+        if self.eval.as_nnue().is_some() && ply + 1 < MAX_PLY {
             self.nnue_deltas[ply + 1] = delta;
-            if delta.refresh_white {
-                self.nnue_stack[ply + 1].refresh_side(
-                    pos_after,
-                    crate::board::types::Color::White,
-                    net,
-                );
-                self.nnue_white_valid[ply + 1] = true;
-            } else {
-                self.nnue_white_valid[ply + 1] = false;
-            }
-            if delta.refresh_black {
-                self.nnue_stack[ply + 1].refresh_side(
-                    pos_after,
-                    crate::board::types::Color::Black,
-                    net,
-                );
-                self.nnue_black_valid[ply + 1] = true;
-            } else {
-                self.nnue_black_valid[ply + 1] = false;
-            }
+            self.nnue_white_state[ply + 1] = if delta.refresh_white { 2 } else { 0 };
+            self.nnue_black_state[ply + 1] = if delta.refresh_black { 2 } else { 0 };
         }
     }
 
@@ -679,8 +703,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
     fn push_nnue_null(&mut self, ply: usize) {
         if self.eval.as_nnue().is_some() && ply + 1 < MAX_PLY {
             self.nnue_deltas[ply + 1] = NnueMoveDelta::NULL;
-            self.nnue_white_valid[ply + 1] = false;
-            self.nnue_black_valid[ply + 1] = false;
+            self.nnue_white_state[ply + 1] = 0;
+            self.nnue_black_state[ply + 1] = 0;
         }
     }
 
