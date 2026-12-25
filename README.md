@@ -12,9 +12,9 @@ BanksiaGUI, Nibbler, or a Lichess bot.
 
 ## Estimated Playing Strength
 
-- **1-CPU CCRL Blitz Calibration (`Threads = 1`, `Hash = 16 MB`, `8+0.08s`, 3,024 disjoint UHO games):**
-  **`~3354 ± 9` CCRL Blitz** *(Stage 8 search/TM: dead even vs `Stash v35.0` (~3356 CCRL Blitz) **`-1.84 ± 9.11 Elo`**: `W: 1025, L: 1041, D: 958 (49.74%)`, `Ptnml [117, 343, 623, 297, 132]`; up `+21 Elo` over `v0.3.0`'s `3333 ± 9` vs `Stash v34.0`)*
-- **4-CPU (`Threads = 4`, Lazy SMP):** **~3475+ CCRL Blitz** *(Stage 7 `v0.3.0` already beat maxed-out Stockfish 19 `UCI_Elo=3190` **`+7 =10 -3 (60.0%)`** with 128 MB hash, no book)*
+- **1-CPU CCRL Blitz Calibration (`Threads = 1`, `Hash = 16 MB`, `8+0.08s`, 2,856 disjoint UHO games):**
+  **`~3440 ± 9.5` CCRL Blitz** *(Stage 9 Gen-6 117M-position Kaggle GPU `bullet` NNUE: beat `Stash v36.0` (~3390 CCRL Blitz) by **`+49.85 ± 9.48 Elo`** (`95% CI [3430, 3449]`): `W: 1189, L: 782, D: 885 (57.13%)`, `Ptnml [65, 220, 583, 363, 197]`, `LOS 100.0%`; **`+101.42 ± 10.26 Elo`** STC SPRT over Stage 8 `3354 ± 9`, up `+107 Elo` over `v0.3.0`)*
+- **4-CPU (`Threads = 4`, Lazy SMP):** **~3560+ CCRL Blitz** *(1-CPU already exceeds `3440`; Lazy SMP adds `+120–160 Elo` on 4 cores)*
 - Adding a Polyglot opening book (`gm2001.bin`) pushes practical game strength higher still. See [docs/benchmarks.md](docs/benchmarks.md) for the full milestone-by-milestone progression.
 
 ## Playing in En Croissant
@@ -54,12 +54,14 @@ BanksiaGUI, Nibbler, or a Lichess bot.
     horizontally-mirrored king buckets × 8 material-count output buckets, `QB = 128`) with
     per-perspective lazy deferred incremental accumulators, portable `i16 -> i32` auto-vectorized
     SCReLU (`smlal` on ARM64 NEON / `vpmaddwd` on x86-64 AVX2, zero `unsafe`), 50-move urgency
-    decay, an embedded Stage 7 self-play-trained network
-    ([nnue_default.cnue](src/eval/nnue_default.cnue), `3.01 MiB` `CNUE` v3, trained on **26.62M**
-    quiet positions across 1,000,000 games on 20 parallel AVX2 runners), runtime loading (`EvalFile`),
-    a pure-Rust multi-threaded **parallel factorized AdamW NNUE trainer** (`chess-rs train-nnue`),
-    and a 20-runner x86-64 AVX2 GitHub Actions training workflow
-    ([.github/workflows/train-nnue.yml](.github/workflows/train-nnue.yml)).
+    decay, an embedded Stage 9 self-play-trained network
+    ([nnue_default.cnue](src/eval/nnue_default.cnue), `3.01 MiB` `CNUE` v3, trained on **117.36M**
+    globally shuffled Stage 7/8 self-play positions generated across GitHub Actions + CircleCI and
+    trained for 60 superbatches with `jw1912/bullet` CUDA on Kaggle GPU), runtime loading
+    (`EvalFile`), a pure-Rust multi-threaded **parallel factorized AdamW NNUE trainer**
+    (`chess-rs train-nnue`), a Kaggle GPU CUDA trainer (`kaggle/bullet/`), and sharded CI datagen
+    workflows ([.github/workflows/train-nnue.yml](.github/workflows/train-nnue.yml),
+    [.circleci/config.yml](.circleci/config.yml)).
   - Selectable **Tapered HCE** (`UseNNUE = false`) with jointly 818-parameter Texel-tuned PST+HCE
     weights, lockless `PawnTable`, pawn structure, passed-pawn dynamics (Tarrasch rook-behind-passer,
     unblocked/connected passers, king proximity), safe mobility, king safety, bishop pair,

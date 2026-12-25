@@ -143,6 +143,7 @@ jobs:
   summarize:
     name: Aggregate pentanomial Elo
     needs: [plan, match]
+    if: always() && needs.plan.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
