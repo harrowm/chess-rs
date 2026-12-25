@@ -519,27 +519,31 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
     }
 
     fn aspiration_search(&mut self, pos: &mut Position, depth: u8, prev_score: i32) -> i32 {
-        let mut delta = 25i32 + ((self.thread_id % 3) as i32) * 10;
+        let mut delta = 14i32 + ((self.thread_id % 3) as i32) * 6;
         let mut alpha = (prev_score - delta).max(-INFINITY);
         let mut beta = (prev_score + delta).min(INFINITY);
+        let mut search_depth = depth;
 
         loop {
-            let score = self.pvs(pos, depth, 0, alpha, beta, Move::NONE, true, false);
+            let score = self.pvs(pos, search_depth, 0, alpha, beta, Move::NONE, true, false);
             if self.aborted {
                 return score;
             }
             if score <= alpha {
-                alpha = (alpha - delta).max(-INFINITY);
                 beta = (alpha + beta) / 2;
+                alpha = (alpha - delta).max(-INFINITY);
+                search_depth = depth;
             } else if score >= beta {
                 beta = (beta + delta).min(INFINITY);
+                search_depth = search_depth.saturating_sub(1).max(1);
             } else {
                 return score;
             }
-            delta *= 2;
+            delta += delta / 2;
             if delta > 800 {
                 alpha = -INFINITY;
                 beta = INFINITY;
+                search_depth = depth;
             }
         }
     }
