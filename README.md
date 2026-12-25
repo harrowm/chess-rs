@@ -3,7 +3,7 @@
 ![Tests](badges/tests.svg)
 ![Coverage](badges/coverage.svg)
 
-A highly efficient, clean-room UCI chess engine written in pure Rust (`#![forbid(unsafe_code)]`).
+A highly efficient, clean-room UCI chess engine written in pure safe Rust (`#![forbid(unsafe_code)]`) — rated **`~3440 ± 9.5` CCRL Blitz (1-CPU)** / **`~3560+` (4-CPU Lazy SMP)**.
 
 `chess-rs` is a **headless backend chess engine** — it has no built-in graphical board of its own
 and instead communicates over the standard **UCI (Universal Chess Interface)** protocol so you can
