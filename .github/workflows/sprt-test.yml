@@ -116,7 +116,8 @@ jobs:
           (cd new && cargo build --release)
           cp new/target/release/chess-rs bin/chess-rs-new
           git clone --depth 1 https://github.com/Disservin/fastchess.git tools/fastchess
-          make -C tools/fastchess -j"$(nproc)"
+          # Override -march=native so the built binary runs across heterogeneous GitHub Actions CPUs.
+          make -C tools/fastchess/app -j"$(nproc)" NATIVE=-march=x86-64 BINARY_PATH=../
           cp tools/fastchess/fastchess bin/fastchess
           chmod +x bin/chess-rs-base bin/chess-rs-new bin/fastchess
           ./bin/chess-rs-base bench 11
@@ -179,6 +180,7 @@ jobs:
   summarize:
     name: Aggregate pentanomial SPRT
     needs: [build, match]
+    if: always() && needs.build.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

@@ -147,12 +147,13 @@ fn wrap_as_cnue_v3(raw_quantised_path: &PathBuf, out_cnue: &PathBuf, hl_size: us
         + hl_size
         + NUM_OUTPUT_BUCKETS * (2 * hl_size + 1))
         * 2;
-    assert_eq!(
-        raw.len(),
-        expected_body,
-        "quantised body byte length mismatch (got {}, expected {expected_body})",
+    let padded_body = expected_body.next_multiple_of(64);
+    assert!(
+        raw.len() == expected_body || raw.len() == padded_body,
+        "quantised body byte length mismatch (got {}, expected {expected_body} or 64B-padded {padded_body})",
         raw.len()
     );
+    let body = &raw[..expected_body];
 
     if let Some(parent) = out_cnue.parent()
         && !parent.as_os_str().is_empty()
@@ -168,12 +169,12 @@ fn wrap_as_cnue_v3(raw_quantised_path: &PathBuf, out_cnue: &PathBuf, hl_size: us
         .unwrap();
     fout.write_all(&(NUM_INPUT_BUCKETS as u16).to_le_bytes())
         .unwrap();
-    fout.write_all(&raw).unwrap();
+    fout.write_all(body).unwrap();
 
     println!(
         "Exported CNUE v3 network: {} ({} bytes, KB={NUM_INPUT_BUCKETS}, HL={hl_size}, OB={NUM_OUTPUT_BUCKETS})",
         out_cnue.display(),
-        12 + raw.len()
+        12 + body.len()
     );
 }
 
