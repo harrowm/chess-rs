@@ -3,7 +3,7 @@
 ![Tests](badges/tests.svg)
 ![Coverage](badges/coverage.svg)
 
-A highly efficient, clean-room UCI chess engine written in pure safe Rust (`#![forbid(unsafe_code)]`) — rated **`~3440 ± 9.5` CCRL Blitz (1-CPU)** / **`~3560+` (4-CPU Lazy SMP)**.
+A highly efficient, clean-room UCI chess engine written in pure safe Rust (`#![forbid(unsafe_code)]`) — rated **`~3491 ± 10` CCRL Blitz (1-CPU)** / **`~3610+` (4-CPU Lazy SMP)**.
 
 `chess-rs` is a **headless backend chess engine** — it has no built-in graphical board of its own
 and instead communicates over the standard **UCI (Universal Chess Interface)** protocol so you can
@@ -13,8 +13,8 @@ BanksiaGUI, Nibbler, or a Lichess bot.
 ## Estimated Playing Strength
 
 - **1-CPU CCRL Blitz Calibration (`Threads = 1`, `Hash = 16 MB`, `8+0.08s`, 2,856 disjoint UHO games):**
-  **`~3440 ± 9.5` CCRL Blitz** *(Stage 9 Gen-6 117M-position Kaggle GPU `bullet` NNUE: beat `Stash v36.0` (~3390 CCRL Blitz) by **`+49.85 ± 9.48 Elo`** (`95% CI [3430, 3449]`): `W: 1189, L: 782, D: 885 (57.13%)`, `Ptnml [65, 220, 583, 363, 197]`, `LOS 100.0%`; **`+101.42 ± 10.26 Elo`** STC SPRT over Stage 8 `3354 ± 9`, up `+107 Elo` over `v0.3.0`)*
-- **4-CPU (`Threads = 4`, Lazy SMP):** **~3560+ CCRL Blitz** *(1-CPU already exceeds `3440`; Lazy SMP adds `+120–160 Elo` on 4 cores)*
+  **`~3491 ± 10` CCRL Blitz** *(Stage 10A Gen-6 `wdl=0.08, sb=80` 117M-position Kaggle GPU `bullet` NNUE: beat `Stash v36.0` (~3390 CCRL Blitz) by **`+100.79 ± 9.53 Elo`** (`95% CI [3481, 3500]`): `W: 1367, L: 561, D: 928 (64.11%)`, `Ptnml [26, 155, 501, 479, 267]`, `LOS 100.0%`; **`+56.50 ± 9.80 Elo`** STC SPRT over `v0.4.0` `3440 ± 9.5`, up **`+158 Elo`** over `v0.3.0`)*
+- **4-CPU (`Threads = 4`, Lazy SMP):** **~3610+ CCRL Blitz** *(1-CPU already reaches `3491 ± 10`; Lazy SMP adds `+120–160 Elo` on 4 cores)*
 - Adding a Polyglot opening book (`gm2001.bin`) pushes practical game strength higher still. See [docs/benchmarks.md](docs/benchmarks.md) for the full milestone-by-milestone progression.
 
 ## Playing in En Croissant
