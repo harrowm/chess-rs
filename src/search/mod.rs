@@ -434,7 +434,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             {
                 self.aspiration_search(pos, depth, best_score)
             } else {
-                self.pvs(pos, depth, 0, -INFINITY, INFINITY, Move::NONE, true)
+                self.pvs(pos, depth, 0, -INFINITY, INFINITY, Move::NONE, true, false)
             };
 
             if self.aborted && depth > 1 {
@@ -511,7 +511,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         let mut beta = (prev_score + delta).min(INFINITY);
 
         loop {
-            let score = self.pvs(pos, depth, 0, alpha, beta, Move::NONE, true);
+            let score = self.pvs(pos, depth, 0, alpha, beta, Move::NONE, true, false);
             if self.aborted {
                 return score;
             }
@@ -677,6 +677,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         mut beta: i32,
         prev_move: Move,
         allow_null: bool,
+        cut_node: bool,
     ) -> i32 {
         self.pv.clear_ply(ply);
 
@@ -843,6 +844,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     -beta + 1,
                     Move::NONE,
                     false,
+                    !cut_node,
                 );
                 pos.unmake_null_move(undo);
 
@@ -887,8 +889,16 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         self.cont_keys[ply] = ContKey::new(us_pc, moved_piece, mv.to());
                         let mut pc_score = -self.quiescence(pos, ply + 1, -pc_beta, -pc_beta + 1);
                         if pc_score >= pc_beta && !self.aborted {
-                            pc_score =
-                                -self.pvs(pos, pc_depth, ply + 1, -pc_beta, -pc_beta + 1, mv, true);
+                            pc_score = -self.pvs(
+                                pos,
+                                pc_depth,
+                                ply + 1,
+                                -pc_beta,
+                                -pc_beta + 1,
+                                mv,
+                                true,
+                                !cut_node,
+                            );
                         }
                         pos.unmake_move(mv, undo);
 
@@ -1074,6 +1084,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     singular_beta,
                     prev_move,
                     false,
+                    cut_node,
                 );
                 self.excluded_moves[ply] = Move::NONE;
                 self.history_hashes.push(hash);
@@ -1116,7 +1127,16 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             let nodes_before = self.nodes;
 
             let score = if !self.config.use_pvs || i == 0 {
-                -self.pvs(pos, new_depth, ply + 1, -beta, -alpha, mv, true)
+                -self.pvs(
+                    pos,
+                    new_depth,
+                    ply + 1,
+                    -beta,
+                    -alpha,
+                    mv,
+                    true,
+                    if is_pv && i == 0 { false } else { !cut_node },
+                )
             } else {
                 // 8. Late Move Reductions (LMR).
                 let mut reduction = 0i32;
@@ -1134,6 +1154,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     } else if !improving {
                         reduction += 1;
                     }
+                    if cut_node {
+                        reduction += 1;
+                    }
                     if is_killer_or_counter {
                         reduction -= 1;
                     }
@@ -1142,12 +1165,30 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 }
 
                 let reduced_depth = new_depth - reduction as u8;
-                let mut s = -self.pvs(pos, reduced_depth, ply + 1, -alpha - 1, -alpha, mv, true);
+                let mut s = -self.pvs(
+                    pos,
+                    reduced_depth,
+                    ply + 1,
+                    -alpha - 1,
+                    -alpha,
+                    mv,
+                    true,
+                    true,
+                );
                 if s > alpha && reduction > 0 && !self.aborted {
-                    s = -self.pvs(pos, new_depth, ply + 1, -alpha - 1, -alpha, mv, true);
+                    s = -self.pvs(
+                        pos,
+                        new_depth,
+                        ply + 1,
+                        -alpha - 1,
+                        -alpha,
+                        mv,
+                        true,
+                        !cut_node,
+                    );
                 }
                 if s > alpha && s < beta && !self.aborted {
-                    s = -self.pvs(pos, new_depth, ply + 1, -beta, -alpha, mv, true);
+                    s = -self.pvs(pos, new_depth, ply + 1, -beta, -alpha, mv, true, false);
                 }
                 s
             };
@@ -1570,6 +1611,7 @@ mod tests {
             -INFINITY,
             INFINITY,
             Move::NONE,
+            false,
             false,
         );
         let _ = searcher.quiescence(&mut pos, MAX_PLY - 1, -INFINITY, INFINITY);
