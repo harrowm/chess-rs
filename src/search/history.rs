@@ -372,13 +372,18 @@ fn apply_gravity(entry: &mut i16, bonus: i32) {
     *entry = next.clamp(-MAX_HISTORY, MAX_HISTORY) as i16;
 }
 
-/// Standard depth-based history bonus (`min(depth * depth * 16, 2000)`).
+/// Linear depth-based history bonus (`(300 * depth - 250).clamp(50, 2400)`).
 #[inline]
 #[must_use]
 pub const fn history_bonus(depth: u8) -> i32 {
-    let d = depth as i32;
-    let raw = d * d * 16;
-    if raw > 2000 { 2000 } else { raw }
+    let raw = (depth as i32) * 300 - 250;
+    if raw < 50 {
+        50
+    } else if raw > 2400 {
+        2400
+    } else {
+        raw
+    }
 }
 
 #[cfg(test)]

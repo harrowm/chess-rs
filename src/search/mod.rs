@@ -1210,7 +1210,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     alpha = score;
                     self.pv.update(ply, mv);
                     if alpha >= beta {
-                        let bonus = history_bonus(depth);
+                        let bonus_depth = depth + u8::from(!in_check && static_eval <= orig_alpha);
+                        let bonus = history_bonus(bonus_depth);
                         if is_quiet {
                             self.heuristics.record_killer(ply, mv);
                             self.heuristics.record_countermove(prev_move, mv);
