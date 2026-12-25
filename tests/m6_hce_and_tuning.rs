@@ -111,12 +111,14 @@ fn hce_rewards_positional_chess_features() {
 
 #[test]
 fn hce_outperforms_pesto_in_equal_node_match() {
+    // Use fixed M3 search (TT + PVS + QSearch) to isolate HCE vs PeSTO evaluation strength
+    // without noise from NNUE-tuned selectivity changes.
     let hce = HceEvaluator::default();
     let score = run_match(
         &hce,
-        SearchConfig::default(),
+        SearchConfig::m3_baseline(),
         &PestoEvaluator,
-        SearchConfig::default(),
+        SearchConfig::m3_baseline(),
         10,
         SearchLimits {
             max_nodes: Some(15_000),
