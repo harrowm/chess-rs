@@ -14,7 +14,7 @@ if [ -f "$dest" ]; then
 fi
 
 echo "Downloading UHO_Lichess_4852_v1.epd.zip into testdata/ ..."
-curl -fsSL "$url" -o "$zip_dest"
+curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "$url" -o "$zip_dest"
 unzip -oq "$zip_dest" -d testdata
 rm -f "$zip_dest"
 echo "Done: $dest ($(wc -l < "$dest") positions)."
