@@ -30,8 +30,8 @@ pub const SEE_QUIET_MARGIN_SQ: i32 = 20;
 pub const LMP_MAX_DEPTH: u8 = 5;
 
 /// Singular extension minimum depth and beta margin per depth ply.
-pub const SINGULAR_MIN_DEPTH: u8 = 8;
-pub const SINGULAR_MARGIN_PER_DEPTH: i32 = 3;
+pub const SINGULAR_MIN_DEPTH: u8 = 6;
+pub const SINGULAR_MARGIN_PER_DEPTH: i32 = 2;
 
 /// ProbCut minimum depth and beta margin (centipawns).
 pub const PROBCUT_MIN_DEPTH: u8 = 5;

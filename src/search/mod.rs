@@ -1288,7 +1288,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         // Multi-Cut: at least one alternative move already beats beta.
                         self.history_hashes.pop();
                         break 'moves Some(singular_beta);
-                    } else if tt_score >= beta {
+                    } else if tt_score >= beta || cut_node {
+                        extension = -2;
+                    } else if tt_score <= alpha {
                         extension = -1;
                     }
                 }
