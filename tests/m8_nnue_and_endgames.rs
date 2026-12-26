@@ -210,10 +210,10 @@ fn syzygy_wdl_and_dtz_probing_with_real_tables() {
         assert!(!search_res.best_move.is_none());
         assert!(search_res.score > 10_000);
 
-        // Also cover in-search WDL Draw and Loss probes (4-piece positions simplifying to KPvK/KQvK).
+        // Also cover in-search WDL Win and Draw probes (Black king captures knight -> KPvK with White to move).
         eng.threads = 1;
-        let drawn_simplify = Position::from_fen("7k/8/5K2/6Pp/8/8/8/8 w - - 0 1").unwrap();
-        eng.set_position(drawn_simplify, &[]).unwrap();
+        let win_simplify = Position::from_fen("4k3/3N4/3K4/4P3/8/8/8/8 b - - 0 1").unwrap();
+        eng.set_position(win_simplify, &[]).unwrap();
         let _ = eng.search(
             SearchLimits {
                 max_depth: Some(3),
@@ -221,8 +221,8 @@ fn syzygy_wdl_and_dtz_probing_with_real_tables() {
             },
             |_| {},
         );
-        let lost_simplify = Position::from_fen("4k3/8/3K4/8/8/8/4p3/4Q3 b - - 0 1").unwrap();
-        eng.set_position(lost_simplify, &[]).unwrap();
+        let draw_simplify = Position::from_fen("7k/6N1/8/8/8/7P/6K1/8 b - - 0 1").unwrap();
+        eng.set_position(draw_simplify, &[]).unwrap();
         let _ = eng.search(
             SearchLimits {
                 max_depth: Some(3),

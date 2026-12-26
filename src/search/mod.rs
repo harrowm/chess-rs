@@ -487,20 +487,19 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         }
         self.heuristics_dirty = true;
         if let Some(net) = self.eval.as_nnue() {
-            if let Some(finny) = self.finny.as_mut() {
-                finny.refresh_side(
-                    &mut self.nnue_stack[0].white,
-                    pos,
-                    crate::board::types::Color::White,
-                    net,
-                );
-                finny.refresh_side(
-                    &mut self.nnue_stack[0].black,
-                    pos,
-                    crate::board::types::Color::Black,
-                    net,
-                );
-            }
+            let finny = self.finny.as_mut().expect("finny initialized for NNUE");
+            finny.refresh_side(
+                &mut self.nnue_stack[0].white,
+                pos,
+                crate::board::types::Color::White,
+                net,
+            );
+            finny.refresh_side(
+                &mut self.nnue_stack[0].black,
+                pos,
+                crate::board::types::Color::Black,
+                net,
+            );
             self.nnue_white_state[0] = 1;
             self.nnue_black_state[0] = 1;
         }
@@ -594,11 +593,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 && let Some(soft) = self.limits.soft_time_ms
             {
                 let best_idx = (best_move.from().index() << 6) | best_move.to().index();
-                let best_node_frac = if self.nodes > 0 {
-                    Some((self.root_nodes[best_idx] as f64 / self.nodes as f64).clamp(0.0, 1.0))
-                } else {
-                    None
-                };
+                let best_node_frac = Some(
+                    (self.root_nodes[best_idx] as f64 / self.nodes.max(1) as f64).clamp(0.0, 1.0),
+                );
                 let eff_soft = adjusted_soft_limit(
                     soft,
                     self.limits.hard_time_ms,
@@ -742,14 +739,13 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     k -= 1;
                 }
                 if self.nnue_white_state[k] == 2 {
-                    if let Some(finny) = self.finny.as_mut() {
-                        finny.refresh_side(
-                            &mut self.nnue_stack[ply].white,
-                            pos,
-                            crate::board::types::Color::White,
-                            net,
-                        );
-                    }
+                    let finny = self.finny.as_mut().expect("finny initialized for NNUE");
+                    finny.refresh_side(
+                        &mut self.nnue_stack[ply].white,
+                        pos,
+                        crate::board::types::Color::White,
+                        net,
+                    );
                     self.nnue_white_state[ply] = 1;
                 } else {
                     for p in k..ply {
@@ -770,14 +766,13 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     k -= 1;
                 }
                 if self.nnue_black_state[k] == 2 {
-                    if let Some(finny) = self.finny.as_mut() {
-                        finny.refresh_side(
-                            &mut self.nnue_stack[ply].black,
-                            pos,
-                            crate::board::types::Color::Black,
-                            net,
-                        );
-                    }
+                    let finny = self.finny.as_mut().expect("finny initialized for NNUE");
+                    finny.refresh_side(
+                        &mut self.nnue_stack[ply].black,
+                        pos,
+                        crate::board::types::Color::Black,
+                        net,
+                    );
                     self.nnue_black_state[ply] = 1;
                 } else {
                     for p in k..ply {
