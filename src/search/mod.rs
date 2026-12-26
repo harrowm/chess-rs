@@ -1378,8 +1378,11 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         }
 
         let mut best_score = -INFINITY;
+        let mut best_move = Move::NONE;
+        let mut raw_sp_eval = None;
         let stand_pat = if !in_check {
             let raw_sp = tt_eval.unwrap_or_else(|| self.eval_pos(pos, ply));
+            raw_sp_eval = Some(raw_sp);
             let q_prev1 = if ply >= 1 {
                 self.cont_keys[ply - 1]
             } else {
@@ -1464,6 +1467,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     best_score = score;
                     if score > alpha {
                         alpha = score;
+                        best_move = mv;
                         if alpha >= beta {
                             break;
                         }
@@ -1473,6 +1477,15 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             best_score
         };
         self.scratch_pool.push(scratch);
+        if self.config.use_tt && !self.aborted && q_result.abs() < MATE_BOUND {
+            let bound = if q_result >= beta {
+                Bound::Lower
+            } else {
+                Bound::Upper
+            };
+            self.tt
+                .store(hash, ply, best_move, q_result, raw_sp_eval, 0, bound);
+        }
         q_result
     }
 }

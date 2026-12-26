@@ -189,6 +189,9 @@ impl TranspositionTable {
         if existing_data != 0 {
             let existing_key = slot.key_xor_data.load(Ordering::Relaxed) ^ existing_data;
             let (old_mv, _, _, old_depth, _, old_age) = unpack(existing_data);
+            if depth == 0 && old_age == curr_age && old_depth >= 1 {
+                return;
+            }
             if existing_key == hash {
                 // Preserve an existing move if this upper-bound store has no best move.
                 if mv_to_store.is_none() {
