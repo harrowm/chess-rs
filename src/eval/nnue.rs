@@ -1,4 +1,4 @@
-//! Quantized perspective `(8x768 -> 256)x2 -> 8` SCReLU NNUE evaluator with mirrored king buckets,
+//! Quantized perspective `(8x768 -> 512)x2 -> 8` SCReLU NNUE evaluator with mirrored king buckets,
 //! material-phase output buckets, and per-perspective lazy incremental accumulators.
 //!
 //! Architecture:
@@ -7,7 +7,7 @@
 //!   `e..=h`, all piece files for that perspective are mirrored horizontally (`sq ^ 7`) so
 //!   kingside and queenside structures share weights cleanly.
 //! - Perspective hidden layer: two 64-byte-aligned `i16` accumulators (`white` and `black`) of
-//!   width `HL = 256`, auto-vectorizing cleanly to ARM64 NEON (`smlal`) and x86-64 AVX2
+//!   width `HL = 512`, auto-vectorizing cleanly to ARM64 NEON (`smlal`) and x86-64 AVX2
 //!   (`vpmaddwd`) under `#![forbid(unsafe_code)]`.
 //! - Activation: Squared Clipped ReLU (`SCReLU(x) = clamp(x, 0, QA)^2`), evaluated in 256-wide
 //!   `i16 -> i32` chunks summed into `i64` so overflow is mathematically impossible for `|w| <= 127`.
@@ -44,7 +44,7 @@ pub const KING_BUCKETS: usize = 8;
 pub const INPUT_FEATURES: usize = KING_BUCKETS * BASE_FEATURES;
 
 /// Hidden layer width per perspective (multiple of 256 for overflow-free chunked NEON/AVX2 SCReLU).
-pub const HIDDEN_SIZE: usize = 256;
+pub const HIDDEN_SIZE: usize = 512;
 
 /// Number of material-count output buckets (`0` = deep endgame 2..=5 pieces .. `7` = opening 30..=32).
 pub const OUTPUT_BUCKETS: usize = 8;
@@ -139,7 +139,7 @@ pub const fn feature_indices_for_kings(
     )
 }
 
-/// Embedded self-play-trained default `(8x768 -> 256)x2 -> 8` SCReLU network (`CNUE` v3).
+/// Embedded self-play-trained default `(8x768 -> 512)x2 -> 8` SCReLU network (`CNUE` v3).
 const DEFAULT_CNUE_BYTES: &[u8] = include_bytes!("nnue_default.cnue");
 
 /// Smooth 50-move urgency decay applied once `halfmove_clock > 20` (matching HCE),
@@ -155,7 +155,7 @@ pub(crate) fn apply_fifty_move_decay(score: i32, halfmove_clock: u16) -> i32 {
     }
 }
 
-/// Quantized NNUE weights (`(8x768 -> 256)x2 -> 8`), 64-byte aligned for SIMD loads.
+/// Quantized NNUE weights (`(8x768 -> 512)x2 -> 8`), 64-byte aligned for SIMD loads.
 #[repr(align(64))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NnueNetwork {
