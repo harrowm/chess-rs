@@ -319,6 +319,7 @@ pub struct Searcher<'a, E: Evaluator> {
     cont_keys: [ContKey; MAX_PLY],
     excluded_moves: [Move; MAX_PLY],
     se_counts: [u8; MAX_PLY],
+    min_nmp_ply: usize,
     nnue_stack: Vec<Accumulator>,
     nnue_deltas: [NnueMoveDelta; MAX_PLY],
     nnue_white_state: [u8; MAX_PLY],
@@ -405,6 +406,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             cont_keys: [ContKey::NONE; MAX_PLY],
             excluded_moves: [Move::NONE; MAX_PLY],
             se_counts: [0; MAX_PLY],
+            min_nmp_ply: 0,
             nnue_stack,
             nnue_deltas: [NnueMoveDelta::NULL; MAX_PLY],
             nnue_white_state: [0; MAX_PLY],
@@ -479,6 +481,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
     {
         self.nodes = 0;
         self.aborted = false;
+        self.min_nmp_ply = 0;
         self.start_time = Instant::now();
         self.limits = limits;
         self.root_nodes.fill(0);
@@ -1008,15 +1011,16 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 }
             }
 
-            // 3. Null Move Pruning (guarded against zugzwang by requiring non-pawn material).
+            // 3. Null Move Pruning with deep verification search (guarded against zugzwang).
             if self.config.use_nmp
                 && allow_null
+                && ply >= self.min_nmp_ply
                 && excluded.is_none()
                 && depth >= NMP_MIN_DEPTH
                 && static_eval >= beta
                 && pos.has_non_pawn_material(us)
             {
-                let r = 3 + (depth / 4) + ((static_eval - beta) / 200).clamp(0, 2) as u8;
+                let r = 3 + (depth / 4) + ((static_eval - beta) / 180).clamp(0, 3) as u8;
                 let null_depth = depth.saturating_sub(1 + r);
                 self.cont_keys[ply] = ContKey::NONE;
                 self.push_nnue_null(ply);
@@ -1037,7 +1041,20 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     return 0;
                 }
                 if null_score >= beta && null_score < MATE_BOUND {
-                    return beta;
+                    if depth < 12 || self.min_nmp_ply > 0 {
+                        return beta;
+                    }
+                    let ver_depth = depth.saturating_sub(r);
+                    self.min_nmp_ply = ply + (usize::from(ver_depth) * 3) / 4;
+                    let ver_score =
+                        self.pvs(pos, ver_depth, ply, beta - 1, beta, prev_move, false, false);
+                    self.min_nmp_ply = 0;
+                    if self.aborted {
+                        return 0;
+                    }
+                    if ver_score >= beta {
+                        return beta;
+                    }
                 }
             }
 
@@ -1858,6 +1875,19 @@ mod tests {
         assert!(!ps.is_pondering());
         assert!(!res.best_move.is_none());
         assert!(ps.effective_elapsed_ms(Instant::now()) <= 100);
+
+        // Exercise deep NMP verification search (depth >= 12) on a fast rook endgame.
+        let mut eg = Position::from_fen("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1").unwrap();
+        let mut s_eg = Searcher::new(&PestoEvaluator, &tt, Arc::new(AtomicBool::new(false)), &[]);
+        let eg_res = s_eg.search(
+            &mut eg,
+            SearchLimits {
+                max_depth: Some(13),
+                ..Default::default()
+            },
+            noop_info,
+        );
+        assert!(!eg_res.best_move.is_none());
     }
 
     #[test]
