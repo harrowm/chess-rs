@@ -121,7 +121,7 @@ fn hce_outperforms_pesto_in_equal_node_match() {
         SearchConfig::m3_baseline(),
         10,
         SearchLimits {
-            max_nodes: Some(15_000),
+            max_nodes: Some(25_000),
             ..Default::default()
         },
     );
