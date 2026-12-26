@@ -1,6 +1,7 @@
 //! Move ordering heuristic tables: killer moves, countermoves, butterfly history, and capture
 //! history with gravity dampening.
 
+use crate::board::bitboard::Bitboard;
 use crate::board::moves::Move;
 use crate::board::types::{Color, Piece, Square};
 use crate::search::MAX_PLY;
@@ -48,8 +49,9 @@ pub struct HistoryTables {
     killers: [[Move; 2]; MAX_PLY],
     /// Countermove indexed by `[prev_from][prev_to]`.
     countermoves: Box<[[Move; 64]; 64]>,
-    /// Butterfly quiet history indexed by `[color][from][to]`.
-    butterfly: Box<[[[i16; 64]; 64]; 2]>,
+    /// Threat-aware butterfly quiet history indexed by
+    /// `[color][from][to][(from_threat << 1) | to_threat]` (64 KB).
+    butterfly: Box<[[[[i16; 4]; 64]; 64]; 2]>,
     /// Capture history indexed by `[attacker_piece][to][victim_piece]`.
     capture: Box<[[[i16; 6]; 64]; 6]>,
     /// Continuation history (1-ply countermove & 2-ply followup) indexed by
@@ -84,7 +86,7 @@ impl HistoryTables {
         Self {
             killers: [[Move::NONE; 2]; MAX_PLY],
             countermoves: Box::new([[Move::NONE; 64]; 64]),
-            butterfly: Box::new([[[0i16; 64]; 64]; 2]),
+            butterfly: Box::new([[[[0i16; 4]; 64]; 64]; 2]),
             capture: Box::new([[[0i16; 6]; 64]; 6]),
             continuation: vec![0i16; CONT_TABLE_LEN].into_boxed_slice(),
             pawn_corr: Box::new([[0i16; CORR_SIZE]; 2]),
@@ -101,7 +103,7 @@ impl HistoryTables {
         }
         for side in self.butterfly.iter_mut() {
             for row in side.iter_mut() {
-                *row = [0; 64];
+                *row = [[0; 4]; 64];
             }
         }
         for p in self.capture.iter_mut() {
@@ -128,8 +130,10 @@ impl HistoryTables {
         self.killers = [[Move::NONE; 2]; MAX_PLY];
         for side in self.butterfly.iter_mut() {
             for row in side.iter_mut() {
-                for v in row.iter_mut() {
-                    *v /= 2;
+                for cell in row.iter_mut() {
+                    for v in cell.iter_mut() {
+                        *v /= 2;
+                    }
                 }
             }
         }
@@ -201,18 +205,22 @@ impl HistoryTables {
         }
     }
 
-    /// Updates quiet butterfly history with gravity dampening.
+    /// Updates threat-aware quiet butterfly history with gravity dampening.
     #[inline]
-    pub fn update_quiet(&mut self, color: Color, mv: Move, bonus: i32) {
-        let entry = &mut self.butterfly[color.index()][mv.from().index()][mv.to().index()];
+    pub fn update_quiet(&mut self, color: Color, mv: Move, threats: Bitboard, bonus: i32) {
+        let th = (usize::from(threats.contains(mv.from())) << 1)
+            | usize::from(threats.contains(mv.to()));
+        let entry = &mut self.butterfly[color.index()][mv.from().index()][mv.to().index()][th];
         apply_gravity(entry, bonus);
     }
 
-    /// Returns the butterfly history score for a quiet move.
+    /// Returns the threat-aware butterfly history score for a quiet move.
     #[inline]
     #[must_use]
-    pub fn quiet_score(&self, color: Color, mv: Move) -> i32 {
-        i32::from(self.butterfly[color.index()][mv.from().index()][mv.to().index()])
+    pub fn quiet_score(&self, color: Color, mv: Move, threats: Bitboard) -> i32 {
+        let th = (usize::from(threats.contains(mv.from())) << 1)
+            | usize::from(threats.contains(mv.to()));
+        i32::from(self.butterfly[color.index()][mv.from().index()][mv.to().index()][th])
     }
 
     /// Updates capture history with gravity dampening.
@@ -250,23 +258,24 @@ impl HistoryTables {
         }
     }
 
-    /// Updates butterfly + 1-ply, 2-ply, and 4-ply continuation history together for a quiet move.
+    /// Updates threat-aware butterfly + 1-ply, 2-ply, and 4-ply continuation history together.
     #[inline]
     pub fn update_quiet_all(
         &mut self,
         color: Color,
         mv: Move,
         piece: Piece,
+        threats: Bitboard,
         cont: [ContKey; 3],
         bonus: i32,
     ) {
-        self.update_quiet(color, mv, bonus);
+        self.update_quiet(color, mv, threats, bonus);
         self.update_continuation(cont[0], piece, mv.to(), bonus);
         self.update_continuation(cont[1], piece, mv.to(), bonus);
         self.update_continuation(cont[2], piece, mv.to(), bonus / 2);
     }
 
-    /// Combined quiet history score (butterfly + 1-ply, 2-ply, and weighted 4-ply continuation).
+    /// Combined quiet history score (threat-aware butterfly + 1/2/4-ply continuation).
     #[inline]
     #[must_use]
     pub fn combined_quiet_score(
@@ -274,9 +283,10 @@ impl HistoryTables {
         color: Color,
         mv: Move,
         piece: Piece,
+        threats: Bitboard,
         cont: [ContKey; 3],
     ) -> i32 {
-        self.quiet_score(color, mv)
+        self.quiet_score(color, mv, threats)
             + self.continuation_score(cont[0], piece, mv.to())
             + self.continuation_score(cont[1], piece, mv.to())
             + self.continuation_score(cont[2], piece, mv.to()) / 2
@@ -406,11 +416,13 @@ mod tests {
         assert_eq!(h.countermove(prev), m1);
         assert_eq!(h.countermove(Move::NONE), Move::NONE);
 
+        let thr = Square::G1.bitboard();
         for _ in 0..50 {
-            h.update_quiet(Color::White, m1, history_bonus(8));
+            h.update_quiet(Color::White, m1, thr, history_bonus(8));
         }
-        let s = h.quiet_score(Color::White, m1);
+        let s = h.quiet_score(Color::White, m1, thr);
         assert!(s > 0 && s <= MAX_HISTORY);
+        assert_eq!(h.quiet_score(Color::White, m1, Bitboard::EMPTY), 0);
 
         h.update_capture(Piece::Knight, Square::E5, Piece::Pawn, history_bonus(6));
         assert!(h.capture_score(Piece::Knight, Square::E5, Piece::Pawn) > 0);
@@ -426,6 +438,7 @@ mod tests {
             Color::White,
             m1,
             Piece::Knight,
+            thr,
             [p1, p2, p4],
             history_bonus(5),
         );
@@ -433,14 +446,14 @@ mod tests {
         assert!(h.continuation_score(p2, Piece::Knight, Square::F3) > 0);
         assert!(h.continuation_score(p4, Piece::Knight, Square::F3) > 0);
         assert!(
-            h.combined_quiet_score(Color::White, m1, Piece::Knight, [p1, p2, p4])
-                > h.quiet_score(Color::White, m1)
+            h.combined_quiet_score(Color::White, m1, Piece::Knight, thr, [p1, p2, p4])
+                > h.quiet_score(Color::White, m1, thr)
         );
 
-        let before_age = h.quiet_score(Color::White, m1);
+        let before_age = h.quiet_score(Color::White, m1, thr);
         let before_cont = h.continuation_score(p1, Piece::Knight, Square::F3);
         h.age();
-        assert_eq!(h.quiet_score(Color::White, m1), before_age / 2);
+        assert_eq!(h.quiet_score(Color::White, m1, thr), before_age / 2);
         assert_eq!(
             h.continuation_score(p1, Piece::Knight, Square::F3),
             before_cont / 2
@@ -466,7 +479,7 @@ mod tests {
         assert_eq!(h.eval_correction(Color::White, ph, np, p1), 0);
 
         h.clear();
-        assert_eq!(h.quiet_score(Color::White, m1), 0);
+        assert_eq!(h.quiet_score(Color::White, m1, thr), 0);
         assert_eq!(h.continuation_score(p1, Piece::Knight, Square::F3), 0);
         assert_eq!(h.killers(3), [Move::NONE; 2]);
     }

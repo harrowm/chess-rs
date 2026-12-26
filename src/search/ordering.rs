@@ -10,6 +10,7 @@
 //! 7. Losing captures (`SEE < 0`, `-1_000_000+`)
 
 use crate::board::Position;
+use crate::board::bitboard::Bitboard;
 use crate::board::moves::{MAX_MOVES, Move, MoveList};
 use crate::board::types::{Piece, Square};
 use crate::search::history::{ContKey, HistoryTables};
@@ -91,6 +92,7 @@ pub struct MovePicker {
     killers: [Move; 2],
     counter: Move,
     cont: [ContKey; 3],
+    threats: Option<Bitboard>,
     idx: usize,
     bad_len: usize,
     bad_idx: usize,
@@ -114,10 +116,19 @@ impl MovePicker {
             killers,
             counter,
             cont,
+            threats: None,
             idx: 0,
             bad_len: 0,
             bad_idx: 0,
         }
+    }
+
+    /// Lazily computes and caches enemy-attacked squares for this node.
+    #[inline]
+    pub fn threats(&mut self, pos: &Position) -> Bitboard {
+        *self
+            .threats
+            .get_or_insert_with(|| pos.attacked_by(pos.side_to_move().flip()))
     }
 
     /// Returns the next highest-priority legal move (never yielding `excluded` or duplicates).
@@ -241,6 +252,7 @@ impl MovePicker {
                 PickerStage::GenerateQuiets => {
                     pos.generate_quiets(&mut scratch.moves);
                     let us = pos.side_to_move();
+                    let threats = self.threats(pos);
                     for (i, mv) in scratch.moves.iter().enumerate() {
                         if mv == self.tt_move
                             || mv == self.excluded
@@ -254,7 +266,7 @@ impl MovePicker {
                         } else {
                             let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
                             scratch.scores[i] =
-                                history.combined_quiet_score(us, mv, attacker, self.cont);
+                                history.combined_quiet_score(us, mv, attacker, threats, self.cont);
                         }
                     }
                     self.idx = 0;
@@ -308,6 +320,7 @@ pub fn score_main_moves(
     history: &HistoryTables,
 ) {
     let us = pos.side_to_move();
+    let threats = pos.attacked_by(us.flip());
     let killers = history.killers(ply);
     let counter = history.countermove(prev_move);
 
@@ -340,7 +353,7 @@ pub fn score_main_moves(
         } else if mv == counter && !counter.is_none() {
             scores[i] = COUNTERMOVE_SCORE;
         } else {
-            scores[i] = history.combined_quiet_score(us, mv, attacker, cont);
+            scores[i] = history.combined_quiet_score(us, mv, attacker, threats, cont);
         }
     }
 }

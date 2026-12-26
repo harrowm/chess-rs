@@ -421,6 +421,34 @@ impl Position {
         self.attackers_to(sq, attacker_color, occ).is_non_empty()
     }
 
+    /// Returns the bitboard of all squares attacked by `attacker_color`.
+    #[inline]
+    #[must_use]
+    pub fn attacked_by(&self, attacker_color: Color) -> Bitboard {
+        let occ = self.occupied();
+        let enemy = self.colors[attacker_color.index()];
+        let pawns = self.pieces[Piece::Pawn.index()] & enemy;
+        let mut att = match attacker_color {
+            Color::White => pawns.north_east() | pawns.north_west(),
+            Color::Black => pawns.south_east() | pawns.south_west(),
+        };
+        for sq in self.pieces[Piece::Knight.index()] & enemy {
+            att |= knight_attacks(sq);
+        }
+        let diag = (self.pieces[Piece::Bishop.index()] | self.pieces[Piece::Queen.index()]) & enemy;
+        for sq in diag {
+            att |= bishop_attacks(sq, occ);
+        }
+        let ortho = (self.pieces[Piece::Rook.index()] | self.pieces[Piece::Queen.index()]) & enemy;
+        for sq in ortho {
+            att |= rook_attacks(sq, occ);
+        }
+        if let Some(ksq) = (self.pieces[Piece::King.index()] & enemy).lsb() {
+            att |= king_attacks(ksq);
+        }
+        att
+    }
+
     /// Checks king safety after a hypothetical en passant capture removing `captured_pawn_sq`.
     #[inline]
     pub(crate) fn is_king_attacked_after_ep(

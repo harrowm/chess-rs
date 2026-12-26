@@ -1173,7 +1173,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
                 let quiet_hist = if is_quiet {
                     picked.quiet_hist.unwrap_or_else(|| {
-                        self.heuristics.combined_quiet_score(us, mv, attacker, cont)
+                        let threats = picker.threats(pos);
+                        self.heuristics
+                            .combined_quiet_score(us, mv, attacker, threats, cont)
                     })
                 } else {
                     0
@@ -1421,13 +1423,15 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                                 depth + u8::from(!in_check && static_eval <= orig_alpha);
                             let bonus = history_bonus(bonus_depth);
                             if is_quiet {
+                                let threats = picker.threats(pos);
                                 self.heuristics.record_killer(ply, mv);
                                 self.heuristics.record_countermove(prev_move, mv);
                                 self.heuristics
-                                    .update_quiet_all(us, mv, attacker, cont, bonus);
+                                    .update_quiet_all(us, mv, attacker, threats, cont, bonus);
                                 for &(failed_q, failed_p) in &scratch.quiets_tried[..quiet_count] {
-                                    self.heuristics
-                                        .update_quiet_all(us, failed_q, failed_p, cont, -bonus);
+                                    self.heuristics.update_quiet_all(
+                                        us, failed_q, failed_p, threats, cont, -bonus,
+                                    );
                                 }
                             } else if let Some(v) = victim {
                                 self.heuristics.update_capture(attacker, mv.to(), v, bonus);
