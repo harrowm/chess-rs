@@ -1,0 +1,129 @@
+# Lichess Bot configuration template for chess-rs (used by scripts/run_lichess_bot.sh).
+# Never put your real token in this file — save it in ~/.lichess/bot_token (chmod 600).
+
+token: "__LICHESS_BOT_TOKEN__"
+url: "https://lichess.org/"
+
+engine:
+  dir: "__REPO_ROOT__/target/release/"
+  name: "chess-rs"
+  debug: false
+  working_dir: "__REPO_ROOT__"
+  protocol: "uci"
+  ponder: true
+
+  polyglot:
+    enabled: true
+    book:
+      standard:
+        - "__REPO_ROOT__/testdata/gm2001.bin"
+    min_weight: 1
+    selection: "weighted_random"
+    max_depth: 16
+    normalization: "none"
+
+  draw_or_resign:
+    resign_enabled: true
+    resign_score: -1000
+    resign_for_egtb_minus_two: true
+    resign_moves: 3
+    offer_draw_enabled: true
+    offer_draw_score: 0
+    offer_draw_for_egtb_zero: true
+    offer_draw_moves: 10
+    offer_draw_pieces: 10
+
+  online_moves:
+    max_out_of_book_moves: 10
+    max_retries: 2
+    chessdb_book:
+      enabled: false
+    lichess_cloud_analysis:
+      enabled: false
+    lichess_opening_explorer:
+      enabled: false
+    online_egtb:
+      enabled: true
+      min_time: 10
+      max_time: 10800
+      max_pieces: 7
+      source: "lichess"
+      move_quality: "best"
+
+  lichess_bot_tbs:
+    syzygy:
+      enabled: false
+      paths:
+        - "__REPO_ROOT__/testdata/syzygy"
+      max_pieces: 7
+      move_quality: "best"
+    gaviota:
+      enabled: false
+
+  uci_options:
+    Move Overhead: 100
+    Threads: 4
+    Hash: 512
+    OwnBook: false
+    UCI_ShowWDL: true
+
+  silence_stderr: false
+
+abort_time: 30
+fake_think_time: false
+rate_limiting_delay: 0
+move_overhead: 1500
+max_takebacks_accepted: 0
+quit_after_all_games_finish: false
+
+correspondence:
+  move_time: 30
+  checkin_period: 300
+  disconnect_time: 150
+  ponder: false
+
+challenge:
+  concurrency: 1
+  games_reserved_for_humans: 0
+  sort_by: "best"
+  preference: "none"
+  accept_bot: true
+  only_bot: false
+  max_increment: 20
+  min_increment: 0
+  max_base: 1800
+  min_base: 30
+  variants:
+    - standard
+  time_controls:
+    - bullet
+    - blitz
+    - rapid
+  modes:
+    - casual
+    - rated
+  bullet_requires_increment: false
+  max_simultaneous_games_per_user: 3
+
+greeting:
+  hello: "Hi {opponent}! I'm {me}, powered by chess-rs (pure safe Rust, ~3568 CCRL Blitz 1-CPU). Good luck!"
+  goodbye: "Good game!"
+  hello_spectators: "Welcome! {me} runs chess-rs (pure safe Rust NNUE engine: https://github.com/harrowm/chess-rs)."
+  goodbye_spectators: "Thanks for watching!"
+
+matchmaking:
+  allow_matchmaking: true
+  allow_during_games: false
+  challenge_variant: "standard"
+  challenge_timeout: 2
+  challenge_initial_time:
+    - 60
+    - 180
+  challenge_increment:
+    - 1
+    - 2
+  opponent_rating_difference: 1500
+  rating_preference: "high"
+  challenge_mode: "rated"
+  challenge_filter: "coarse"
+  include_challenge_block_list: false

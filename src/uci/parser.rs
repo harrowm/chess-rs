@@ -15,6 +15,7 @@ pub struct GoParams {
     pub binc: Option<u64>,
     pub movestogo: Option<u32>,
     pub infinite: bool,
+    pub ponder: bool,
     pub perft: Option<u32>,
 }
 
@@ -34,6 +35,7 @@ pub enum UciCommand {
     },
     Go(GoParams),
     Stop,
+    PonderHit,
     Quit,
     Display,
     Bench(Option<u8>),
@@ -52,7 +54,7 @@ pub fn parse_command(line: &str) -> Result<UciCommand, ChessError> {
         "isready" => Ok(UciCommand::IsReady),
         "ucinewgame" => Ok(UciCommand::UciNewGame),
         "stop" => Ok(UciCommand::Stop),
-        "ponderhit" => Ok(UciCommand::Empty),
+        "ponderhit" => Ok(UciCommand::PonderHit),
         "quit" => Ok(UciCommand::Quit),
         "d" => Ok(UciCommand::Display),
         "bench" => {
@@ -139,6 +141,10 @@ fn parse_go(tokens: &[&str]) -> Result<UciCommand, ChessError> {
                 params.infinite = true;
                 i += 1;
             }
+            "ponder" => {
+                params.ponder = true;
+                i += 1;
+            }
             "depth" => {
                 params.depth = Some(parse_next_u8(tokens, &mut i, "depth")?);
             }
@@ -219,6 +225,7 @@ mod tests {
         assert_eq!(parse_command("isready").unwrap(), UciCommand::IsReady);
         assert_eq!(parse_command("ucinewgame").unwrap(), UciCommand::UciNewGame);
         assert_eq!(parse_command("stop").unwrap(), UciCommand::Stop);
+        assert_eq!(parse_command("ponderhit").unwrap(), UciCommand::PonderHit);
         assert_eq!(parse_command("quit").unwrap(), UciCommand::Quit);
         assert_eq!(parse_command("d").unwrap(), UciCommand::Display);
         assert_eq!(parse_command("bench").unwrap(), UciCommand::Bench(None));
@@ -274,6 +281,7 @@ mod tests {
                 binc: Some(1000),
                 movestogo: Some(20),
                 infinite: true,
+                ponder: true,
                 perft: Some(3),
             })
         );

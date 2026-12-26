@@ -16,10 +16,11 @@ use crate::ChessError;
 use crate::board::Position;
 use crate::board::moves::Move;
 use crate::engine::book::OpeningBook;
+use crate::engine::tablebase::EndgameTablebase;
 use crate::eval::hce::HceEvaluator;
 use crate::eval::nnue::NnueEvaluator;
 use crate::search::history::HistoryTables;
-use crate::search::smp::search_smp_with_heuristics;
+use crate::search::smp::search_smp_with_heuristics_and_tb;
 use crate::search::tt::TranspositionTable;
 use crate::search::{IterationInfo, SearchConfig, SearchLimits, SearchResult};
 
@@ -41,6 +42,8 @@ pub struct Engine {
     pub nnue: NnueEvaluator,
     pub own_book: bool,
     pub book: Option<OpeningBook>,
+    pub tablebase: EndgameTablebase,
+    pub syzygy_probe_depth: u8,
 }
 
 impl Default for Engine {
@@ -69,6 +72,8 @@ impl Engine {
             nnue: NnueEvaluator::default(),
             own_book: true,
             book: None,
+            tablebase: EndgameTablebase::new(),
+            syzygy_probe_depth: 1,
         }
     }
 
@@ -94,6 +99,12 @@ impl Engine {
     /// Clears any loaded opening book.
     pub fn clear_book(&mut self) {
         self.book = None;
+    }
+
+    /// Configures external Syzygy tablebase directories and returns the max piece count loaded.
+    pub fn set_syzygy_path(&mut self, path: &Path) -> (bool, u32) {
+        let ok = self.tablebase.set_syzygy_path(path);
+        (ok, self.tablebase.syzygy_max_pieces())
     }
 
     /// Resets game state and clears the transposition table and move-ordering history (`ucinewgame`).
@@ -183,10 +194,36 @@ impl Engine {
                 pv: vec![book_move],
             };
         }
+        // Probe Syzygy DTZ tablebases at root when loaded (skip during ponder or explicit analysis).
+        if limits.max_depth.is_none()
+            && limits.max_nodes.is_none()
+            && limits.ponder.is_none()
+            && self.tablebase.has_syzygy()
+            && let Some((tb_move, wdl, _dtz)) = self.tablebase.probe_root_dtz(&self.pos)
+        {
+            let score = wdl.to_score(0);
+            let info = IterationInfo {
+                depth: 1,
+                score,
+                nodes: 1,
+                elapsed_ms: 0,
+                hashfull: self.tt.hashfull(),
+                pv: vec![tb_move],
+            };
+            on_info(&info);
+            return SearchResult {
+                best_move: tb_move,
+                score,
+                depth: 1,
+                nodes: 1,
+                pv: vec![tb_move],
+            };
+        }
+        let tb_ref = self.tablebase.has_syzygy().then_some(&self.tablebase);
         let heuristics = self.heuristics.take().unwrap_or_default();
         let dirty = self.heuristics_dirty;
         let (res, returned) = if self.use_nnue {
-            search_smp_with_heuristics(
+            search_smp_with_heuristics_and_tb(
                 &mut self.pos,
                 &self.nnue,
                 &self.tt,
@@ -197,10 +234,12 @@ impl Engine {
                 self.threads,
                 heuristics,
                 dirty,
+                tb_ref,
+                self.syzygy_probe_depth,
                 on_info,
             )
         } else {
-            search_smp_with_heuristics(
+            search_smp_with_heuristics_and_tb(
                 &mut self.pos,
                 &self.hce,
                 &self.tt,
@@ -211,6 +250,8 @@ impl Engine {
                 self.threads,
                 heuristics,
                 dirty,
+                tb_ref,
+                self.syzygy_probe_depth,
                 on_info,
             )
         };

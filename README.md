@@ -71,8 +71,13 @@ BanksiaGUI, Nibbler, or a Lichess bot.
     unblocked/connected passers, king proximity), safe mobility, king safety, bishop pair,
     open-file/7th-rank rooks, knight outposts, OCB & pawnless drawishness scaling, smooth mop-up
     drive, and pure-Rust multi-threaded **self-play datagen & Texel weight tuner**.
-- **Standard UCI protocol (`src/uci/`):** Adaptive clock management, endgame WDL oracle
-  (`SyzygyPath`), and standard Polyglot `.bin` opening book support (`OwnBook` / `BookFile`).
+- **Standard UCI protocol & tournament readiness (`src/uci/`, `src/engine/`):** Non-blocking UCI
+  session with full **`Ponder`** (`go ponder`, `ponderhit`, `stop`, `bestmove <mv> ponder <pmv>`),
+  calibrated **`UCI_ShowWDL`** (`wdl W D L` per-mille output), adaptive clock management, real
+  **Syzygy 3–7 piece WDL & root DTZ** tablebase probing (`SyzygyPath` / `SyzygyProbeDepth` via
+  MIT-licensed pure-Rust `pyrrhic-rs`), standard Polyglot `.bin` opening book support (`OwnBook` /
+  `BookFile`), dedicated **`x86_64-avx2`** and **`x86_64-avx512`** release binaries, and a ready-to-run
+  Lichess bot launcher (`./scripts/run_lichess_bot.sh`).
 - **Tested at every stage:** Unit tests, `proptest` invariants, full Perft suite, `shakmaty`
   differential oracle (dev-dependency only, keeping production code cleanly MIT/Apache-2.0), WAC
   tactical suite, built-in SPRT self-play harness, deterministic `bench`, ratcheted per-module line

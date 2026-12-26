@@ -139,3 +139,119 @@ fn engine_searches_with_nnue_enabled() {
         "mate -1"
     );
 }
+
+#[test]
+fn syzygy_wdl_and_dtz_probing_with_real_tables() {
+    use std::io::Cursor;
+    use std::path::Path;
+
+    use chess_rs::engine::tablebase::{TB_WIN_SCORE, Tablebase, Wdl};
+    use chess_rs::uci::UciSession;
+
+    let tb_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/syzygy");
+    assert!(tb_dir.is_dir(), "missing Syzygy test fixtures");
+
+    // 1. Direct Engine + Tablebase WDL & DTZ verification on KPvK and KQvK.
+    {
+        let mut eng = Engine::new();
+        eng.set_hash_mb(1);
+        let (ok, max_pieces) = eng.set_syzygy_path(&tb_dir);
+        assert!(ok);
+        assert_eq!(max_pieces, 3);
+        assert!(eng.tablebase.has_syzygy());
+        assert_eq!(eng.tablebase.max_pieces(), 3);
+
+        // Winning KPvK (opposition won: White king on d6, pawn on e5, Black king on e8).
+        let kpvk_win = Position::from_fen("4k3/8/3K4/4P3/8/8/8/8 w - - 0 1").unwrap();
+        assert_eq!(eng.tablebase.probe_wdl(&kpvk_win), Some(Wdl::Win));
+        let (mv, wdl, dtz) = eng
+            .tablebase
+            .probe_root_dtz(&kpvk_win)
+            .expect("KPvK DTZ hit");
+        assert_eq!(wdl, Wdl::Win);
+        assert!(!mv.is_none());
+        assert!(dtz > 0);
+
+        // Drawn KPvK (Black holds opposition on e7 vs White pawn e5 / king e4).
+        let kpvk_draw = Position::from_fen("8/4k3/8/4P3/4K3/8/8/8 w - - 0 1").unwrap();
+        assert_eq!(eng.tablebase.probe_wdl(&kpvk_draw), Some(Wdl::Draw));
+
+        // Losing KQvK for Black (White queen safe).
+        let kqvk_loss = Position::from_fen("7k/8/8/8/8/8/3Q4/4K3 b - - 0 1").unwrap();
+        assert_eq!(eng.tablebase.probe_wdl(&kqvk_loss), Some(Wdl::Loss));
+
+        // Root DTZ instant probe in timed search (no max_depth / max_nodes).
+        eng.set_position(kpvk_win.clone(), &[]).unwrap();
+        let root_res = eng.search(
+            SearchLimits {
+                soft_time_ms: Some(100),
+                hard_time_ms: Some(200),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        assert_eq!(root_res.nodes, 1);
+        assert_eq!(root_res.score, TB_WIN_SCORE);
+        assert!(!root_res.best_move.is_none());
+
+        // In-search WDL probing (fixed depth bypasses root DTZ so pvs exercises WDL probes across SMP).
+        eng.threads = 2;
+        eng.syzygy_probe_depth = 1;
+        // 4-piece position (`KQvKP`) that simplifies via Qxe2 directly into 3-piece `KQvK` inside pvs.
+        let simplify = Position::from_fen("4k3/8/3K4/8/8/8/4p3/4Q3 w - - 0 1").unwrap();
+        eng.set_position(simplify, &[]).unwrap();
+        let search_res = eng.search(
+            SearchLimits {
+                max_depth: Some(5),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        assert!(!search_res.best_move.is_none());
+        assert!(search_res.score > 10_000);
+
+        // Also cover in-search WDL Draw and Loss probes (4-piece positions simplifying to KPvK/KQvK).
+        eng.threads = 1;
+        let drawn_simplify = Position::from_fen("7k/8/5K2/6Pp/8/8/8/8 w - - 0 1").unwrap();
+        eng.set_position(drawn_simplify, &[]).unwrap();
+        let _ = eng.search(
+            SearchLimits {
+                max_depth: Some(3),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        let lost_simplify = Position::from_fen("4k3/8/3K4/8/8/8/4p3/4Q3 b - - 0 1").unwrap();
+        eng.set_position(lost_simplify, &[]).unwrap();
+        let _ = eng.search(
+            SearchLimits {
+                max_depth: Some(3),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        // `eng` drops here, releasing the pyrrhic singleton cleanly.
+    }
+
+    // 2. UCI `setoption name SyzygyPath` + `UCI_ShowWDL` end-to-end verification.
+    let script = format!(
+        "\
+setoption name Hash value 1
+setoption name UCI_ShowWDL value true
+setoption name SyzygyPath value {}
+setoption name SyzygyProbeDepth value 1
+position fen 4k3/8/3K4/4P3/8/8/8/8 w - - 0 1
+go movetime 100
+quit
+",
+        tb_dir.display()
+    );
+    let mut session = UciSession::new();
+    let mut out = Vec::new();
+    session.run(Cursor::new(script), &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("loaded Syzygy tablebases"));
+    assert!(text.contains("up to 3 pieces"));
+    assert!(text.contains("score cp 20000 wdl 1000 0 0"));
+    assert!(text.contains("bestmove "));
+}

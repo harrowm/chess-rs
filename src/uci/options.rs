@@ -1,12 +1,13 @@
-//! Typed UCI engine options (`Hash`, `Threads`, `Move Overhead`, `OwnBook`, `BookFile`,
-//! `UseNNUE`, `EvalFile`, `SyzygyPath`, `UCI_Chess960`, `Clear Hash`).
+//! Typed UCI engine options (`Hash`, `Threads`, `Move Overhead`, `Ponder`, `UCI_ShowWDL`,
+//! `OwnBook`, `BookFile`, `UseNNUE`, `EvalFile`, `SyzygyPath`, `SyzygyProbeDepth`,
+//! `UCI_Chess960`, `Clear Hash`).
 
 use crate::ChessError;
 
 /// Default, minimum, and maximum bounds for UCI options.
 pub const DEFAULT_HASH_MB: usize = 16;
 pub const MIN_HASH_MB: usize = 1;
-pub const MAX_HASH_MB: usize = 4096;
+pub const MAX_HASH_MB: usize = 65_536;
 
 pub const DEFAULT_THREADS: usize = 1;
 pub const MIN_THREADS: usize = 1;
@@ -15,17 +16,23 @@ pub const MAX_THREADS: usize = 64;
 pub const DEFAULT_MOVE_OVERHEAD_MS: u64 = 10;
 pub const MAX_MOVE_OVERHEAD_MS: u64 = 5000;
 
+pub const DEFAULT_SYZYGY_PROBE_DEPTH: u8 = 1;
+pub const MAX_SYZYGY_PROBE_DEPTH: u8 = 100;
+
 /// Configured UCI options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UciOptions {
     pub hash_mb: usize,
     pub threads: usize,
     pub move_overhead_ms: u64,
+    pub ponder: bool,
+    pub show_wdl: bool,
     pub own_book: bool,
     pub book_file: String,
     pub use_nnue: bool,
     pub eval_file: String,
     pub syzygy_path: String,
+    pub syzygy_probe_depth: u8,
 }
 
 impl Default for UciOptions {
@@ -34,11 +41,14 @@ impl Default for UciOptions {
             hash_mb: DEFAULT_HASH_MB,
             threads: DEFAULT_THREADS,
             move_overhead_ms: DEFAULT_MOVE_OVERHEAD_MS,
+            ponder: false,
+            show_wdl: false,
             own_book: true,
             book_file: String::new(),
             use_nnue: true,
             eval_file: String::new(),
             syzygy_path: String::new(),
+            syzygy_probe_depth: DEFAULT_SYZYGY_PROBE_DEPTH,
         }
     }
 }
@@ -57,11 +67,16 @@ impl UciOptions {
             format!(
                 "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min 0 max {MAX_MOVE_OVERHEAD_MS}"
             ),
+            "option name Ponder type check default false".to_string(),
+            "option name UCI_ShowWDL type check default false".to_string(),
             "option name OwnBook type check default true".to_string(),
             "option name BookFile type string default <empty>".to_string(),
             "option name UseNNUE type check default true".to_string(),
             "option name EvalFile type string default <empty>".to_string(),
             "option name SyzygyPath type string default <empty>".to_string(),
+            format!(
+                "option name SyzygyProbeDepth type spin default {DEFAULT_SYZYGY_PROBE_DEPTH} min 1 max {MAX_SYZYGY_PROBE_DEPTH}"
+            ),
             "option name Clear Hash type button".to_string(),
         ]
     }
@@ -111,6 +126,16 @@ impl UciOptions {
                 self.move_overhead_ms = parsed;
                 Ok(OptionUpdate::MoveOverhead(parsed))
             }
+            "ponder" => {
+                let parsed = parse_uci_bool("Ponder", value)?;
+                self.ponder = parsed;
+                Ok(OptionUpdate::Ponder(parsed))
+            }
+            "uci_showwdl" => {
+                let parsed = parse_uci_bool("UCI_ShowWDL", value)?;
+                self.show_wdl = parsed;
+                Ok(OptionUpdate::UciShowWdl(parsed))
+            }
             "ownbook" => {
                 let parsed = parse_uci_bool("OwnBook", value)?;
                 self.own_book = parsed;
@@ -135,6 +160,21 @@ impl UciOptions {
                 let path = value.unwrap_or("").to_string();
                 self.syzygy_path = path.clone();
                 Ok(OptionUpdate::SyzygyPath(path))
+            }
+            "syzygyprobedepth" => {
+                let raw = value.ok_or_else(|| {
+                    ChessError::InvalidUci("missing SyzygyProbeDepth value".into())
+                })?;
+                let parsed: u8 = raw.parse().map_err(|_| {
+                    ChessError::InvalidUci(format!("invalid SyzygyProbeDepth '{raw}'"))
+                })?;
+                if !(1..=MAX_SYZYGY_PROBE_DEPTH).contains(&parsed) {
+                    return Err(ChessError::InvalidUci(format!(
+                        "SyzygyProbeDepth {parsed} out of range 1..={MAX_SYZYGY_PROBE_DEPTH}"
+                    )));
+                }
+                self.syzygy_probe_depth = parsed;
+                Ok(OptionUpdate::SyzygyProbeDepth(parsed))
             }
             "uci_chess960" => {
                 let parsed = parse_uci_bool("UCI_Chess960", value)?;
@@ -163,11 +203,14 @@ pub enum OptionUpdate {
     Hash(usize),
     Threads(usize),
     MoveOverhead(u64),
+    Ponder(bool),
+    UciShowWdl(bool),
     OwnBook(bool),
     BookFile(String),
     UseNnue(bool),
     EvalFile(String),
     SyzygyPath(String),
+    SyzygyProbeDepth(u8),
     UciChess960(bool),
     ClearHash,
 }
@@ -179,7 +222,7 @@ mod tests {
     #[test]
     fn validates_and_applies_options() {
         let mut opts = UciOptions::default();
-        assert_eq!(UciOptions::uci_declarations().len(), 9);
+        assert_eq!(UciOptions::uci_declarations().len(), 12);
         assert_eq!(
             opts.set("Hash", Some("64")).unwrap(),
             OptionUpdate::Hash(64)
@@ -194,6 +237,16 @@ mod tests {
             opts.set("Move Overhead", Some("25")).unwrap(),
             OptionUpdate::MoveOverhead(25)
         );
+        assert_eq!(
+            opts.set("Ponder", Some("true")).unwrap(),
+            OptionUpdate::Ponder(true)
+        );
+        assert!(opts.ponder);
+        assert_eq!(
+            opts.set("UCI_ShowWDL", Some("true")).unwrap(),
+            OptionUpdate::UciShowWdl(true)
+        );
+        assert!(opts.show_wdl);
         assert_eq!(
             opts.set("OwnBook", Some("false")).unwrap(),
             OptionUpdate::OwnBook(false)
@@ -219,6 +272,11 @@ mod tests {
             OptionUpdate::SyzygyPath("/tmp".into())
         );
         assert_eq!(
+            opts.set("SyzygyProbeDepth", Some("4")).unwrap(),
+            OptionUpdate::SyzygyProbeDepth(4)
+        );
+        assert_eq!(opts.syzygy_probe_depth, 4);
+        assert_eq!(
             opts.set("UCI_Chess960", Some("false")).unwrap(),
             OptionUpdate::UciChess960(false)
         );
@@ -236,6 +294,11 @@ mod tests {
         assert!(opts.set("Move Overhead", Some("99999")).is_err());
         assert!(opts.set("Move Overhead", Some("abc")).is_err());
         assert!(opts.set("Move Overhead", None).is_err());
+        assert!(opts.set("Ponder", Some("maybe")).is_err());
+        assert!(opts.set("UCI_ShowWDL", Some("1")).is_err());
+        assert!(opts.set("SyzygyProbeDepth", Some("0")).is_err());
+        assert!(opts.set("SyzygyProbeDepth", Some("abc")).is_err());
+        assert!(opts.set("SyzygyProbeDepth", None).is_err());
         assert!(opts.set("UseNNUE", Some("maybe")).is_err());
         assert!(opts.set("UseNNUE", None).is_err());
         assert!(opts.set("OwnBook", Some("yes")).is_err());

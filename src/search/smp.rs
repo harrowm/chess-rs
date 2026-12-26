@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
 use crate::board::Position;
+use crate::engine::tablebase::EndgameTablebase;
 use crate::eval::Evaluator;
 use crate::search::history::HistoryTables;
 use crate::search::tt::TranspositionTable;
@@ -32,7 +33,7 @@ pub fn search_smp<E: Evaluator, F>(
 where
     F: FnMut(&IterationInfo),
 {
-    let (res, _) = search_smp_with_heuristics(
+    let (res, _) = search_smp_with_heuristics_and_tb(
         pos,
         eval,
         tt,
@@ -43,6 +44,8 @@ where
         threads,
         HistoryTables::new(),
         false,
+        None,
+        1,
         on_info,
     );
     res
@@ -62,6 +65,43 @@ pub fn search_smp_with_heuristics<E: Evaluator, F>(
     threads: usize,
     heuristics: HistoryTables,
     heuristics_dirty: bool,
+    on_info: F,
+) -> (SearchResult, HistoryTables)
+where
+    F: FnMut(&IterationInfo),
+{
+    search_smp_with_heuristics_and_tb(
+        pos,
+        eval,
+        tt,
+        config,
+        stop,
+        game_history,
+        limits,
+        threads,
+        heuristics,
+        heuristics_dirty,
+        None,
+        1,
+        on_info,
+    )
+}
+
+/// Runs Lazy SMP search with persistent `HistoryTables` and optional in-search Syzygy WDL probing.
+#[allow(clippy::too_many_arguments)]
+pub fn search_smp_with_heuristics_and_tb<E: Evaluator, F>(
+    pos: &mut Position,
+    eval: &E,
+    tt: &TranspositionTable,
+    config: SearchConfig,
+    stop: Arc<AtomicBool>,
+    game_history: &[u64],
+    limits: SearchLimits,
+    threads: usize,
+    heuristics: HistoryTables,
+    heuristics_dirty: bool,
+    tablebase: Option<&EndgameTablebase>,
+    tb_probe_depth: u8,
     mut on_info: F,
 ) -> (SearchResult, HistoryTables)
 where
@@ -78,6 +118,7 @@ where
             heuristics,
             heuristics_dirty,
         );
+        searcher.set_tablebase(tablebase, tb_probe_depth);
         let res = searcher.search(pos, limits, on_info);
         return (res, searcher.into_heuristics());
     }
@@ -101,6 +142,7 @@ where
                 max_nodes: None,
                 soft_time_ms: None,
                 hard_time_ms: limits.hard_time_ms,
+                ponder: limits.ponder.clone(),
             };
             let start_depth = 1 + (tid % 2) as u8;
 
@@ -110,6 +152,7 @@ where
                 worker.set_start_depth(start_depth);
                 worker.set_thread_id(tid);
                 worker.set_helper(true);
+                worker.set_tablebase(tablebase, tb_probe_depth);
                 let res = worker.search(&mut worker_pos, helper_limits, |_| {});
                 h_nodes.fetch_add(res.nodes, Ordering::Relaxed);
             });
@@ -125,6 +168,7 @@ where
             heuristics,
             heuristics_dirty,
         );
+        main_worker.set_tablebase(tablebase, tb_probe_depth);
         let res = main_worker.search(pos, limits, |info| {
             let mut combined = info.clone();
             combined.nodes += helper_nodes.load(Ordering::Relaxed);
@@ -186,5 +230,23 @@ mod tests {
         );
         assert_eq!(r4.best_move.to_uci(), "b3b8");
         assert!(infos >= 1);
+
+        let (rh, _) = search_smp_with_heuristics(
+            &mut pos,
+            &eval,
+            &tt,
+            SearchConfig::default(),
+            Arc::new(AtomicBool::new(false)),
+            &[],
+            SearchLimits {
+                max_depth: Some(4),
+                ..Default::default()
+            },
+            1,
+            HistoryTables::new(),
+            false,
+            |_| {},
+        );
+        assert_eq!(rh.best_move.to_uci(), "b3b8");
     }
 }

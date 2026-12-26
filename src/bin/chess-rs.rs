@@ -26,9 +26,8 @@ fn main() {
         None | Some(Command::Uci) => {
             let stdin = io::stdin();
             let stdout = io::stdout();
-            let mut session = UciSession::new();
-            let mut out = stdout.lock();
-            if let Err(e) = session.run(BufReader::new(stdin.lock()), &mut out) {
+            let session = UciSession::new();
+            if let Err(e) = session.run_async(BufReader::new(stdin.lock()), stdout) {
                 eprintln!("io error: {e}");
                 std::process::exit(1);
             }

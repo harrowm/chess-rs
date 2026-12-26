@@ -435,7 +435,7 @@ mod tests {
         assert!(scores[bad_idx] < -500_000);
 
         // Staged MovePicker must yield the exact same priority hierarchy and full legal move set.
-        let mut scratch = PlyScratch::new();
+        let mut scratch = PlyScratch::default();
         let mut picker = MovePicker::new(
             tt_mv,
             Move::NONE,
@@ -447,6 +447,7 @@ mod tests {
         while let Some(pm) = picker.next(&pos, &hist, &mut scratch) {
             picked.push(pm.mv);
         }
+        assert!(picker.next(&pos, &hist, &mut scratch).is_none());
         assert_eq!(picked.len(), list.len());
         assert_eq!(picked[0], tt_mv);
         assert_eq!(picked[1], good_cap);
@@ -471,5 +472,34 @@ mod tests {
         assert_eq!(picked_ex.len(), list.len() - 1);
         assert!(!picked_ex.contains(&tt_mv));
         assert_eq!(picked_ex[0], good_cap);
+
+        // Exercise en-passant, queen promotion, second killer, and countermove scoring branches.
+        let ep_pos = Position::from_fen("7k/1P6/8/3pP3/8/8/8/4K3 w - d6 0 1").unwrap();
+        let mut ep_list = MoveList::new();
+        ep_pos.generate_legal(&mut ep_list);
+        let k1 = ep_pos.parse_uci_move("e1d1").unwrap();
+        let k2 = ep_pos.parse_uci_move("e1f1").unwrap();
+        let cm = ep_pos.parse_uci_move("e1d2").unwrap();
+        let prev = ep_pos.parse_uci_move("e1e2").unwrap();
+        hist.record_killer(2, k2);
+        hist.record_killer(2, k1);
+        hist.record_countermove(prev, cm);
+        let mut ep_scores = [0i32; MAX_MOVES];
+        score_main_moves(
+            &ep_pos,
+            &ep_list,
+            &mut ep_scores,
+            Move::NONE,
+            2,
+            prev,
+            [ContKey::NONE; 3],
+            &hist,
+        );
+        let promo_idx = ep_list.iter().position(|m| m.to_uci() == "b7b8q").unwrap();
+        assert_eq!(ep_scores[promo_idx], QUEEN_PROMO_SCORE);
+        let k2_idx = ep_list.iter().position(|m| m == k2).unwrap();
+        assert_eq!(ep_scores[k2_idx], KILLER_2_SCORE);
+        let cm_idx = ep_list.iter().position(|m| m == cm).unwrap();
+        assert_eq!(ep_scores[cm_idx], COUNTERMOVE_SCORE);
     }
 }

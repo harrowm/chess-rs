@@ -9,12 +9,13 @@ pub mod smp;
 pub mod tt;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::board::Position;
 use crate::board::moves::{MAX_MOVES, Move, MoveList};
 use crate::board::types::Piece;
+use crate::engine::tablebase::{EndgameTablebase, Wdl};
 use crate::eval::Evaluator;
 use crate::eval::nnue::{Accumulator, FinnyTable, NnueMoveDelta};
 use crate::search::history::{ContKey, HistoryTables, history_bonus};
@@ -130,6 +131,54 @@ impl SearchConfig {
     }
 }
 
+/// Shared atomic coordination for UCI `go ponder` and `ponderhit`.
+#[derive(Debug)]
+pub struct PonderState {
+    pondering: AtomicBool,
+    hit_offset_ms: AtomicU64,
+    started: Instant,
+}
+
+impl Default for PonderState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PonderState {
+    /// Creates a new active ponder state starting now.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            pondering: AtomicBool::new(true),
+            hit_offset_ms: AtomicU64::new(0),
+            started: Instant::now(),
+        }
+    }
+
+    /// True while the engine is still pondering (before `ponderhit`).
+    #[inline]
+    #[must_use]
+    pub fn is_pondering(&self) -> bool {
+        self.pondering.load(Ordering::Acquire)
+    }
+
+    /// Transitions from pondering into live clock search (`ponderhit`).
+    pub fn hit(&self) {
+        let elapsed = self.started.elapsed().as_millis() as u64;
+        self.hit_offset_ms.store(elapsed, Ordering::Release);
+        self.pondering.store(false, Ordering::Release);
+    }
+
+    /// Elapsed milliseconds counted toward the live clock (excluding pre-`ponderhit` time).
+    #[inline]
+    #[must_use]
+    pub fn effective_elapsed_ms(&self, search_start: Instant) -> u64 {
+        let total = search_start.elapsed().as_millis() as u64;
+        total.saturating_sub(self.hit_offset_ms.load(Ordering::Acquire))
+    }
+}
+
 /// Limits governing a single search invocation.
 #[derive(Debug, Clone, Default)]
 pub struct SearchLimits {
@@ -141,6 +190,8 @@ pub struct SearchLimits {
     pub soft_time_ms: Option<u64>,
     /// Hard time budget (abort in-flight search once exceeded).
     pub hard_time_ms: Option<u64>,
+    /// Optional active UCI ponder state (suppresses time cutoffs until `ponderhit`).
+    pub ponder: Option<Arc<PonderState>>,
 }
 
 /// Summary of one completed iterative-deepening iteration (for UCI `info` reporting).
@@ -178,6 +229,32 @@ pub fn format_uci_score(score: i32) -> String {
     } else {
         format!("cp {score}")
     }
+}
+
+/// Converts a search score into calibrated per-mille `(win, draw, loss)` probabilities summing to
+/// `1000`, for UCI `UCI_ShowWDL` (`info ... wdl W D L`).
+#[must_use]
+pub fn format_uci_wdl(score: i32) -> (u32, u32, u32) {
+    const TB_WIN_THRESHOLD: i32 = 19_000;
+    if score >= TB_WIN_THRESHOLD {
+        return (1000, 0, 0);
+    }
+    if score <= -TB_WIN_THRESHOLD {
+        return (0, 0, 1000);
+    }
+    // Logistic WDL model calibrated to NNUE EVAL_SCALE = 400:
+    // ~50% win probability at +175 cp, ~87% draw rate at 0 cp, strictly symmetric.
+    const A: f64 = 175.0;
+    const B: f64 = 65.0;
+    let s = f64::from(score);
+    let win = (1000.0 / (1.0 + ((A - s) / B).exp()))
+        .round()
+        .clamp(0.0, 1000.0) as u32;
+    let loss = (1000.0 / (1.0 + ((A + s) / B).exp()))
+        .round()
+        .clamp(0.0, 1000.0) as u32;
+    let draw = 1000u32.saturating_sub(win + loss);
+    (win, draw, loss)
 }
 
 /// Fixed-capacity triangular Principal Variation table.
@@ -222,6 +299,8 @@ impl PvTable {
 pub struct Searcher<'a, E: Evaluator> {
     eval: &'a E,
     tt: &'a TranspositionTable,
+    tablebase: Option<&'a EndgameTablebase>,
+    tb_probe_depth: u8,
     config: SearchConfig,
     stop: Arc<AtomicBool>,
     external_stop: Option<Arc<AtomicBool>>,
@@ -306,6 +385,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         Self {
             eval,
             tt,
+            tablebase: None,
+            tb_probe_depth: 1,
             config,
             stop,
             external_stop: None,
@@ -348,6 +429,12 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
     #[must_use]
     pub fn into_heuristics(self) -> HistoryTables {
         self.heuristics
+    }
+
+    /// Attaches an optional loaded Syzygy tablebase for in-search WDL probing.
+    pub fn set_tablebase(&mut self, tb: Option<&'a EndgameTablebase>, probe_depth: u8) {
+        self.tablebase = tb;
+        self.tb_probe_depth = probe_depth.max(1);
     }
 
     /// Attaches a secondary cooperative stop flag (used by Lazy SMP helpers).
@@ -413,8 +500,6 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     crate::board::types::Color::Black,
                     net,
                 );
-            } else {
-                self.nnue_stack[0] = Accumulator::refresh(pos, net);
             }
             self.nnue_white_state[0] = 1;
             self.nnue_black_state[0] = 1;
@@ -505,7 +590,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             if self.aborted {
                 break;
             }
-            if let Some(soft) = self.limits.soft_time_ms {
+            if !self.is_pondering()
+                && let Some(soft) = self.limits.soft_time_ms
+            {
                 let best_idx = (best_move.from().index() << 6) | best_move.to().index();
                 let best_node_frac = if self.nodes > 0 {
                     Some((self.root_nodes[best_idx] as f64 / self.nodes as f64).clamp(0.0, 1.0))
@@ -520,13 +607,21 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     score_drop,
                     best_node_frac,
                 );
-                if self.start_time.elapsed().as_millis() as u64 >= eff_soft {
+                if self.effective_elapsed_ms() >= eff_soft {
                     break;
                 }
             }
-            if self.limits.max_depth.is_none() && best_score.abs() >= MATE_BOUND {
+            if !self.is_pondering()
+                && self.limits.max_depth.is_none()
+                && best_score.abs() >= MATE_BOUND
+            {
                 break;
             }
+        }
+
+        // UCI ponder compliance: never emit `bestmove` until `ponderhit` or `stop` arrives.
+        while !self.is_helper && self.is_pondering() && !self.is_stopped() {
+            std::thread::sleep(Duration::from_millis(1));
         }
 
         SearchResult {
@@ -535,6 +630,22 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             depth: completed_depth,
             nodes: self.nodes,
             pv: best_pv,
+        }
+    }
+
+    #[inline]
+    fn is_pondering(&self) -> bool {
+        self.limits
+            .ponder
+            .as_ref()
+            .is_some_and(|p| p.is_pondering())
+    }
+
+    #[inline]
+    fn effective_elapsed_ms(&self) -> u64 {
+        match &self.limits.ponder {
+            Some(p) => p.effective_elapsed_ms(self.start_time),
+            None => self.start_time.elapsed().as_millis() as u64,
         }
     }
 
@@ -584,8 +695,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 self.aborted = true;
                 return true;
             }
-            if let Some(hard) = self.limits.hard_time_ms
-                && self.start_time.elapsed().as_millis() as u64 >= hard
+            if !self.is_pondering()
+                && let Some(hard) = self.limits.hard_time_ms
+                && self.effective_elapsed_ms() >= hard
             {
                 self.aborted = true;
                 return true;
@@ -802,6 +914,33 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     _ => {}
                 }
             }
+        }
+
+        // In-search Syzygy WDL tablebase probe (active only when external .rtbw tables are loaded).
+        if !is_root
+            && excluded.is_none()
+            && depth >= self.tb_probe_depth
+            && let Some(tb) = self.tablebase
+            && let Some(wdl) = tb.probe_syzygy_wdl(pos)
+        {
+            let (tb_score, tb_bound) = match wdl {
+                Wdl::Win => (wdl.to_score(ply), Bound::Lower),
+                Wdl::Loss => (wdl.to_score(ply), Bound::Upper),
+                Wdl::Draw | Wdl::CursedWin | Wdl::BlessedLoss => (0, Bound::Exact),
+            };
+            if self.config.use_tt {
+                self.tt.store(
+                    hash,
+                    ply,
+                    Move::NONE,
+                    tb_score,
+                    None,
+                    depth,
+                    tb_bound,
+                    tt_pv,
+                );
+            }
+            return tb_score;
         }
 
         // Static evaluation + multi-factor correction history + improving heuristic.
@@ -1568,6 +1707,24 @@ mod tests {
         assert_eq!(format_uci_score(MATE_SCORE - 3), "mate 2");
         assert_eq!(format_uci_score(-(MATE_SCORE - 2)), "mate -1");
         assert_eq!(format_uci_score(-(MATE_SCORE - 4)), "mate -2");
+
+        let (w0, d0, l0) = format_uci_wdl(0);
+        assert_eq!(w0, l0);
+        assert_eq!(w0 + d0 + l0, 1000);
+        assert!(d0 > 800);
+        let (wp, dp, lp) = format_uci_wdl(175);
+        let (wn, dn, ln) = format_uci_wdl(-175);
+        assert_eq!((wp, dp, lp), (ln, dn, wn));
+        assert_eq!(wp + dp + lp, 1000);
+        assert!((495..=505).contains(&wp));
+        assert_eq!(format_uci_wdl(MATE_SCORE - 1), (1000, 0, 0));
+        assert_eq!(format_uci_wdl(-(MATE_SCORE - 1)), (0, 0, 1000));
+
+        let ps = PonderState::default();
+        assert!(ps.is_pondering());
+        ps.hit();
+        assert!(!ps.is_pondering());
+        assert!(ps.effective_elapsed_ms(Instant::now()) <= 5);
     }
 
     fn noop_info(_: &IterationInfo) {}
@@ -1661,6 +1818,45 @@ mod tests {
         // Node-TM reduces time when best move dominates nodes, extends when contested.
         assert!(adjusted_soft_limit(1000, Some(3000), 6, 2, 0, Some(0.95)) < 700);
         assert!(adjusted_soft_limit(1000, Some(3000), 6, 2, 0, Some(0.20)) > 1300);
+    }
+
+    #[test]
+    fn formats_wdl_and_ponder_state_basics() {
+        assert_eq!(format_uci_wdl(20_000), (1000, 0, 0));
+        assert_eq!(format_uci_wdl(-20_000), (0, 0, 1000));
+        let (w0, d0, l0) = format_uci_wdl(0);
+        assert_eq!(w0, l0);
+        assert_eq!(w0 + d0 + l0, 1000);
+        assert!(d0 > 800);
+        let (wp, dp, lp) = format_uci_wdl(175);
+        let (wn, dn, ln) = format_uci_wdl(-175);
+        assert_eq!(wp + dp + lp, 1000);
+        assert_eq!((wp, dp, lp), (ln, dn, wn));
+
+        let ps = Arc::new(PonderState::default());
+        assert!(ps.is_pondering());
+        let ps_bg = Arc::clone(&ps);
+        let hitter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(8));
+            ps_bg.hit();
+        });
+        let mut pos = Position::startpos();
+        let tt = TranspositionTable::with_entries(256);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut s = Searcher::new(&PestoEvaluator, &tt, stop, &[]);
+        let res = s.search(
+            &mut pos,
+            SearchLimits {
+                max_depth: Some(1),
+                ponder: Some(Arc::clone(&ps)),
+                ..Default::default()
+            },
+            noop_info,
+        );
+        hitter.join().unwrap();
+        assert!(!ps.is_pondering());
+        assert!(!res.best_move.is_none());
+        assert!(ps.effective_elapsed_ms(Instant::now()) <= 100);
     }
 
     #[test]
