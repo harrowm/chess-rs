@@ -1152,30 +1152,45 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         if is_pv && i == 0 { false } else { !cut_node },
                     )
                 } else {
-                    // 8. Late Move Reductions (LMR).
+                    // 8. Late Move Reductions (LMR) for quiet moves and late non-PV captures.
                     let mut reduction = 0i32;
                     let lmr_min_move = if is_pv { 3 } else { 2 };
                     if self.config.use_lmr
                         && depth >= 3
                         && i >= lmr_min_move
-                        && is_quiet
                         && !in_check
                         && !gives_check
                     {
-                        reduction = lmr_reduction(depth, i + 1);
-                        if is_pv {
-                            reduction -= 1;
-                        } else if !improving {
-                            reduction += 1;
+                        if is_quiet {
+                            reduction = lmr_reduction(depth, i + 1);
+                            if is_pv {
+                                reduction -= 1;
+                            } else if !improving {
+                                reduction += 1;
+                            }
+                            if cut_node {
+                                reduction += 1;
+                            }
+                            if !tt_move.is_none()
+                                && (tt_move.is_capture() || tt_move.is_promotion())
+                            {
+                                reduction += 1;
+                            }
+                            if is_killer_or_counter {
+                                reduction -= 1;
+                            }
+                            reduction -= quiet_hist / 8192;
+                            reduction = reduction.clamp(0, i32::from(new_depth.saturating_sub(1)));
+                        } else if !is_pv && mv.is_capture() && !mv.is_promotion() {
+                            let cap_hist = victim
+                                .map_or(0, |v| self.heuristics.capture_score(attacker, mv.to(), v));
+                            reduction = lmr_reduction(depth, i + 1) / 2;
+                            if cut_node {
+                                reduction += 1;
+                            }
+                            reduction -= cap_hist / 8192;
+                            reduction = reduction.clamp(0, i32::from(new_depth.saturating_sub(1)));
                         }
-                        if cut_node {
-                            reduction += 1;
-                        }
-                        if is_killer_or_counter {
-                            reduction -= 1;
-                        }
-                        reduction -= quiet_hist / 8192;
-                        reduction = reduction.clamp(0, i32::from(new_depth.saturating_sub(1)));
                     }
 
                     let reduced_depth = new_depth - reduction as u8;
