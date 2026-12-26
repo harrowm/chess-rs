@@ -779,6 +779,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         let mut tt_depth = 0u8;
         let mut tt_bound = None;
         let mut tt_score = 0i32;
+        let mut tt_pv = is_pv;
 
         if self.config.use_tt
             && excluded.is_none()
@@ -789,6 +790,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             tt_depth = hit.depth;
             tt_bound = Some(hit.bound);
             tt_score = hit.score;
+            tt_pv |= hit.tt_pv;
             if hit.score.abs() < MATE_BOUND {
                 tt_hit_score = Some((hit.score, hit.bound));
             }
@@ -847,7 +849,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             // 1. Reverse Futility Pruning (Static Null Move Pruning).
             if self.config.use_rfp && depth <= RFP_MAX_DEPTH {
                 let eff_depth = i32::from(depth) - i32::from(improving);
-                let margin = RFP_MARGIN_PER_DEPTH * eff_depth.max(0);
+                let margin = RFP_MARGIN_PER_DEPTH * eff_depth.max(0) + 25 * i32::from(tt_pv);
                 if static_eval - margin >= beta {
                     return static_eval;
                 }
@@ -968,6 +970,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                                         Some(raw_eval),
                                         pc_depth + 1,
                                         Bound::Lower,
+                                        tt_pv,
                                     );
                                 }
                                 break 'probcut Some(pc_score);
@@ -1187,13 +1190,14 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     {
                         if is_quiet {
                             reduction = lmr_reduction(depth, i + 1);
-                            if is_pv {
+                            if tt_pv {
                                 reduction -= 1;
-                            } else if !improving {
+                            }
+                            if !is_pv && !improving {
                                 reduction += 1;
                             }
                             if cut_node {
-                                reduction += 1;
+                                reduction += 1 + i32::from(!tt_pv);
                             }
                             if !tt_move.is_none()
                                 && (tt_move.is_capture() || tt_move.is_promotion())
@@ -1209,8 +1213,11 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                             let cap_hist = victim
                                 .map_or(0, |v| self.heuristics.capture_score(attacker, mv.to(), v));
                             reduction = lmr_reduction(depth, i + 1) / 2;
+                            if tt_pv {
+                                reduction -= 1;
+                            }
                             if cut_node {
-                                reduction += 1;
+                                reduction += 1 + i32::from(!tt_pv);
                             }
                             reduction -= cap_hist / 8192;
                             reduction = reduction.clamp(0, i32::from(new_depth.saturating_sub(1)));
@@ -1343,8 +1350,16 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 );
             }
             let stored_eval = if in_check { None } else { Some(raw_eval) };
-            self.tt
-                .store(hash, ply, best_move, best_score, stored_eval, depth, bound);
+            self.tt.store(
+                hash,
+                ply,
+                best_move,
+                best_score,
+                stored_eval,
+                depth,
+                bound,
+                tt_pv,
+            );
         }
 
         best_score
@@ -1364,11 +1379,13 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         let hash = pos.hash();
         let mut tt_move = Move::NONE;
         let mut tt_eval = None;
+        let mut tt_pv = beta - alpha > 1;
         if self.config.use_tt
             && let Some(hit) = self.tt.probe(hash, ply)
         {
             tt_move = hit.best_move;
             tt_eval = hit.static_eval;
+            tt_pv |= hit.tt_pv;
             match hit.bound {
                 Bound::Exact => return hit.score,
                 Bound::Lower if hit.score >= beta => return hit.score,
@@ -1484,7 +1501,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 Bound::Upper
             };
             self.tt
-                .store(hash, ply, best_move, q_result, raw_sp_eval, 0, bound);
+                .store(hash, ply, best_move, q_result, raw_sp_eval, 0, bound, tt_pv);
         }
         q_result
     }
