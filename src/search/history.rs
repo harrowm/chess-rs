@@ -17,8 +17,7 @@ const CONT_TABLE_LEN: usize = CONT_PREV_SLOTS * CONT_CURR_SLOTS;
 /// Entries per side in the pawn-structure static-eval correction history table (power of two).
 const CORR_SIZE: usize = 16_384;
 const CORR_MASK: usize = CORR_SIZE - 1;
-const CORR_GRAIN: i32 = 256;
-const CORR_LIMIT: i32 = 1024 * CORR_GRAIN / 64;
+const CORR_LIMIT: i32 = 4096;
 
 /// Compact key `(color, piece, to)` identifying a prior move for 1-ply / 2-ply continuation history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,13 +352,13 @@ impl HistoryTables {
     }
 }
 
-/// Depth-weighted moving-average update for a single static-eval correction history entry.
+/// Residual gravity-dampened update for a single static-eval correction history entry.
 #[inline]
 fn update_corr_entry(entry: &mut i16, depth: u8, diff: i32) {
     let weight = (i32::from(depth) + 1).min(16);
-    let scaled_diff = (diff * 32).clamp(-CORR_LIMIT, CORR_LIMIT);
+    let bonus = ((diff * weight) / 8).clamp(-CORR_LIMIT / 4, CORR_LIMIT / 4);
     let curr = i32::from(*entry);
-    let next = (curr * (CORR_GRAIN - weight) + scaled_diff * weight) / CORR_GRAIN;
+    let next = curr + bonus - (curr * bonus.abs()) / CORR_LIMIT;
     *entry = next.clamp(-CORR_LIMIT, CORR_LIMIT) as i16;
 }
 

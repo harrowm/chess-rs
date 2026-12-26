@@ -1357,7 +1357,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     np_hashes,
                     prev1,
                     depth,
-                    best_score - raw_eval,
+                    best_score - corrected_eval,
                 );
             }
             let stored_eval = if in_check { None } else { Some(raw_eval) };
