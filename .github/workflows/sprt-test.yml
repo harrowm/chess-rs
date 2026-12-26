@@ -120,6 +120,8 @@ jobs:
           make -C tools/fastchess/app -j"$(nproc)" NATIVE=-march=x86-64 BINARY_PATH=../
           cp tools/fastchess/fastchess bin/fastchess
           chmod +x bin/chess-rs-base bin/chess-rs-new bin/fastchess
+          (cd base && ./scripts/fetch_uho.sh)
+          cp base/testdata/UHO_Lichess_4852_v1.epd bin/UHO_Lichess_4852_v1.epd
           ./bin/chess-rs-base bench 11
           ./bin/chess-rs-new bench 11
 
@@ -148,10 +150,11 @@ jobs:
           name: sprt-binaries
           path: bin
 
-      - name: Fetch UHO_Lichess_4852_v1.epd
+      - name: Prepare binaries and UHO_Lichess_4852_v1.epd
         run: |
           chmod +x bin/chess-rs-base bin/chess-rs-new bin/fastchess
-          ./scripts/fetch_uho.sh
+          mkdir -p testdata
+          cp bin/UHO_Lichess_4852_v1.epd testdata/UHO_Lichess_4852_v1.epd
 
       - name: Run fastchess shard (${{ needs.build.outputs.rounds_per_shard }} pairs)
         run: |
