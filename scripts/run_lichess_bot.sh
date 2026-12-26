@@ -60,9 +60,10 @@ if [ ! -x "$BOT_DIR/.venv/bin/python" ]; then
   "$BOT_DIR/.venv/bin/pip" install -r "$BOT_DIR/requirements.txt"
 fi
 
-RUNTIME_CFG="$(mktemp /tmp/chess-rs-lichess-bot.XXXXXX.yml)"
-chmod 600 "$RUNTIME_CFG"
-trap 'rm -f "$RUNTIME_CFG"' EXIT
+RUNTIME_DIR="$(mktemp -d /tmp/chess-rs-lichess-bot.XXXXXX)"
+chmod 700 "$RUNTIME_DIR"
+RUNTIME_CFG="$RUNTIME_DIR/config.yml"
+trap 'rm -rf "$RUNTIME_DIR"' EXIT
 
 python3 - "$TEMPLATE" "$RUNTIME_CFG" "$REPO_ROOT" "$TOKEN" <<'PY'
 import sys
