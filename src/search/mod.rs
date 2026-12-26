@@ -831,7 +831,15 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             .clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
         };
         self.static_evals[ply] = corrected_eval;
-        let improving = !in_check && ply >= 2 && corrected_eval > self.static_evals[ply - 2];
+        let improving = if in_check {
+            false
+        } else if ply >= 2 && self.static_evals[ply - 2] != -INFINITY {
+            corrected_eval > self.static_evals[ply - 2]
+        } else if ply >= 4 && self.static_evals[ply - 4] != -INFINITY {
+            corrected_eval > self.static_evals[ply - 4]
+        } else {
+            false
+        };
 
         // Refine static eval using a tighter TT bound when available (improves pruning precision).
         let mut static_eval = corrected_eval;
@@ -1042,6 +1050,12 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 let mut prune_if_not_check = false;
                 if can_prune_candidate {
                     if is_quiet {
+                        let base_lmr = if self.config.use_lmr && depth >= 3 && i >= 2 {
+                            lmr_reduction(depth, i + 1)
+                        } else {
+                            0
+                        };
+                        let lmr_depth = (i32::from(depth) - base_lmr).max(0);
                         // 5. Late Move Pruning (LMP).
                         if self.config.use_lmp
                             && depth <= LMP_MAX_DEPTH
@@ -1049,34 +1063,31 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         {
                             prune_if_not_check = true;
                         }
-                        // 6. Futility Pruning.
+                        // 6. LMR-depth Futility Pruning.
                         if self.config.use_futility
-                            && depth <= FUTILITY_MAX_DEPTH
-                            && static_eval + FUTILITY_BASE + FUTILITY_PER_DEPTH * i32::from(depth)
-                                <= alpha
+                            && lmr_depth <= i32::from(FUTILITY_MAX_DEPTH)
+                            && static_eval + FUTILITY_BASE + FUTILITY_PER_DEPTH * lmr_depth <= alpha
                         {
                             prune_if_not_check = true;
                         }
-                        // 6b. History leaf pruning for deeply negative quiet moves at shallow depth.
+                        // 6b. LMR-depth History leaf pruning for deeply negative quiet moves.
                         if !prune_if_not_check
                             && !is_killer_or_counter
-                            && depth <= HISTORY_PRUNE_MAX_DEPTH
+                            && lmr_depth <= i32::from(HISTORY_PRUNE_MAX_DEPTH)
                             && quiet_count > 0
-                            && quiet_hist < HISTORY_PRUNE_MARGIN * i32::from(depth)
+                            && quiet_hist < HISTORY_PRUNE_MARGIN * lmr_depth.max(1)
                         {
                             prune_if_not_check = true;
                         }
-                        // 7a. Main-search SEE quiet pruning (drops moves that immediately hang pieces).
+                        // 7a. LMR-depth SEE quiet pruning (drops moves that immediately hang pieces).
                         if !prune_if_not_check
                             && self.config.use_see_pruning
-                            && depth <= SEE_PRUNE_MAX_DEPTH
-                            && !see_ge(
-                                pos,
-                                mv,
-                                -SEE_QUIET_MARGIN_SQ * i32::from(depth) * i32::from(depth),
-                            )
+                            && lmr_depth <= i32::from(SEE_PRUNE_MAX_DEPTH)
                         {
-                            prune_if_not_check = true;
+                            let see_d = lmr_depth.max(1);
+                            if !see_ge(pos, mv, -SEE_QUIET_MARGIN_SQ * see_d * see_d) {
+                                prune_if_not_check = true;
+                            }
                         }
                     } else if self.config.use_see_pruning
                         && mv.is_capture()
