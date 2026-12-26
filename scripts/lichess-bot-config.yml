@@ -83,7 +83,7 @@ correspondence:
   ponder: false
 
 challenge:
-  concurrency: 1
+  concurrency: 2
   games_reserved_for_humans: 0
   sort_by: "best"
   preference: "none"
@@ -113,16 +113,17 @@ greeting:
 
 matchmaking:
   allow_matchmaking: true
-  allow_during_games: false
+  allow_during_games: true
   challenge_variant: "standard"
-  challenge_timeout: 2
+  challenge_timeout: 1
   challenge_initial_time:
     - 60
     - 180
   challenge_increment:
     - 1
     - 2
-  opponent_rating_difference: 1500
+  opponent_min_rating: 2400
+  opponent_rating_difference: 800
   rating_preference: "high"
   challenge_mode: "rated"
   challenge_filter: "coarse"
