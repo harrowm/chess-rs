@@ -3,7 +3,7 @@
 ![Tests](badges/tests.svg)
 ![Coverage](badges/coverage.svg)
 
-A highly efficient, clean-room UCI chess engine written in pure safe Rust (`#![forbid(unsafe_code)]`) — rated **`~3491 ± 10` CCRL Blitz (1-CPU)** / **`~3610+` (4-CPU Lazy SMP)**.
+A highly efficient, clean-room UCI chess engine written in pure safe Rust (`#![forbid(unsafe_code)]`) — rated **`~3568 ± 9` CCRL Blitz (1-CPU)** / **`~3685+` (4-CPU Lazy SMP)**.
 
 `chess-rs` is a **headless backend chess engine** — it has no built-in graphical board of its own
 and instead communicates over the standard **UCI (Universal Chess Interface)** protocol so you can
@@ -12,9 +12,9 @@ BanksiaGUI, Nibbler, or a Lichess bot.
 
 ## Estimated Playing Strength
 
-- **1-CPU CCRL Blitz Calibration (`Threads = 1`, `Hash = 16 MB`, `8+0.08s`, 2,856 disjoint UHO games):**
-  **`~3491 ± 10` CCRL Blitz** *(Stage 10A Gen-6 `wdl=0.08, sb=80` 117M-position Kaggle GPU `bullet` NNUE: beat `Stash v36.0` (~3390 CCRL Blitz) by **`+100.79 ± 9.53 Elo`** (`95% CI [3481, 3500]`): `W: 1367, L: 561, D: 928 (64.11%)`, `Ptnml [26, 155, 501, 479, 267]`, `LOS 100.0%`; **`+56.50 ± 9.80 Elo`** STC SPRT over `v0.4.0` `3440 ± 9.5`, up **`+158 Elo`** over `v0.3.0`)*
-- **4-CPU (`Threads = 4`, Lazy SMP):** **~3610+ CCRL Blitz** *(1-CPU already reaches `3491 ± 10`; Lazy SMP adds `+120–160 Elo` on 4 cores)*
+- **1-CPU CCRL Blitz Calibration (`Threads = 1`, `Hash = 16 MB`, `8+0.08s`, 3,024 disjoint UHO games):**
+  **`~3568 ± 9` CCRL Blitz** *(Stage 10B search/speed + Stage 10C Gen-7 `236.6M` combined `HL=512` `wdl=0.08, sb=100` Kaggle GPU `bullet` NNUE with Finny Table: beat `Stash v37.0` (~3431 CCRL Blitz) by **`+136.97 ± 9.19 Elo`** (`95% CI [3559, 3577]`): `W: 1588, L: 454, D: 982 (68.75%)`, `Ptnml [13, 107, 452, 613, 327]`, `LOS 100.0%`; **`+77 Elo`** over `v0.4.1`, **`+128 Elo`** over `v0.4.0`, and **`+235 Elo`** over `v0.3.0`)*
+- **4-CPU (`Threads = 4`, Lazy SMP):** **~3685+ CCRL Blitz** *(1-CPU already reaches `3568 ± 9`; Lazy SMP adds `+115–145 Elo` on 4 cores)*
 - Adding a Polyglot opening book (`gm2001.bin`) pushes practical game strength higher still. See [docs/benchmarks.md](docs/benchmarks.md) for the full milestone-by-milestone progression.
 
 ## Playing in En Croissant
@@ -42,25 +42,29 @@ BanksiaGUI, Nibbler, or a Lichess bot.
 - **High-speed bitboard core (`src/board/`):** Custom 64-bit bitboards, Magic Bitboards,
   compact `Move(u16)`, stack-allocated `MoveList`, incremental Zobrist + pawn hashes — **508M NPS**
   on Kiwipete Perft 5 and **435M NPS** on Startpos Perft 6 in pure safe Rust.
-- **Modern alpha-beta search (`src/search/`):** Principal Variation Search (PVS), aspiration
-  windows, lockless 16-byte XOR-verified Transposition Table, Static Exchange Evaluation (SEE),
-  staged move ordering (TT, MVV-LVA/SEE, killers, countermove, butterfly + 1-ply/2-ply continuation
-  history, capture history with malus), persistent cross-move history tables, pawn-structure
-  static-eval correction history (`CorrHist`), check extensions, per-line-capped Singular
-  Extensions & Multi-Cut, ProbCut, RFP, razoring, NMP, IIR, LMR, LMP, history leaf pruning,
-  futility & quiet/capture SEE pruning, and **Lazy SMP** multi-threading (`Threads` UCI option).
+- **Modern alpha-beta search (`src/search/`):** Principal Variation Search (PVS), tight NNUE
+  aspiration windows (`delta = 14`, fail-high depth reduction), lockless 16-byte XOR-verified
+  Transposition Table with 1-bit `tt_pv` tracking and depth-0 quiescence storage, Static Exchange
+  Evaluation (SEE), staged lazy `MovePicker` with LIFO-pooled zero-`memset` `PlyScratch` buffers
+  (TT, lazy-SEE good captures, killers, countermove, butterfly + 1/2/4-ply continuation history
+  with linear depth bonus, capture history with malus), persistent cross-move history tables,
+  residual gravity multi-factor static-eval correction history (`CorrHist`), check extensions,
+  per-line-capped Singular Extensions (single & double) & Multi-Cut, ProbCut, RFP, razoring, NMP,
+  IIR, cut-node/TT-capture/capture LMR, LMP, LMR-depth futility/history/SEE quiet pruning,
+  clock-neutral node-TM, and **Lazy SMP** multi-threading (`Threads` UCI option).
 - **Flexible evaluation (`src/eval/`):**
-  - Default quantized perspective **`(8×768 -> 256)x2 -> 8` SCReLU NNUE** (`UseNNUE = true`, 8
-    horizontally-mirrored king buckets × 8 material-count output buckets, `QB = 128`) with
-    per-perspective lazy deferred incremental accumulators, portable `i16 -> i32` auto-vectorized
-    SCReLU (`smlal` on ARM64 NEON / `vpmaddwd` on x86-64 AVX2, zero `unsafe`), 50-move urgency
-    decay, an embedded Stage 9 self-play-trained network
-    ([nnue_default.cnue](src/eval/nnue_default.cnue), `3.01 MiB` `CNUE` v3, trained on **117.36M**
-    globally shuffled Stage 7/8 self-play positions generated across GitHub Actions + CircleCI and
-    trained for 60 superbatches with `jw1912/bullet` CUDA on Kaggle GPU), runtime loading
-    (`EvalFile`), a pure-Rust multi-threaded **parallel factorized AdamW NNUE trainer**
-    (`chess-rs train-nnue`), a Kaggle GPU CUDA trainer (`kaggle/bullet/`), and sharded CI datagen
-    workflows ([.github/workflows/train-nnue.yml](.github/workflows/train-nnue.yml),
+  - Default quantized perspective **`(8×768 -> 512)x2 -> 8` SCReLU NNUE** (`UseNNUE = true`, 8
+    horizontally-mirrored king buckets × 8 material-count output buckets, `QB = 128`) with a
+    32-entry `[perspective][mirror][king_bucket]` **Finny Table** and 3-state lazy deferred
+    incremental accumulators, portable `i16 -> i32` chunked auto-vectorized SCReLU (`smlal` on
+    ARM64 NEON / `vpmaddwd` on x86-64 AVX2, zero `unsafe`), 50-move urgency decay, an embedded
+    Stage 10C self-play-trained network ([nnue_default.cnue](src/eval/nnue_default.cnue),
+    `6.02 MiB` `CNUE` v3, trained on **236.60M** globally shuffled Gen-6 + Gen-7 self-play
+    positions generated across GitHub Actions + CircleCI and trained for 100 superbatches at
+    `wdl = 0.08` with `jw1912/bullet` CUDA on Kaggle Tesla T4 GPU), runtime loading (`EvalFile`),
+    a pure-Rust multi-threaded **parallel factorized AdamW NNUE trainer** (`chess-rs train-nnue`),
+    a Kaggle GPU CUDA trainer (`kaggle/bullet/`), and sharded CI datagen workflows
+    ([.github/workflows/train-nnue.yml](.github/workflows/train-nnue.yml),
     [.circleci/config.yml](.circleci/config.yml)).
   - Selectable **Tapered HCE** (`UseNNUE = false`) with jointly 818-parameter Texel-tuned PST+HCE
     weights, lockless `PawnTable`, pawn structure, passed-pawn dynamics (Tarrasch rook-behind-passer,
