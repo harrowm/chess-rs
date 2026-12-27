@@ -80,6 +80,8 @@ struct CliArgs {
     wdl_weight: f32,
     threads: usize,
     save_rate: usize,
+    resume_dir: Option<String>,
+    start_superbatch: usize,
 }
 
 fn parse_args() -> CliArgs {
@@ -99,6 +101,8 @@ fn parse_args() -> CliArgs {
         wdl_weight: 0.50,
         threads: 4,
         save_rate: 10,
+        resume_dir: None,
+        start_superbatch: 1,
     };
 
     let mut it = env::args().skip(1);
@@ -143,6 +147,12 @@ fn parse_args() -> CliArgs {
             }
             "--save-rate" => {
                 args.save_rate = next_val(&mut it, "--save-rate").parse().unwrap();
+            }
+            "--resume" => {
+                args.resume_dir = Some(next_val(&mut it, "--resume"));
+            }
+            "--start-superbatch" => {
+                args.start_superbatch = next_val(&mut it, "--start-superbatch").parse().unwrap();
             }
             other => panic!("unknown flag: {other}"),
         }
@@ -285,13 +295,21 @@ fn main() {
     trainer.optimiser.set_params_for_weight("l0f", ft_clip);
     trainer.optimiser.set_params_for_weight("l1w", out_clip);
 
+    if let Some(ref resume_path) = args.resume_dir {
+        println!(
+            "Resuming from checkpoint {} at superbatch {}/{}",
+            resume_path, args.start_superbatch, args.superbatches
+        );
+        trainer.load_from_checkpoint(resume_path);
+    }
+
     let schedule = TrainingSchedule {
         net_id: args.net_id.clone(),
         eval_scale: 400.0,
         steps: TrainingSteps {
             batch_size: args.batch_size,
             batches_per_superbatch: args.batches_per_superbatch,
-            start_superbatch: 1,
+            start_superbatch: args.start_superbatch,
             end_superbatch: args.superbatches,
         },
         wdl_scheduler: wdl::ConstantWDL {
