@@ -106,7 +106,7 @@ challenge:
   max_simultaneous_games_per_user: 3
 
 greeting:
-  hello: "Hi {opponent}! I'm {me}, powered by chess-rs (pure safe Rust, ~3568 CCRL Blitz 1-CPU). Good luck!"
+  hello: "Hi {opponent}! I'm {me}, powered by chess-rs (pure safe Rust, HL=768 NNUE, ~3576 CCRL Blitz 1-CPU). Good luck!"
   goodbye: "Good game!"
   hello_spectators: "Welcome! {me} runs chess-rs (pure safe Rust NNUE engine: https://github.com/harrowm/chess-rs)."
   goodbye_spectators: "Thanks for watching!"
@@ -115,7 +115,7 @@ matchmaking:
   allow_matchmaking: true
   allow_during_games: false
   challenge_variant: "standard"
-  challenge_timeout: 5
+  challenge_timeout: 15
   challenge_initial_time:
     - 60
     - 180
