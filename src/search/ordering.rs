@@ -155,10 +155,14 @@ impl MovePicker {
                 }
                 PickerStage::GenerateCaptures => {
                     pos.generate_captures(&mut scratch.moves);
-                    for (i, mv) in scratch.moves.iter().enumerate() {
+                    let mut write = 0usize;
+                    let total = scratch.moves.len();
+                    for read in 0..total {
+                        let mv = scratch.moves.as_slice()[read];
                         if mv == self.tt_move || mv == self.excluded {
-                            scratch.scores[i] = i32::MIN;
-                        } else if mv.is_capture() {
+                            continue;
+                        }
+                        let score = if mv.is_capture() {
                             let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
                             let victim = if mv.is_en_passant() {
                                 Piece::Pawn
@@ -168,22 +172,23 @@ impl MovePicker {
                             let mvv_lva =
                                 SEE_VALUE[victim.index()] * 16 - SEE_VALUE[attacker.index()];
                             let cap_hist = history.capture_score(attacker, mv.to(), victim);
-                            scratch.scores[i] = GOOD_CAPTURE_BASE + mvv_lva + cap_hist;
+                            GOOD_CAPTURE_BASE + mvv_lva + cap_hist
                         } else {
-                            scratch.scores[i] = QUEEN_PROMO_SCORE;
-                        }
+                            QUEEN_PROMO_SCORE
+                        };
+                        scratch.moves.as_mut_slice()[write] = mv;
+                        scratch.scores[write] = score;
+                        write += 1;
                     }
+                    scratch.moves.truncate(write);
                     self.idx = 0;
                     self.stage = PickerStage::GoodCaptures;
                 }
                 PickerStage::GoodCaptures => {
                     while self.idx < scratch.moves.len() {
-                        let (mv, score) =
+                        let (mv, _score) =
                             pick_next(scratch.moves.as_mut_slice(), &mut scratch.scores, self.idx);
                         self.idx += 1;
-                        if score == i32::MIN {
-                            break;
-                        }
                         if mv.is_capture() && !see_ge(pos, mv, 0) {
                             if self.bad_len < MAX_BAD_CAPTURES {
                                 scratch.bad_captures[self.bad_len] = mv;
@@ -253,22 +258,29 @@ impl MovePicker {
                     pos.generate_quiets(&mut scratch.moves);
                     let us = pos.side_to_move();
                     let threats = self.threats(pos);
-                    for (i, mv) in scratch.moves.iter().enumerate() {
+                    let mut write = 0usize;
+                    let total = scratch.moves.len();
+                    for read in 0..total {
+                        let mv = scratch.moves.as_slice()[read];
                         if mv == self.tt_move
                             || mv == self.excluded
                             || mv == self.killers[0]
                             || mv == self.killers[1]
                             || mv == self.counter
                         {
-                            scratch.scores[i] = i32::MIN;
-                        } else if mv.is_capture() || mv.is_promotion() {
-                            scratch.scores[i] = UNDERPROMO_SCORE;
+                            continue;
+                        }
+                        let score = if mv.is_capture() || mv.is_promotion() {
+                            UNDERPROMO_SCORE
                         } else {
                             let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
-                            scratch.scores[i] =
-                                history.combined_quiet_score(us, mv, attacker, threats, self.cont);
-                        }
+                            history.combined_quiet_score(us, mv, attacker, threats, self.cont)
+                        };
+                        scratch.moves.as_mut_slice()[write] = mv;
+                        scratch.scores[write] = score;
+                        write += 1;
                     }
+                    scratch.moves.truncate(write);
                     self.idx = 0;
                     self.stage = PickerStage::Quiets;
                 }
@@ -277,14 +289,12 @@ impl MovePicker {
                         let (mv, score) =
                             pick_next(scratch.moves.as_mut_slice(), &mut scratch.scores, self.idx);
                         self.idx += 1;
-                        if score != i32::MIN {
-                            let quiet_hist = if !mv.is_capture() && !mv.is_promotion() {
-                                Some(score)
-                            } else {
-                                None
-                            };
-                            return Some(PickedMove { mv, quiet_hist });
-                        }
+                        let quiet_hist = if !mv.is_capture() && !mv.is_promotion() {
+                            Some(score)
+                        } else {
+                            None
+                        };
+                        return Some(PickedMove { mv, quiet_hist });
                     }
                     self.bad_idx = 0;
                     self.stage = PickerStage::BadCaptures;
@@ -390,12 +400,14 @@ pub fn score_qsearch_moves(
 /// Partial selection sort: swaps the highest-scoring remaining move into index `start`.
 #[inline]
 pub fn pick_next(moves: &mut [Move], scores: &mut [i32], start: usize) -> (Move, i32) {
+    let len = moves.len().min(scores.len());
     let mut best_idx = start;
     let mut best_score = scores[start];
-    for (i, &sc) in scores.iter().enumerate().take(moves.len()).skip(start + 1) {
+    let tail = &scores[start + 1..len];
+    for (offset, &sc) in tail.iter().enumerate() {
         if sc > best_score {
             best_score = sc;
-            best_idx = i;
+            best_idx = start + 1 + offset;
         }
     }
     if best_idx != start {

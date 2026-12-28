@@ -324,6 +324,8 @@ pub struct Searcher<'a, E: Evaluator> {
     nnue_deltas: [NnueMoveDelta; MAX_PLY],
     nnue_white_state: [u8; MAX_PLY],
     nnue_black_state: [u8; MAX_PLY],
+    nnue_white_slot: [u8; MAX_PLY],
+    nnue_black_slot: [u8; MAX_PLY],
     finny: Option<FinnyTable>,
     root_nodes: Box<[u64; 4096]>,
     // Intentionally boxed so `pop()`/`push()` moves an 8-byte pointer instead of 3.5 KB.
@@ -411,6 +413,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             nnue_deltas: [NnueMoveDelta::NULL; MAX_PLY],
             nnue_white_state: [0; MAX_PLY],
             nnue_black_state: [0; MAX_PLY],
+            nnue_white_slot: std::array::from_fn(|i| i as u8),
+            nnue_black_slot: std::array::from_fn(|i| i as u8),
             finny,
             root_nodes: Box::new([0; 4096]),
             scratch_pool: (0..MAX_PLY + 32)
@@ -505,6 +509,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             );
             self.nnue_white_state[0] = 1;
             self.nnue_black_state[0] = 1;
+            self.nnue_white_slot[0] = 0;
+            self.nnue_black_slot[0] = 0;
         }
         if self.config.use_tt && !self.is_helper {
             self.tt.new_search();
@@ -742,9 +748,10 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     k -= 1;
                 }
                 if self.nnue_white_state[k] == 2 {
+                    let dst_slot = usize::from(self.nnue_white_slot[ply]);
                     let finny = self.finny.as_mut().expect("finny initialized for NNUE");
                     finny.refresh_side(
-                        &mut self.nnue_stack[ply].white,
+                        &mut self.nnue_stack[dst_slot].white,
                         pos,
                         crate::board::types::Color::White,
                         net,
@@ -752,10 +759,12 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     self.nnue_white_state[ply] = 1;
                 } else {
                     for p in k..ply {
-                        let (left, right) = self.nnue_stack.split_at_mut(p + 1);
+                        let src_slot = usize::from(self.nnue_white_slot[p]);
+                        let dst_slot = usize::from(self.nnue_white_slot[p + 1]);
+                        let (left, right) = self.nnue_stack.split_at_mut(dst_slot);
                         Accumulator::apply_side_delta(
                             &mut right[0].white,
-                            &left[p].white,
+                            &left[src_slot].white,
                             self.nnue_deltas[p + 1].white,
                             net,
                         );
@@ -769,9 +778,10 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     k -= 1;
                 }
                 if self.nnue_black_state[k] == 2 {
+                    let dst_slot = usize::from(self.nnue_black_slot[ply]);
                     let finny = self.finny.as_mut().expect("finny initialized for NNUE");
                     finny.refresh_side(
-                        &mut self.nnue_stack[ply].black,
+                        &mut self.nnue_stack[dst_slot].black,
                         pos,
                         crate::board::types::Color::Black,
                         net,
@@ -779,10 +789,12 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     self.nnue_black_state[ply] = 1;
                 } else {
                     for p in k..ply {
-                        let (left, right) = self.nnue_stack.split_at_mut(p + 1);
+                        let src_slot = usize::from(self.nnue_black_slot[p]);
+                        let dst_slot = usize::from(self.nnue_black_slot[p + 1]);
+                        let (left, right) = self.nnue_stack.split_at_mut(dst_slot);
                         Accumulator::apply_side_delta(
                             &mut right[0].black,
-                            &left[p].black,
+                            &left[src_slot].black,
                             self.nnue_deltas[p + 1].black,
                             net,
                         );
@@ -791,8 +803,16 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 }
             }
             let bucket = crate::eval::nnue::output_bucket(pos.occupied().count());
+            let w_slot = usize::from(self.nnue_white_slot[ply]);
+            let b_slot = usize::from(self.nnue_black_slot[ply]);
             crate::eval::nnue::apply_fifty_move_decay(
-                self.nnue_stack[ply].evaluate_bucket(pos.side_to_move(), bucket, net),
+                Accumulator::evaluate_sides(
+                    &self.nnue_stack[w_slot].white,
+                    &self.nnue_stack[b_slot].black,
+                    pos.side_to_move(),
+                    bucket,
+                    net,
+                ),
                 pos.halfmove_clock(),
             )
         } else {
@@ -804,6 +824,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
     fn record_nnue_after_move(&mut self, _pos_after: &Position, delta: NnueMoveDelta, ply: usize) {
         if self.eval.as_nnue().is_some() && ply + 1 < MAX_PLY {
             self.nnue_deltas[ply + 1] = delta;
+            self.nnue_white_slot[ply + 1] = (ply + 1) as u8;
+            self.nnue_black_slot[ply + 1] = (ply + 1) as u8;
             self.nnue_white_state[ply + 1] = if delta.refresh_white { 2 } else { 0 };
             self.nnue_black_state[ply + 1] = if delta.refresh_black { 2 } else { 0 };
         }
@@ -813,8 +835,20 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
     fn push_nnue_null(&mut self, ply: usize) {
         if self.eval.as_nnue().is_some() && ply + 1 < MAX_PLY {
             self.nnue_deltas[ply + 1] = NnueMoveDelta::NULL;
-            self.nnue_white_state[ply + 1] = 0;
-            self.nnue_black_state[ply + 1] = 0;
+            if self.nnue_white_state[ply] == 1 {
+                self.nnue_white_slot[ply + 1] = self.nnue_white_slot[ply];
+                self.nnue_white_state[ply + 1] = 1;
+            } else {
+                self.nnue_white_slot[ply + 1] = (ply + 1) as u8;
+                self.nnue_white_state[ply + 1] = 0;
+            }
+            if self.nnue_black_state[ply] == 1 {
+                self.nnue_black_slot[ply + 1] = self.nnue_black_slot[ply];
+                self.nnue_black_state[ply + 1] = 1;
+            } else {
+                self.nnue_black_slot[ply + 1] = (ply + 1) as u8;
+                self.nnue_black_state[ply + 1] = 0;
+            }
         }
     }
 
@@ -1634,7 +1668,19 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
                 let moved_piece = mv.promotion().unwrap_or(attacker);
                 let delta = if self.eval.as_nnue().is_some() {
-                    NnueMoveDelta::from_move(pos, mv)
+                    let cap_piece = if mv.is_capture() && !mv.is_en_passant() {
+                        pos.piece_on(mv.to()).map(|(_, p)| p)
+                    } else {
+                        None
+                    };
+                    NnueMoveDelta::from_parts(
+                        pos.king_square(crate::board::types::Color::White),
+                        pos.king_square(crate::board::types::Color::Black),
+                        us,
+                        attacker,
+                        mv,
+                        cap_piece,
+                    )
                 } else {
                     NnueMoveDelta::NULL
                 };

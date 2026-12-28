@@ -155,18 +155,18 @@ pub(crate) fn apply_fifty_move_decay(score: i32, halfmove_clock: u16) -> i32 {
     }
 }
 
-/// Quantized NNUE weights (`(8x768 -> 512)x2 -> 8`), 64-byte aligned for SIMD loads.
-#[repr(align(64))]
+/// Quantized NNUE weights (`(8x768 -> 768)x2 -> 8`), 64-byte aligned for SIMD loads.
+#[repr(C, align(64))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NnueNetwork {
     /// Output weights `[OUTPUT_BUCKETS][2 * HIDDEN_SIZE]` (`[0..HL]` = stm, `[HL..2*HL]` = nstm).
     pub out_weights: [[i16; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS],
     /// Feature transformer bias `[HIDDEN_SIZE]`.
     pub ft_bias: [i16; HIDDEN_SIZE],
-    /// Feature transformer weights `[INPUT_FEATURES][HIDDEN_SIZE]`.
-    pub ft_weights: Vec<[i16; HIDDEN_SIZE]>,
     /// Output biases `[OUTPUT_BUCKETS]`.
     pub out_bias: [i16; OUTPUT_BUCKETS],
+    /// Feature transformer weights `[INPUT_FEATURES][HIDDEN_SIZE]`.
+    pub ft_weights: Vec<[i16; HIDDEN_SIZE]>,
     /// True when every output weight satisfies `|w| <= 127`, guaranteeing `c * w` fits in `i16`
     /// (`255 * 127 = 32,385 < i16::MAX`) and each 256-wide SCReLU chunk fits in `i32`
     /// (`256 * 255^2 * 127 = 2,114,092,800 < i32::MAX`) for portable NEON/AVX2 auto-vectorization.
@@ -752,11 +752,24 @@ impl Accumulator {
 
     /// Evaluates the SCReLU output head for material `bucket` (`0..OUTPUT_BUCKETS`) from
     /// `side_to_move`'s perspective (centipawns).
+    #[inline]
     #[must_use]
     pub fn evaluate_bucket(&self, side: Color, bucket: usize, net: &NnueNetwork) -> i32 {
+        Self::evaluate_sides(&self.white, &self.black, side, bucket, net)
+    }
+
+    /// Evaluates the SCReLU output head from independent `white` and `black` accumulators.
+    #[must_use]
+    pub fn evaluate_sides(
+        white: &[i16; HIDDEN_SIZE],
+        black: &[i16; HIDDEN_SIZE],
+        side: Color,
+        bucket: usize,
+        net: &NnueNetwork,
+    ) -> i32 {
         let (stm, nstm) = match side {
-            Color::White => (&self.white, &self.black),
-            Color::Black => (&self.black, &self.white),
+            Color::White => (white, black),
+            Color::Black => (black, white),
         };
         let b = bucket.min(OUTPUT_BUCKETS - 1);
         let ow = &net.out_weights[b];
@@ -851,6 +864,45 @@ impl FinnyTable {
         let acc = &mut entry.acc;
         let mut a = 0usize;
         let mut s = 0usize;
+        // Fuse up to 4 adds + 4 subs per pass over `acc[0..HIDDEN_SIZE]` to cut memory traffic.
+        while a + 4 <= n_add && s + 4 <= n_sub {
+            let a0 = &net.ft_weights[usize::from(adds[a])];
+            let a1 = &net.ft_weights[usize::from(adds[a + 1])];
+            let a2 = &net.ft_weights[usize::from(adds[a + 2])];
+            let a3 = &net.ft_weights[usize::from(adds[a + 3])];
+            let s0 = &net.ft_weights[usize::from(subs[s])];
+            let s1 = &net.ft_weights[usize::from(subs[s + 1])];
+            let s2 = &net.ft_weights[usize::from(subs[s + 2])];
+            let s3 = &net.ft_weights[usize::from(subs[s + 3])];
+            for i in 0..HIDDEN_SIZE {
+                acc[i] = acc[i]
+                    .wrapping_add(a0[i])
+                    .wrapping_add(a1[i])
+                    .wrapping_add(a2[i])
+                    .wrapping_add(a3[i])
+                    .wrapping_sub(s0[i])
+                    .wrapping_sub(s1[i])
+                    .wrapping_sub(s2[i])
+                    .wrapping_sub(s3[i]);
+            }
+            a += 4;
+            s += 4;
+        }
+        while a + 2 <= n_add && s + 2 <= n_sub {
+            let a0 = &net.ft_weights[usize::from(adds[a])];
+            let a1 = &net.ft_weights[usize::from(adds[a + 1])];
+            let s0 = &net.ft_weights[usize::from(subs[s])];
+            let s1 = &net.ft_weights[usize::from(subs[s + 1])];
+            for i in 0..HIDDEN_SIZE {
+                acc[i] = acc[i]
+                    .wrapping_add(a0[i])
+                    .wrapping_add(a1[i])
+                    .wrapping_sub(s0[i])
+                    .wrapping_sub(s1[i]);
+            }
+            a += 2;
+            s += 2;
+        }
         while a < n_add && s < n_sub {
             let add_row = &net.ft_weights[usize::from(adds[a])];
             let sub_row = &net.ft_weights[usize::from(subs[s])];
@@ -860,12 +912,40 @@ impl FinnyTable {
             a += 1;
             s += 1;
         }
+        while a + 4 <= n_add {
+            let a0 = &net.ft_weights[usize::from(adds[a])];
+            let a1 = &net.ft_weights[usize::from(adds[a + 1])];
+            let a2 = &net.ft_weights[usize::from(adds[a + 2])];
+            let a3 = &net.ft_weights[usize::from(adds[a + 3])];
+            for i in 0..HIDDEN_SIZE {
+                acc[i] = acc[i]
+                    .wrapping_add(a0[i])
+                    .wrapping_add(a1[i])
+                    .wrapping_add(a2[i])
+                    .wrapping_add(a3[i]);
+            }
+            a += 4;
+        }
         while a < n_add {
             let add_row = &net.ft_weights[usize::from(adds[a])];
             for i in 0..HIDDEN_SIZE {
                 acc[i] = acc[i].wrapping_add(add_row[i]);
             }
             a += 1;
+        }
+        while s + 4 <= n_sub {
+            let s0 = &net.ft_weights[usize::from(subs[s])];
+            let s1 = &net.ft_weights[usize::from(subs[s + 1])];
+            let s2 = &net.ft_weights[usize::from(subs[s + 2])];
+            let s3 = &net.ft_weights[usize::from(subs[s + 3])];
+            for i in 0..HIDDEN_SIZE {
+                acc[i] = acc[i]
+                    .wrapping_sub(s0[i])
+                    .wrapping_sub(s1[i])
+                    .wrapping_sub(s2[i])
+                    .wrapping_sub(s3[i]);
+            }
+            s += 4;
         }
         while s < n_sub {
             let sub_row = &net.ft_weights[usize::from(subs[s])];

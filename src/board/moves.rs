@@ -210,6 +210,14 @@ impl MoveList {
         self.len = 0;
     }
 
+    /// Truncates the list to `new_len` moves (clamped to current length).
+    #[inline]
+    pub fn truncate(&mut self, new_len: usize) {
+        if new_len < self.len {
+            self.len = new_len;
+        }
+    }
+
     /// Returns the populated slice of moves.
     #[inline]
     #[must_use]

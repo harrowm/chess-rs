@@ -16,7 +16,8 @@ use std::fmt;
 
 use crate::ChessError;
 use crate::board::attacks::{
-    between, bishop_attacks, king_attacks, knight_attacks, pawn_attacks, rook_attacks,
+    between, bishop_attacks, bishop_empty_rays, king_attacks, knight_attacks, pawn_attacks,
+    rook_attacks, rook_empty_rays,
 };
 use crate::board::bitboard::Bitboard;
 use crate::board::fen::STARTPOS_FEN;
@@ -418,7 +419,24 @@ impl Position {
     #[inline]
     #[must_use]
     pub fn is_attacked_with_occ(&self, sq: Square, attacker_color: Color, occ: Bitboard) -> bool {
-        self.attackers_to(sq, attacker_color, occ).is_non_empty()
+        let enemy = self.colors[attacker_color.index()];
+        if (pawn_attacks(attacker_color.flip(), sq) & self.pieces[Piece::Pawn.index()] & enemy)
+            .is_non_empty()
+            || (knight_attacks(sq) & self.pieces[Piece::Knight.index()] & enemy).is_non_empty()
+            || (king_attacks(sq) & self.pieces[Piece::King.index()] & enemy).is_non_empty()
+        {
+            return true;
+        }
+        let queens = self.pieces[Piece::Queen.index()];
+        let diag = (self.pieces[Piece::Bishop.index()] | queens) & enemy;
+        if (bishop_empty_rays(sq) & diag).is_non_empty()
+            && (bishop_attacks(sq, occ) & diag).is_non_empty()
+        {
+            return true;
+        }
+        let ortho = (self.pieces[Piece::Rook.index()] | queens) & enemy;
+        (rook_empty_rays(sq) & ortho).is_non_empty()
+            && (rook_attacks(sq, occ) & ortho).is_non_empty()
     }
 
     /// Returns the bitboard of all squares attacked by `attacker_color`.
@@ -478,26 +496,36 @@ impl Position {
         let us = self.side;
         let them = us.flip();
         let ksq = self.king_square(us);
-        let occ = self.occupied();
-
-        self.checkers = self.attackers_to(ksq, them, occ);
-
         let enemy = self.colors[them.index()];
         let own = self.colors[us.index()];
-        let diag_snipers = bishop_attacks(ksq, enemy)
-            & (self.pieces[Piece::Bishop.index()] | self.pieces[Piece::Queen.index()])
-            & enemy;
-        let ortho_snipers = rook_attacks(ksq, enemy)
-            & (self.pieces[Piece::Rook.index()] | self.pieces[Piece::Queen.index()])
-            & enemy;
+
+        let pawns = self.pieces[Piece::Pawn.index()] & enemy;
+        let knights = self.pieces[Piece::Knight.index()] & enemy;
+        let mut checkers = (pawn_attacks(us, ksq) & pawns) | (knight_attacks(ksq) & knights);
+
+        let queens = self.pieces[Piece::Queen.index()];
+        let diag_enemy = (self.pieces[Piece::Bishop.index()] | queens) & enemy;
+        let ortho_enemy = (self.pieces[Piece::Rook.index()] | queens) & enemy;
+
+        let mut snipers = Bitboard::EMPTY;
+        if (bishop_empty_rays(ksq) & diag_enemy).is_non_empty() {
+            snipers |= bishop_attacks(ksq, enemy) & diag_enemy;
+        }
+        if (rook_empty_rays(ksq) & ortho_enemy).is_non_empty() {
+            snipers |= rook_attacks(ksq, enemy) & ortho_enemy;
+        }
 
         let mut pinned = Bitboard::EMPTY;
-        for sniper in diag_snipers | ortho_snipers {
+        for sniper in snipers {
             let blockers = between(ksq, sniper) & own;
-            if blockers.count() == 1 {
+            let cnt = blockers.count();
+            if cnt == 0 {
+                checkers |= sniper.bitboard();
+            } else if cnt == 1 {
                 pinned |= blockers;
             }
         }
+        self.checkers = checkers;
         self.pinned = pinned;
     }
 

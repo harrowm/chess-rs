@@ -25,6 +25,8 @@ struct AttackTables {
     king: [Bitboard; 64],
     between: [[Bitboard; 64]; 64],
     line: [[Bitboard; 64]; 64],
+    rook_empty: [Bitboard; 64],
+    bishop_empty: [Bitboard; 64],
     rook_magics: [MagicEntry; 64],
     rook_attacks: Vec<Bitboard>,
     bishop_magics: [MagicEntry; 64],
@@ -242,11 +244,15 @@ impl AttackTables {
 
         let mut between = [[Bitboard::EMPTY; 64]; 64];
         let mut line = [[Bitboard::EMPTY; 64]; 64];
+        let mut rook_empty = [Bitboard::EMPTY; 64];
+        let mut bishop_empty = [Bitboard::EMPTY; 64];
         for i in 0..64u8 {
             let s1 = Square::new(i);
             let s1_bb = s1.bitboard();
             let r1 = sliding_attacks_slow(s1, Bitboard::EMPTY, &ROOK_DIRS);
             let b1 = sliding_attacks_slow(s1, Bitboard::EMPTY, &BISHOP_DIRS);
+            rook_empty[s1.index()] = r1;
+            bishop_empty[s1.index()] = b1;
             for j in 0..64u8 {
                 if i == j {
                     continue;
@@ -275,12 +281,28 @@ impl AttackTables {
             king,
             between,
             line,
+            rook_empty,
+            bishop_empty,
             rook_magics,
             rook_attacks,
             bishop_magics,
             bishop_attacks,
         }
     }
+}
+
+/// Empty-board rook ray bitboard from `sq` (L1-resident fast pre-filter for sliders).
+#[inline]
+#[must_use]
+pub fn rook_empty_rays(sq: Square) -> Bitboard {
+    TABLES.rook_empty[sq.index()]
+}
+
+/// Empty-board bishop ray bitboard from `sq` (L1-resident fast pre-filter for sliders).
+#[inline]
+#[must_use]
+pub fn bishop_empty_rays(sq: Square) -> Bitboard {
+    TABLES.bishop_empty[sq.index()]
 }
 
 /// Squares attacked by a pawn of `color` standing on `sq`.
