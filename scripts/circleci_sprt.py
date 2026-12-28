@@ -89,7 +89,15 @@ def cmd_status(token: str, args: argparse.Namespace) -> int:
             print("No sprt_manual pipeline found.")
             return 1
 
+    meta = api_req(token, "GET", f"/api/v2/pipeline/{pid}")
+    pnum = meta.get("number", pnum)
+    if meta.get("errors"):
+        print(f"Pipeline #{pnum} ({meta.get('state')}) ERRORS:")
+        for e in meta["errors"]:
+            print(f"  - {e.get('type')}: {e.get('message')}")
     wfs = api_req(token, "GET", f"/api/v2/pipeline/{pid}/workflow").get("items", [])
+    if not wfs:
+        print(f"Pipeline #{pnum} ({meta.get('state')}): no workflows yet.")
     for wf in wfs:
         print(f"Pipeline #{pnum} | Workflow {wf['name']} ({wf['id']}): {wf['status']}")
         print(f"  UI: https://app.circleci.com/pipelines/{PROJECT_SLUG}/{pnum}/workflows/{wf['id']}")
