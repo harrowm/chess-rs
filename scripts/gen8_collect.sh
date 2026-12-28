@@ -19,7 +19,10 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DATA="${REPO_ROOT}/testdata/gen8_gh_b${BATCH_NUM}.data"
 STAGE_DIR="${REPO_ROOT}/testdata/kaggle_gen8"
 TMP_DIR="/tmp/gen8_b${BATCH_NUM}_raw"
-KAGGLE_BIN="/tmp/kaggle-venv/bin/kaggle"
+KAGGLE_BIN="${REPO_ROOT}/tools/kaggle-venv/bin/kaggle"
+if [ ! -x "$KAGGLE_BIN" ]; then
+    KAGGLE_BIN="/tmp/kaggle-venv/bin/kaggle"
+fi
 
 if [ ! -x "$KAGGLE_BIN" ]; then
     if command -v kaggle >/dev/null 2>&1; then
