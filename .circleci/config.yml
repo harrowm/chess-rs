@@ -13,6 +13,33 @@ parameters:
   seed_offset:
     type: integer
     default: 70000000
+  run_sprt:
+    type: boolean
+    default: false
+  sprt_new_ref:
+    type: string
+    default: "main"
+  sprt_base_ref:
+    type: string
+    default: "main"
+  sprt_rounds_per_shard:
+    type: integer
+    default: 75
+  sprt_tc:
+    type: string
+    default: "8+0.08"
+  sprt_hash_mb:
+    type: integer
+    default: 16
+  sprt_threads:
+    type: integer
+    default: 1
+  sprt_concurrency:
+    type: integer
+    default: 2
+  sprt_book_start:
+    type: integer
+    default: 34001
 
 executors:
   rust_large:
@@ -85,6 +112,209 @@ jobs:
           path: out
           destination: datagen
 
+  sprt_build:
+    executor: rust_large
+    steps:
+      - checkout
+      - restore_cache:
+          keys:
+            - cargo-v1-{{ checksum "Cargo.lock" }}
+            - cargo-v1-
+      - run:
+          name: Install fastchess build tools and unzip
+          command: |
+            if ! command -v g++ >/dev/null || ! command -v make >/dev/null || ! command -v unzip >/dev/null || ! command -v python3 >/dev/null; then
+              apt-get update -qq
+              apt-get install -y -qq g++ make unzip python3
+            fi
+      - run:
+          name: Build Base, New & fastchess (AVX2)
+          command: |
+            set -euo pipefail
+            mkdir -p bin
+            git fetch origin "+refs/heads/*:refs/remotes/origin/*"
+            resolve_ref() {
+              git rev-parse --verify "origin/$1" 2>/dev/null || git rev-parse --verify "$1"
+            }
+            BASE_REF="<< pipeline.parameters.sprt_base_ref >>"
+            NEW_REF="<< pipeline.parameters.sprt_new_ref >>"
+            BASE_COMMIT="$(resolve_ref "$BASE_REF")"
+            NEW_COMMIT="$(resolve_ref "$NEW_REF")"
+            BASE_SHA="$(git rev-parse --short "$BASE_COMMIT")"
+            NEW_SHA="$(git rev-parse --short "$NEW_COMMIT")"
+            echo "Comparing New ($NEW_REF / $NEW_SHA) vs Base ($BASE_REF / $BASE_SHA)"
+            printf 'NEW_LABEL=%s (%s)\nBASE_LABEL=%s (%s)\n' "$NEW_REF" "$NEW_SHA" "$BASE_REF" "$BASE_SHA" > bin/meta.env
+
+            git worktree add --detach /tmp/base "$BASE_COMMIT"
+            git worktree add --detach /tmp/new "$NEW_COMMIT"
+            export CARGO_TARGET_DIR="$PWD/target"
+            (cd /tmp/base && cargo build --release)
+            cp "$CARGO_TARGET_DIR/release/chess-rs" bin/chess-rs-base
+            (cd /tmp/new && cargo build --release)
+            cp "$CARGO_TARGET_DIR/release/chess-rs" bin/chess-rs-new
+
+            git clone --depth 1 https://github.com/Disservin/fastchess.git /tmp/fastchess
+            make -C /tmp/fastchess/app -j4 NATIVE=-march=x86-64 BINARY_PATH=../
+            cp /tmp/fastchess/fastchess bin/fastchess
+            chmod +x bin/chess-rs-base bin/chess-rs-new bin/fastchess
+
+            (cd /tmp/base && ./scripts/fetch_uho.sh)
+            cp /tmp/base/testdata/UHO_Lichess_4852_v1.epd bin/UHO_Lichess_4852_v1.epd
+            ./bin/chess-rs-base bench 11
+            ./bin/chess-rs-new bench 11
+      - save_cache:
+          key: cargo-v1-{{ checksum "Cargo.lock" }}
+          paths:
+            - /usr/local/cargo/registry
+            - /usr/local/cargo/git
+            - target/release/deps
+            - target/release/build
+      - persist_to_workspace:
+          root: .
+          paths:
+            - bin
+
+  sprt_match:
+    executor: rust_large
+    parallelism: 20
+    steps:
+      - attach_workspace:
+          at: .
+      - run:
+          name: Run fastchess SPRT shard
+          no_output_timeout: 55m
+          command: |
+            set -euo pipefail
+            mkdir -p sprt_logs
+            chmod +x bin/chess-rs-base bin/chess-rs-new bin/fastchess
+            rounds="<< pipeline.parameters.sprt_rounds_per_shard >>"
+            start=$(( << pipeline.parameters.sprt_book_start >> + CIRCLE_NODE_INDEX * rounds ))
+            echo "[cci shard ${CIRCLE_NODE_INDEX}/${CIRCLE_NODE_TOTAL}] rounds=${rounds} ($((rounds * 2)) games) book_start=${start} tc=<< pipeline.parameters.sprt_tc >>"
+            stdbuf -oL ./bin/fastchess \
+              -engine cmd=./bin/chess-rs-new name=New \
+              -engine cmd=./bin/chess-rs-base name=Base \
+              -each "tc=<< pipeline.parameters.sprt_tc >>" "option.Hash=<< pipeline.parameters.sprt_hash_mb >>" "option.Threads=<< pipeline.parameters.sprt_threads >>" \
+              -openings file=bin/UHO_Lichess_4852_v1.epd format=epd order=sequential "start=${start}" \
+              -rounds "${rounds}" -repeat \
+              -concurrency "<< pipeline.parameters.sprt_concurrency >>" \
+              -draw movenumber=40 movecount=8 score=10 \
+              -resign movecount=3 score=500 \
+              -ratinginterval 20 \
+              -recover | tee "sprt_logs/shard-${CIRCLE_NODE_INDEX}.log"
+      - persist_to_workspace:
+          root: .
+          paths:
+            - sprt_logs
+      - store_artifacts:
+          path: sprt_logs
+          destination: sprt_logs
+
+  sprt_summarize:
+    docker:
+      - image: python:3.12-slim
+    resource_class: small
+    steps:
+      - attach_workspace:
+          at: .
+      - run:
+          name: Aggregate pentanomial SPRT results
+          command: |
+            python3 - "<< pipeline.parameters.sprt_tc >>" "<< pipeline.parameters.sprt_threads >>" "<< pipeline.parameters.sprt_hash_mb >>" <<'PY'
+            import glob, math, re, sys
+
+            tc, threads, hash_mb = sys.argv[1:4]
+            meta = {}
+            for line in open("bin/meta.env", encoding="utf-8"):
+                if "=" in line:
+                    k, v = line.strip().split("=", 1)
+                    meta[k] = v
+            new_label = meta.get("NEW_LABEL", "New")
+            base_label = meta.get("BASE_LABEL", "Base")
+
+            wins = losses = draws = 0
+            penta = [0, 0, 0, 0, 0]
+            shard_count = 0
+            g_re = re.compile(r"Games:\s*(\d+),\s*Wins:\s*(\d+),\s*Losses:\s*(\d+),\s*Draws:\s*(\d+)")
+            p_re = re.compile(r"Ptnml\(0-2\):\s*\[(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\]")
+
+            for path in sorted(glob.glob("sprt_logs/shard-*.log")):
+                txt = open(path, encoding="utf-8", errors="replace").read()
+                gm = g_re.findall(txt)
+                pm = p_re.findall(txt)
+                if not gm or not pm:
+                    print(f"WARNING: missing summary block in {path}", file=sys.stderr)
+                    continue
+                _, w, l, d = map(int, gm[-1])
+                p = list(map(int, pm[-1]))
+                wins += w
+                losses += l
+                draws += d
+                for i in range(5):
+                    penta[i] += p[i]
+                shard_count += 1
+
+            n_games = wins + losses + draws
+            n_pairs = sum(penta)
+            if n_games == 0 or n_pairs == 0:
+                print("No games parsed!", file=sys.stderr)
+                sys.exit(1)
+
+            scores = [0.0, 0.25, 0.5, 0.75, 1.0]
+            mu = sum(p * s for p, s in zip(penta, scores)) / n_pairs
+            var = sum(p * ((s - mu) ** 2) for p, s in zip(penta, scores)) / n_pairs
+            se = math.sqrt(max(var, 1e-12) / n_pairs)
+
+            def to_elo(x):
+                x = max(1e-6, min(1.0 - 1e-6, x))
+                return -400.0 * math.log10(1.0 / x - 1.0)
+
+            elo = to_elo(mu)
+            elo_lo = to_elo(mu - 1.959964 * se)
+            elo_hi = to_elo(mu + 1.959964 * se)
+            elo_err = (elo_hi - elo_lo) / 2.0
+
+            sigma_pair = math.sqrt(max(var, 1e-12))
+            nelo_scale = 800.0 / (math.log(10.0) * math.sqrt(2.0))
+            nelo = nelo_scale * (mu - 0.5) / sigma_pair
+            nelo_se = nelo_scale / math.sqrt(n_pairs)
+            nelo_err = 1.959964 * nelo_se
+
+            z = (mu - 0.5) / se
+            los = 50.0 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+            def nelo_llr(e0, e1):
+                return ((nelo - e0) ** 2 - (nelo - e1) ** 2) / (2.0 * (nelo_se ** 2))
+
+            def verdict(llr):
+                if llr >= 2.944:
+                    return "PASS (H1)"
+                if llr <= -2.944:
+                    return "FAIL (H0)"
+                return "INCONCLUSIVE"
+
+            llr_0_10 = nelo_llr(0.0, 10.0)
+            llr_0_5 = nelo_llr(0.0, 5.0)
+            llr_nr = nelo_llr(-10.0, 0.0)
+
+            report = f"""## CircleCI Parallel Pentanomial SPRT: `{new_label}` vs `{base_label}`
+
+            - **Shards aggregated:** {shard_count}
+            - **Config:** `{tc}`, `Threads={threads}`, `Hash={hash_mb}MB`, `UHO_Lichess_4852_v1.epd`
+            - **Games:** `N: {n_games}` | `W: {wins}` | `L: {losses}` | `D: {draws}` (`{mu * 100:.2f}%`)
+            - **Ptnml(0-2):** `{penta}` (`{n_pairs}` pairs)
+            - **Elo (95% CI):** **`{elo:+.2f} ± {elo_err:.2f}`** (`[{elo_lo:+.2f}, {elo_hi:+.2f}]`)
+            - **nElo (95% CI):** **`{nelo:+.2f} ± {nelo_err:.2f}`** | **LOS:** **`{los:.2f}%`**
+            - **SPRT LLR `[0, 10]` (STC):** `{llr_0_10:+.2f}` — **{verdict(llr_0_10)}**
+            - **SPRT LLR `[0, 5]` (Tight STC):** `{llr_0_5:+.2f}` — **{verdict(llr_0_5)}**
+            - **SPRT LLR `[-10, 0]` (Non-Reg):** `{llr_nr:+.2f}` — **{verdict(llr_nr)}**
+            """
+            print(report)
+            open("sprt_summary.md", "w", encoding="utf-8").write(report + "\n")
+            PY
+      - store_artifacts:
+          path: sprt_summary.md
+          destination: sprt_summary.md
+
 workflows:
   # Runs on `cci/*` PR branches (triggered via GitHub PR `run-ci` label) or non-release git tags,
   # never burning credits on normal `main` pushes or `v0.x.y` release tags.
@@ -115,3 +345,15 @@ workflows:
       - datagen:
           requires:
             - build_release
+
+  # Manual CircleCI parallel pentanomial SPRT (`run_sprt=true`, 20x4-vCPU = 3,000 games in ~15 min).
+  sprt_manual:
+    when: << pipeline.parameters.run_sprt >>
+    jobs:
+      - sprt_build
+      - sprt_match:
+          requires:
+            - sprt_build
+      - sprt_summarize:
+          requires:
+            - sprt_match
