@@ -1568,7 +1568,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                             if is_killer_or_counter {
                                 reduction -= 1;
                             }
-                            reduction -= quiet_hist / 8192;
+                            reduction -= quiet_hist / 10_240;
                             reduction = reduction.clamp(0, i32::from(new_depth.saturating_sub(1)));
                         } else if !is_pv && mv.is_capture() && !mv.is_promotion() {
                             let cap_hist = victim
