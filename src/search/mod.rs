@@ -1226,7 +1226,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     picked.quiet_hist.unwrap_or_else(|| {
                         let threats = picker.threats(pos);
                         self.heuristics
-                            .combined_quiet_score(us, mv, attacker, threats, cont)
+                            .combined_quiet_score(us, pawn_hash, mv, attacker, threats, cont)
                     })
                 } else {
                     0
@@ -1477,11 +1477,12 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                                 let threats = picker.threats(pos);
                                 self.heuristics.record_killer(ply, mv);
                                 self.heuristics.record_countermove(prev_move, mv);
-                                self.heuristics
-                                    .update_quiet_all(us, mv, attacker, threats, cont, bonus);
+                                self.heuristics.update_quiet_all(
+                                    us, pawn_hash, mv, attacker, threats, cont, bonus,
+                                );
                                 for &(failed_q, failed_p) in &scratch.quiets_tried[..quiet_count] {
                                     self.heuristics.update_quiet_all(
-                                        us, failed_q, failed_p, threats, cont, -bonus,
+                                        us, pawn_hash, failed_q, failed_p, threats, cont, -bonus,
                                     );
                                 }
                             } else if let Some(v) = victim {

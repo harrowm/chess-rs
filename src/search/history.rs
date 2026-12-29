@@ -20,6 +20,12 @@ const CORR_SIZE: usize = 16_384;
 const CORR_MASK: usize = CORR_SIZE - 1;
 const CORR_LIMIT: i32 = 4096;
 
+/// Number of pawn-hash buckets in the pawn-structure quiet move history table (`256 * 12 * 64 * 2B = 384 KB`).
+const PAWN_HIST_BUCKETS: usize = 256;
+const PAWN_HIST_MASK: usize = PAWN_HIST_BUCKETS - 1;
+const PAWN_HIST_SLOTS: usize = 2 * 6 * 64;
+const PAWN_HIST_LEN: usize = PAWN_HIST_BUCKETS * PAWN_HIST_SLOTS;
+
 /// Compact key `(color, piece, to)` identifying a prior move for 1-ply / 2-ply continuation history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContKey(u16);
@@ -57,6 +63,8 @@ pub struct HistoryTables {
     /// Continuation history (1-ply countermove & 2-ply followup) indexed by
     /// `[prev_color_piece_to][curr_piece_to]`.
     continuation: Box<[i16]>,
+    /// Pawn-structure quiet move history indexed by `[pawn_hash & 255][color][piece][to]` (384 KB).
+    pawn_hist: Box<[i16]>,
     /// Pawn-structure static-eval correction history indexed by `[color][pawn_hash & CORR_MASK]`.
     pawn_corr: Box<[[i16; CORR_SIZE]; 2]>,
     /// Non-pawn piece-configuration correction history indexed by `[us][piece_color][hash & CORR_MASK]`.
@@ -89,6 +97,7 @@ impl HistoryTables {
             butterfly: Box::new([[[[0i16; 4]; 64]; 64]; 2]),
             capture: Box::new([[[0i16; 6]; 64]; 6]),
             continuation: vec![0i16; CONT_TABLE_LEN].into_boxed_slice(),
+            pawn_hist: vec![0i16; PAWN_HIST_LEN].into_boxed_slice(),
             pawn_corr: Box::new([[0i16; CORR_SIZE]; 2]),
             non_pawn_corr: Box::new([[[0i16; CORR_SIZE]; 2]; 2]),
             cont_corr: Box::new([[0i16; CONT_PREV_SLOTS]; 2]),
@@ -112,6 +121,7 @@ impl HistoryTables {
             }
         }
         self.continuation.fill(0);
+        self.pawn_hist.fill(0);
         for side in self.pawn_corr.iter_mut() {
             side.fill(0);
         }
@@ -145,6 +155,9 @@ impl HistoryTables {
             }
         }
         for v in self.continuation.iter_mut() {
+            *v /= 2;
+        }
+        for v in self.pawn_hist.iter_mut() {
             *v /= 2;
         }
         for side in self.pawn_corr.iter_mut() {
@@ -258,11 +271,43 @@ impl HistoryTables {
         }
     }
 
-    /// Updates threat-aware butterfly + 1-ply, 2-ply, and 4-ply continuation history together.
+    /// Updates pawn-structure quiet history for `(color, piece, to)` under `pawn_hash`.
     #[inline]
+    pub fn update_pawn_history(
+        &mut self,
+        color: Color,
+        pawn_hash: u64,
+        piece: Piece,
+        to: Square,
+        bonus: i32,
+    ) {
+        let bucket = (pawn_hash as usize) & PAWN_HIST_MASK;
+        let idx = bucket * PAWN_HIST_SLOTS + (color.index() * 6 + piece.index()) * 64 + to.index();
+        apply_gravity(&mut self.pawn_hist[idx], bonus);
+    }
+
+    /// Returns the pawn-structure quiet history score for `(color, piece, to)` under `pawn_hash`.
+    #[inline]
+    #[must_use]
+    pub fn pawn_history_score(
+        &self,
+        color: Color,
+        pawn_hash: u64,
+        piece: Piece,
+        to: Square,
+    ) -> i32 {
+        let bucket = (pawn_hash as usize) & PAWN_HIST_MASK;
+        let idx = bucket * PAWN_HIST_SLOTS + (color.index() * 6 + piece.index()) * 64 + to.index();
+        i32::from(self.pawn_hist[idx])
+    }
+
+    /// Updates threat-aware butterfly + pawn history + 1/2/4-ply continuation history together.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub fn update_quiet_all(
         &mut self,
         color: Color,
+        pawn_hash: u64,
         mv: Move,
         piece: Piece,
         threats: Bitboard,
@@ -270,23 +315,26 @@ impl HistoryTables {
         bonus: i32,
     ) {
         self.update_quiet(color, mv, threats, bonus);
+        self.update_pawn_history(color, pawn_hash, piece, mv.to(), bonus);
         self.update_continuation(cont[0], piece, mv.to(), bonus);
         self.update_continuation(cont[1], piece, mv.to(), bonus);
         self.update_continuation(cont[2], piece, mv.to(), bonus / 2);
     }
 
-    /// Combined quiet history score (threat-aware butterfly + 1/2/4-ply continuation).
+    /// Combined quiet history score (threat-aware butterfly + pawn history + 1/2/4-ply continuation).
     #[inline]
     #[must_use]
     pub fn combined_quiet_score(
         &self,
         color: Color,
+        pawn_hash: u64,
         mv: Move,
         piece: Piece,
         threats: Bitboard,
         cont: [ContKey; 3],
     ) -> i32 {
         self.quiet_score(color, mv, threats)
+            + self.pawn_history_score(color, pawn_hash, piece, mv.to())
             + self.continuation_score(cont[0], piece, mv.to())
             + self.continuation_score(cont[1], piece, mv.to())
             + self.continuation_score(cont[2], piece, mv.to()) / 2
@@ -434,34 +482,41 @@ mod tests {
             h.continuation_score(ContKey::NONE, Piece::Knight, Square::F3),
             0
         );
+        let ph = 0xDEAD_BEEF_CAFE_BABEu64;
         h.update_quiet_all(
             Color::White,
+            ph,
             m1,
             Piece::Knight,
             thr,
             [p1, p2, p4],
             history_bonus(5),
         );
+        assert!(h.pawn_history_score(Color::White, ph, Piece::Knight, Square::F3) > 0);
         assert!(h.continuation_score(p1, Piece::Knight, Square::F3) > 0);
         assert!(h.continuation_score(p2, Piece::Knight, Square::F3) > 0);
         assert!(h.continuation_score(p4, Piece::Knight, Square::F3) > 0);
         assert!(
-            h.combined_quiet_score(Color::White, m1, Piece::Knight, thr, [p1, p2, p4])
+            h.combined_quiet_score(Color::White, ph, m1, Piece::Knight, thr, [p1, p2, p4])
                 > h.quiet_score(Color::White, m1, thr)
         );
 
         let before_age = h.quiet_score(Color::White, m1, thr);
         let before_cont = h.continuation_score(p1, Piece::Knight, Square::F3);
+        let before_phist = h.pawn_history_score(Color::White, ph, Piece::Knight, Square::F3);
         h.age();
         assert_eq!(h.quiet_score(Color::White, m1, thr), before_age / 2);
         assert_eq!(
             h.continuation_score(p1, Piece::Knight, Square::F3),
             before_cont / 2
         );
+        assert_eq!(
+            h.pawn_history_score(Color::White, ph, Piece::Knight, Square::F3),
+            before_phist / 2
+        );
         assert_eq!(h.killers(3), [Move::NONE; 2]);
         assert!(format!("{h:?}").contains("HistoryTables"));
 
-        let ph = 0xDEAD_BEEF_CAFE_BABEu64;
         let np = [0x1234_5678_9ABC_DEF0u64, 0x0FED_CBA9_8765_4321u64];
         assert_eq!(h.pawn_correction(Color::White, ph), 0);
         assert_eq!(h.eval_correction(Color::White, ph, np, ContKey::NONE), 0);

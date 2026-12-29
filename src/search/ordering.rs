@@ -274,7 +274,14 @@ impl MovePicker {
                             UNDERPROMO_SCORE
                         } else {
                             let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
-                            history.combined_quiet_score(us, mv, attacker, threats, self.cont)
+                            history.combined_quiet_score(
+                                us,
+                                pos.pawn_hash(),
+                                mv,
+                                attacker,
+                                threats,
+                                self.cont,
+                            )
                         };
                         scratch.moves.as_mut_slice()[write] = mv;
                         scratch.scores[write] = score;
@@ -363,7 +370,8 @@ pub fn score_main_moves(
         } else if mv == counter && !counter.is_none() {
             scores[i] = COUNTERMOVE_SCORE;
         } else {
-            scores[i] = history.combined_quiet_score(us, mv, attacker, threats, cont);
+            scores[i] =
+                history.combined_quiet_score(us, pos.pawn_hash(), mv, attacker, threats, cont);
         }
     }
 }
