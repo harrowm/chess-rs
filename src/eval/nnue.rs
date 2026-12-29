@@ -155,6 +155,21 @@ pub(crate) fn apply_fifty_move_decay(score: i32, halfmove_clock: u16) -> i32 {
     }
 }
 
+/// Material-phase + 50-move scaling applied to raw NNUE output.
+///
+/// Scales up slightly in complex middlegames (`mat <= 62` -> up to `1.117x`) and down in
+/// low-material endgames (`mat = 0` -> `0.875x`), centered at `1.0x` around `mat = 32`.
+/// Discourages premature liquidation when ahead and damps drawish endgame noise.
+#[inline]
+#[must_use]
+pub(crate) fn scale_eval(score: i32, pos: &Position) -> i32 {
+    let mat = 3 * (pos.kind_bb(Piece::Knight).count() + pos.kind_bb(Piece::Bishop).count())
+        + 5 * pos.kind_bb(Piece::Rook).count()
+        + 9 * pos.kind_bb(Piece::Queen).count();
+    let scaled = (score * (224 + mat as i32)) / 256;
+    apply_fifty_move_decay(scaled, pos.halfmove_clock())
+}
+
 /// Quantized NNUE weights (`(8x768 -> 768)x2 -> 8`), 64-byte aligned for SIMD loads.
 #[repr(C, align(64))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -994,9 +1009,9 @@ impl Evaluator for NnueEvaluator {
     fn evaluate(&self, pos: &Position) -> i32 {
         let acc = Accumulator::refresh(pos, &self.network);
         let bucket = output_bucket(pos.occupied().count());
-        apply_fifty_move_decay(
+        scale_eval(
             acc.evaluate_bucket(pos.side_to_move(), bucket, &self.network),
-            pos.halfmove_clock(),
+            pos,
         )
     }
 

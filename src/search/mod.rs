@@ -805,7 +805,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             let bucket = crate::eval::nnue::output_bucket(pos.occupied().count());
             let w_slot = usize::from(self.nnue_white_slot[ply]);
             let b_slot = usize::from(self.nnue_black_slot[ply]);
-            crate::eval::nnue::apply_fifty_move_decay(
+            crate::eval::nnue::scale_eval(
                 Accumulator::evaluate_sides(
                     &self.nnue_stack[w_slot].white,
                     &self.nnue_stack[b_slot].black,
@@ -813,7 +813,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     bucket,
                     net,
                 ),
-                pos.halfmove_clock(),
+                pos,
             )
         } else {
             self.eval.evaluate(pos)
