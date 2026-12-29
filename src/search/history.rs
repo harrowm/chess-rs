@@ -74,6 +74,9 @@ pub struct HistoryTables {
     /// Continuation history (1-ply countermove & 2-ply followup) indexed by
     /// `[prev_color_piece_to][curr_piece_to]`.
     continuation: Box<[i16]>,
+    /// Dedicated 4-ply continuation history indexed by `[prev4_color_piece_to][curr_piece_to]`
+    /// (separated from `continuation` so 2-ply and 4-ply our-side keys never collide).
+    continuation4: Box<[i16]>,
     /// Pawn-structure quiet move history indexed by `[pawn_hash & 255][color][piece][to]` (384 KB).
     pawn_hist: Box<[i16]>,
     /// Pawn-structure static-eval correction history indexed by `[color][pawn_hash & CORR_MASK]`.
@@ -114,6 +117,7 @@ impl HistoryTables {
             butterfly: Box::new([[[[0i16; 4]; 64]; 64]; 2]),
             capture: Box::new([[[0i16; 6]; 64]; 6]),
             continuation: vec![0i16; CONT_TABLE_LEN].into_boxed_slice(),
+            continuation4: vec![0i16; CONT_TABLE_LEN].into_boxed_slice(),
             pawn_hist: vec![0i16; PAWN_HIST_LEN].into_boxed_slice(),
             pawn_corr: Box::new([[0i16; CORR_SIZE]; 2]),
             non_pawn_corr: Box::new([[[0i16; CORR_SIZE]; 2]; 2]),
@@ -141,6 +145,7 @@ impl HistoryTables {
             }
         }
         self.continuation.fill(0);
+        self.continuation4.fill(0);
         self.pawn_hist.fill(0);
         for side in self.pawn_corr.iter_mut() {
             side.fill(0);
@@ -184,6 +189,9 @@ impl HistoryTables {
             }
         }
         for v in self.continuation.iter_mut() {
+            *v /= 2;
+        }
+        for v in self.continuation4.iter_mut() {
             *v /= 2;
         }
         for v in self.pawn_hist.iter_mut() {
@@ -345,6 +353,27 @@ impl HistoryTables {
         i32::from(self.pawn_hist[idx])
     }
 
+    /// Updates dedicated 4-ply continuation history for `(piece, to)` following `prev4`.
+    #[inline]
+    pub fn update_continuation4(&mut self, prev4: ContKey, piece: Piece, to: Square, bonus: i32) {
+        if !prev4.is_none() {
+            let idx = usize::from(prev4.0) * CONT_CURR_SLOTS + piece.index() * 64 + to.index();
+            apply_gravity(&mut self.continuation4[idx], bonus);
+        }
+    }
+
+    /// Returns the dedicated 4-ply continuation history score for `(piece, to)` following `prev4`.
+    #[inline]
+    #[must_use]
+    pub fn continuation4_score(&self, prev4: ContKey, piece: Piece, to: Square) -> i32 {
+        if prev4.is_none() {
+            0
+        } else {
+            let idx = usize::from(prev4.0) * CONT_CURR_SLOTS + piece.index() * 64 + to.index();
+            i32::from(self.continuation4[idx])
+        }
+    }
+
     /// Updates threat-aware butterfly + pawn history + 1/2/4-ply continuation history together.
     #[inline]
     #[allow(clippy::too_many_arguments)]
@@ -362,7 +391,7 @@ impl HistoryTables {
         self.update_pawn_history(color, pawn_hash, piece, mv.to(), bonus);
         self.update_continuation(cont[0], piece, mv.to(), bonus);
         self.update_continuation(cont[1], piece, mv.to(), bonus);
-        self.update_continuation(cont[2], piece, mv.to(), bonus / 2);
+        self.update_continuation4(cont[2], piece, mv.to(), bonus);
     }
 
     /// Combined quiet history score (threat-aware butterfly + pawn history + 1/2/4-ply continuation).
@@ -381,7 +410,7 @@ impl HistoryTables {
             + self.pawn_history_score(color, pawn_hash, piece, mv.to())
             + self.continuation_score(cont[0], piece, mv.to())
             + self.continuation_score(cont[1], piece, mv.to())
-            + self.continuation_score(cont[2], piece, mv.to()) / 2
+            + self.continuation4_score(cont[2], piece, mv.to()) / 2
     }
 
     /// Returns the learned static-eval correction (in centipawns) for `(color, pawn_hash)`.
@@ -555,7 +584,12 @@ mod tests {
         assert!(h.pawn_history_score(Color::White, ph, Piece::Knight, Square::F3) > 0);
         assert!(h.continuation_score(p1, Piece::Knight, Square::F3) > 0);
         assert!(h.continuation_score(p2, Piece::Knight, Square::F3) > 0);
-        assert!(h.continuation_score(p4, Piece::Knight, Square::F3) > 0);
+        assert!(h.continuation4_score(p4, Piece::Knight, Square::F3) > 0);
+        assert_eq!(h.continuation_score(p4, Piece::Knight, Square::F3), 0);
+        assert_eq!(
+            h.continuation4_score(ContKey::NONE, Piece::Knight, Square::F3),
+            0
+        );
         assert!(
             h.combined_quiet_score(Color::White, ph, m1, Piece::Knight, thr, [p1, p2, p4])
                 > h.quiet_score(Color::White, m1, thr)
