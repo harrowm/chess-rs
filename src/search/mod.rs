@@ -18,7 +18,7 @@ use crate::board::types::Piece;
 use crate::engine::tablebase::{EndgameTablebase, Wdl};
 use crate::eval::Evaluator;
 use crate::eval::nnue::{Accumulator, FinnyTable, NnueMoveDelta};
-use crate::search::history::{ContKey, HistoryTables, history_bonus};
+use crate::search::history::{ContKey, HistoryTables, history_bonus, history_malus};
 use crate::search::ordering::{MovePicker, PlyScratch, pick_next, score_qsearch_moves};
 use crate::search::params::{
     FUTILITY_BASE, FUTILITY_MAX_DEPTH, FUTILITY_PER_DEPTH, HISTORY_PRUNE_MARGIN,
@@ -1473,6 +1473,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                             let bonus_depth =
                                 depth + u8::from(!in_check && static_eval <= orig_alpha);
                             let bonus = history_bonus(bonus_depth);
+                            let malus = history_malus(bonus_depth);
                             if is_quiet {
                                 let threats = picker.threats(pos);
                                 self.heuristics.record_killer(ply, mv);
@@ -1481,14 +1482,26 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                                     .update_quiet_all(us, mv, attacker, threats, cont, bonus);
                                 for &(failed_q, failed_p) in &scratch.quiets_tried[..quiet_count] {
                                     self.heuristics.update_quiet_all(
-                                        us, failed_q, failed_p, threats, cont, -bonus,
+                                        us, failed_q, failed_p, threats, cont, -malus,
                                     );
                                 }
-                            } else if let Some(v) = victim {
-                                self.heuristics.update_capture(attacker, mv.to(), v, bonus);
+                            } else {
+                                if let Some(v) = victim {
+                                    self.heuristics.update_capture(attacker, mv.to(), v, bonus);
+                                }
+                                if quiet_count > 0 {
+                                    let threats = picker.threats(pos);
+                                    for &(failed_q, failed_p) in
+                                        &scratch.quiets_tried[..quiet_count]
+                                    {
+                                        self.heuristics.update_quiet_all(
+                                            us, failed_q, failed_p, threats, cont, -malus,
+                                        );
+                                    }
+                                }
                             }
                             for &(fa, ft, fv) in &scratch.captures_tried[..capture_count] {
-                                self.heuristics.update_capture(fa, ft, fv, -bonus);
+                                self.heuristics.update_capture(fa, ft, fv, -malus);
                             }
                             break;
                         }
@@ -1532,6 +1545,22 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             } else {
                 Bound::Exact
             };
+            // Prior-move fail-low continuation bonus: if all our replies failed low at depth >= 3,
+            // reward the opponent's quiet `prev_move` in its 1-ply continuation history slot.
+            if bound == Bound::Upper
+                && !is_root
+                && !in_check
+                && depth >= 3
+                && !prev_move.is_none()
+                && !prev_move.is_capture()
+                && !prev_move.is_promotion()
+                && !prev2.is_none()
+                && let Some((_, prev_piece)) = pos.piece_on(prev_move.to())
+            {
+                let fl_bonus = history_bonus(depth - 1) / 2;
+                self.heuristics
+                    .update_continuation(prev2, prev_piece, prev_move.to(), fl_bonus);
+            }
             // Update pawn-structure static-eval correction history on quiet / non-tactical nodes.
             let best_is_quiet =
                 best_move.is_none() || (!best_move.is_capture() && !best_move.is_promotion());

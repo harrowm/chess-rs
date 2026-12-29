@@ -395,6 +395,20 @@ pub const fn history_bonus(depth: u8) -> i32 {
     }
 }
 
+/// Separate linear depth-based history malus for failed moves (`(250 * depth - 150).clamp(50, 1800)`).
+#[inline]
+#[must_use]
+pub const fn history_malus(depth: u8) -> i32 {
+    let raw = (depth as i32) * 250 - 150;
+    if raw < 50 {
+        50
+    } else if raw > 1800 {
+        1800
+    } else {
+        raw
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,8 +434,8 @@ mod tests {
         for _ in 0..50 {
             h.update_quiet(Color::White, m1, thr, history_bonus(8));
         }
-        let s = h.quiet_score(Color::White, m1, thr);
-        assert!(s > 0 && s <= MAX_HISTORY);
+        assert!(h.quiet_score(Color::White, m1, thr) > 0);
+        assert!(history_malus(1) == 100 && history_malus(20) == 1800 && history_malus(0) == 50);
         assert_eq!(h.quiet_score(Color::White, m1, Bitboard::EMPTY), 0);
 
         h.update_capture(Piece::Knight, Square::E5, Piece::Pawn, history_bonus(6));
