@@ -91,7 +91,7 @@ pub struct MovePicker {
     excluded: Move,
     killers: [Move; 2],
     counter: Move,
-    cont: [ContKey; 3],
+    cont: [ContKey; 4],
     threats: Option<Bitboard>,
     idx: usize,
     bad_len: usize,
@@ -107,7 +107,7 @@ impl MovePicker {
         excluded: Move,
         killers: [Move; 2],
         counter: Move,
-        cont: [ContKey; 3],
+        cont: [ContKey; 4],
     ) -> Self {
         Self {
             stage: PickerStage::TtMove,
@@ -333,7 +333,7 @@ pub fn score_main_moves(
     tt_move: Move,
     ply: usize,
     prev_move: Move,
-    cont: [ContKey; 3],
+    cont: [ContKey; 4],
     history: &HistoryTables,
 ) {
     let us = pos.side_to_move();
@@ -452,7 +452,7 @@ mod tests {
             tt_mv,
             1,
             Move::NONE,
-            [ContKey::NONE; 3],
+            [ContKey::NONE; 4],
             &hist,
         );
 
@@ -474,7 +474,7 @@ mod tests {
             Move::NONE,
             hist.killers(1),
             Move::NONE,
-            [ContKey::NONE; 3],
+            [ContKey::NONE; 4],
         );
         let mut picked = Vec::new();
         while let Some(pm) = picker.next(&pos, &hist, &mut scratch) {
@@ -496,7 +496,7 @@ mod tests {
             tt_mv,
             hist.killers(1),
             Move::NONE,
-            [ContKey::NONE; 3],
+            [ContKey::NONE; 4],
         );
         let mut picked_ex = Vec::new();
         while let Some(pm) = picker_ex.next(&pos, &hist, &mut scratch) {
@@ -525,7 +525,7 @@ mod tests {
             Move::NONE,
             2,
             prev,
-            [ContKey::NONE; 3],
+            [ContKey::NONE; 4],
             &hist,
         );
         let promo_idx = ep_list.iter().position(|m| m.to_uci() == "b7b8q").unwrap();
