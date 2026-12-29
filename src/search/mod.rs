@@ -1440,16 +1440,42 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         true,
                     );
                     if s > alpha && reduction > 0 && !self.aborted {
-                        s = -self.pvs(
-                            pos,
-                            new_depth,
-                            ply + 1,
-                            -alpha - 1,
-                            -alpha,
-                            mv,
-                            true,
-                            !cut_node,
-                        );
+                        let do_deeper = s > best_score + 50 + 2 * i32::from(new_depth);
+                        let do_shallower = s < best_score + i32::from(new_depth);
+                        let research_depth =
+                            (i32::from(new_depth) + i32::from(do_deeper) - i32::from(do_shallower))
+                                .clamp(0, (MAX_PLY - 2) as i32) as u8;
+                        if research_depth > reduced_depth {
+                            s = -self.pvs(
+                                pos,
+                                research_depth,
+                                ply + 1,
+                                -alpha - 1,
+                                -alpha,
+                                mv,
+                                true,
+                                !cut_node,
+                            );
+                        }
+                        if is_quiet && !self.aborted && (s <= alpha || s >= beta) {
+                            let post_bonus = if s >= beta {
+                                history_bonus(depth)
+                            } else {
+                                -history_bonus(depth)
+                            };
+                            self.heuristics.update_continuation(
+                                cont[0],
+                                attacker,
+                                mv.to(),
+                                post_bonus,
+                            );
+                            self.heuristics.update_continuation(
+                                cont[1],
+                                attacker,
+                                mv.to(),
+                                post_bonus,
+                            );
+                        }
                     }
                     if s > alpha && s < beta && !self.aborted {
                         s = -self.pvs(pos, new_depth, ply + 1, -beta, -alpha, mv, true, false);
