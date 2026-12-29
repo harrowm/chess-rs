@@ -376,12 +376,13 @@ pub fn score_main_moves(
     }
 }
 
-/// Scores tactical moves for quiescence search (MVV-LVA + promotion bonus).
+/// Scores tactical moves for quiescence & ProbCut search (MVV-LVA + capture history + promotion).
 pub fn score_qsearch_moves(
     pos: &Position,
     moves: &MoveList,
     scores: &mut [i32; MAX_MOVES],
     tt_move: Move,
+    history: &HistoryTables,
 ) {
     for (i, mv) in moves.iter().enumerate() {
         if mv == tt_move && !tt_move.is_none() {
@@ -396,7 +397,8 @@ pub fn score_qsearch_moves(
                 pos.piece_on(mv.to()).map_or(Piece::Pawn, |(_, p)| p)
             };
             let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
-            s += GOOD_CAPTURE_BASE + SEE_VALUE[victim.index()] * 16 - SEE_VALUE[attacker.index()];
+            s += GOOD_CAPTURE_BASE + SEE_VALUE[victim.index()] * 16 - SEE_VALUE[attacker.index()]
+                + history.capture_score(attacker, mv.to(), victim);
         }
         if let Some(p) = mv.promotion() {
             s += QUEEN_PROMO_SCORE / 2 + SEE_VALUE[p.index()];

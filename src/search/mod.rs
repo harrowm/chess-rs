@@ -1108,6 +1108,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                             &pc_scratch.moves,
                             &mut pc_scratch.scores,
                             tt_move,
+                            &self.heuristics,
                         );
                         let us_pc = pos.side_to_move();
                         let pc_see_thresh = (pc_beta - static_eval).max(1);
@@ -1642,10 +1643,17 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 pos.generate_captures(&mut scratch.moves);
             }
 
-            score_qsearch_moves(pos, &scratch.moves, &mut scratch.scores, tt_move);
+            score_qsearch_moves(
+                pos,
+                &scratch.moves,
+                &mut scratch.scores,
+                tt_move,
+                &self.heuristics,
+            );
 
             let us = pos.side_to_move();
             let count = scratch.moves.len();
+            let mut q_caps_tried = 0usize;
             for i in 0..count {
                 let (mv, _) = pick_next(scratch.moves.as_mut_slice(), &mut scratch.scores, i);
 
@@ -1667,10 +1675,17 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 }
 
                 let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
+                let victim = if mv.is_en_passant() {
+                    Some(Piece::Pawn)
+                } else if mv.is_capture() {
+                    pos.piece_on(mv.to()).map(|(_, p)| p)
+                } else {
+                    None
+                };
                 let moved_piece = mv.promotion().unwrap_or(attacker);
                 let delta = if self.eval.as_nnue().is_some() {
                     let cap_piece = if mv.is_capture() && !mv.is_en_passant() {
-                        pos.piece_on(mv.to()).map(|(_, p)| p)
+                        victim
                     } else {
                         None
                     };
@@ -1701,9 +1716,22 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         alpha = score;
                         best_move = mv;
                         if alpha >= beta {
+                            if let Some(v) = victim {
+                                let bonus = history_bonus(1);
+                                self.heuristics.update_capture(attacker, mv.to(), v, bonus);
+                                for &(fa, ft, fv) in &scratch.captures_tried[..q_caps_tried] {
+                                    self.heuristics.update_capture(fa, ft, fv, -bonus);
+                                }
+                            }
                             break;
                         }
                     }
+                }
+                if let Some(v) = victim
+                    && q_caps_tried < MAX_MOVES
+                {
+                    scratch.captures_tried[q_caps_tried] = (attacker, mv.to(), v);
+                    q_caps_tried += 1;
                 }
             }
             best_score
