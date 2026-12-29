@@ -1440,9 +1440,14 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         true,
                     );
                     if s > alpha && reduction > 0 && !self.aborted {
+                        let do_deeper = s > best_score + 40 + 2 * i32::from(new_depth);
+                        let do_shallower = s < best_score + i32::from(new_depth);
+                        let re_depth =
+                            (i32::from(new_depth) + i32::from(do_deeper) - i32::from(do_shallower))
+                                .clamp(1, (MAX_PLY - 2) as i32) as u8;
                         s = -self.pvs(
                             pos,
-                            new_depth,
+                            re_depth,
                             ply + 1,
                             -alpha - 1,
                             -alpha,
@@ -1584,6 +1589,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         let hash = pos.hash();
         let mut tt_move = Move::NONE;
         let mut tt_eval = None;
+        let mut tt_hit_score = None;
         let mut tt_pv = beta - alpha > 1;
         if self.config.use_tt
             && let Some(hit) = self.tt.probe(hash, ply)
@@ -1591,6 +1597,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             tt_move = hit.best_move;
             tt_eval = hit.static_eval;
             tt_pv |= hit.tt_pv;
+            if hit.score.abs() < MATE_BOUND {
+                tt_hit_score = Some((hit.score, hit.bound));
+            }
             match hit.bound {
                 Bound::Exact => return hit.score,
                 Bound::Lower if hit.score >= beta => return hit.score,
@@ -1624,11 +1633,18 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     ContKey::NONE
                 },
             };
-            let sp = (raw_sp
+            let mut sp = (raw_sp
                 + self
                     .heuristics
                     .eval_correction(pos.side_to_move(), q_corr_keys))
             .clamp(-MATE_BOUND + 1, MATE_BOUND - 1);
+            if let Some((score, bound)) = tt_hit_score {
+                match bound {
+                    Bound::Lower if score > sp => sp = score,
+                    Bound::Upper if score < sp => sp = score,
+                    _ => {}
+                }
+            }
             if sp >= beta {
                 return sp;
             }
@@ -1656,6 +1672,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
 
             let us = pos.side_to_move();
             let count = scratch.moves.len();
+            let mut evasions_searched = 0usize;
             for i in 0..count {
                 let (mv, _) = pick_next(scratch.moves.as_mut_slice(), &mut scratch.scores, i);
 
@@ -1674,7 +1691,16 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     if self.config.use_see_qsearch && mv.is_capture() && !see_ge(pos, mv, 0) {
                         continue;
                     }
+                } else if best_score > -MATE_BOUND
+                    && evasions_searched >= 2
+                    && !mv.is_capture()
+                    && !mv.is_promotion()
+                    && !see_ge(pos, mv, 0)
+                {
+                    continue;
                 }
+
+                evasions_searched += 1;
 
                 let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
                 let moved_piece = mv.promotion().unwrap_or(attacker);
