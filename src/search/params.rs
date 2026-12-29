@@ -3,8 +3,8 @@
 use std::sync::LazyLock;
 
 /// Reverse Futility Pruning (static null move) parameters.
-pub const RFP_MAX_DEPTH: u8 = 6;
-pub const RFP_MARGIN_PER_DEPTH: i32 = 90;
+pub const RFP_MAX_DEPTH: u8 = 7;
+pub const RFP_MARGIN_PER_DEPTH: i32 = 80;
 
 /// Razoring margins indexed by depth `0..=1`.
 pub const RAZOR_MAX_DEPTH: u8 = 1;
@@ -22,8 +22,8 @@ pub const FUTILITY_BASE: i32 = 100;
 pub const FUTILITY_PER_DEPTH: i32 = 110;
 
 /// Main-search SEE pruning parameters (captures & quiet moves).
-pub const SEE_PRUNE_MAX_DEPTH: u8 = 4;
-pub const SEE_CAPTURE_MARGIN_PER_DEPTH: i32 = 100;
+pub const SEE_PRUNE_MAX_DEPTH: u8 = 6;
+pub const SEE_CAPTURE_MARGIN_PER_DEPTH: i32 = 90;
 pub const SEE_QUIET_MARGIN_SQ: i32 = 20;
 
 /// Late Move Pruning thresholds by depth `0..=5`.
@@ -38,8 +38,8 @@ pub const PROBCUT_MIN_DEPTH: u8 = 5;
 pub const PROBCUT_MARGIN: i32 = 200;
 
 /// History leaf pruning thresholds for quiet moves at shallow depths.
-pub const HISTORY_PRUNE_MAX_DEPTH: u8 = 3;
-pub const HISTORY_PRUNE_MARGIN: i32 = -2048;
+pub const HISTORY_PRUNE_MAX_DEPTH: u8 = 4;
+pub const HISTORY_PRUNE_MARGIN: i32 = -3072;
 
 /// Precomputed LMR base reduction table indexed by `[depth.min(63)][move_index.min(63)]`.
 static LMR_TABLE: LazyLock<[[u8; 64]; 64]> = LazyLock::new(|| {
