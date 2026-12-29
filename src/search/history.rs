@@ -189,38 +189,9 @@ impl HistoryTables {
         for v in self.pawn_hist.iter_mut() {
             *v /= 2;
         }
-        for side in self.pawn_corr.iter_mut() {
-            for v in side.iter_mut() {
-                *v /= 2;
-            }
-        }
-        for side in self.non_pawn_corr.iter_mut() {
-            for color in side.iter_mut() {
-                for v in color.iter_mut() {
-                    *v /= 2;
-                }
-            }
-        }
-        for side in self.minor_corr.iter_mut() {
-            for v in side.iter_mut() {
-                *v /= 2;
-            }
-        }
-        for side in self.major_corr.iter_mut() {
-            for v in side.iter_mut() {
-                *v /= 2;
-            }
-        }
-        for side in self.cont_corr.iter_mut() {
-            for v in side.iter_mut() {
-                *v /= 2;
-            }
-        }
-        for side in self.cont2_corr.iter_mut() {
-            for v in side.iter_mut() {
-                *v /= 2;
-            }
-        }
+        // Keep static-eval correction history tables persistent across moves within a game
+        // (only cleared on `ucinewgame`), matching Stockfish/Viridithas so learned pawn,
+        // non-pawn, minor, major, and continuation eval biases carry across consecutive plies.
     }
 
     /// Records a quiet killer move at `ply`.
