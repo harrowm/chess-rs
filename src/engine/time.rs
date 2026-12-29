@@ -46,13 +46,13 @@ impl TimeManager {
         };
 
         let safe_remaining = remaining.saturating_sub(overhead_ms).max(1);
-        let moves_left = u64::from(params.movestogo.unwrap_or(28).clamp(1, 50));
+        let moves_left = u64::from(params.movestogo.unwrap_or(20).clamp(1, 50));
         let base = safe_remaining / moves_left + (our_inc * 3) / 4;
 
-        // Hard limit never exceeds 80% of safe remaining time so we never flag on a single move.
-        let max_hard = (safe_remaining * 4 / 5).max(1);
-        let mut hard = (base * 3).min(max_hard).max(1);
-        let mut soft = ((base * 9) / 10).min(hard).max(1);
+        // Hard limit never exceeds 60% of safe remaining time so we never flag on a single move.
+        let max_hard = (safe_remaining * 3 / 5).max(1);
+        let mut hard = ((base * 5) / 2).min(max_hard).max(1);
+        let mut soft = ((base * 8) / 10).min(hard).max(1);
 
         if only_one_legal_move && params.depth.is_none() && !params.infinite {
             soft = soft.clamp(1, 25);
