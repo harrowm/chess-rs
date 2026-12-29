@@ -123,6 +123,23 @@ impl MovePicker {
         }
     }
 
+    /// Skips remaining quiet move stages (killers, countermove, generated quiets) and
+    /// jumps straight to deferred losing captures (used once Late Move Pruning triggers).
+    #[inline]
+    pub fn skip_quiets(&mut self) {
+        if matches!(
+            self.stage,
+            PickerStage::Killer1
+                | PickerStage::Killer2
+                | PickerStage::Countermove
+                | PickerStage::GenerateQuiets
+                | PickerStage::Quiets
+        ) {
+            self.bad_idx = 0;
+            self.stage = PickerStage::BadCaptures;
+        }
+    }
+
     /// Lazily computes and caches enemy-attacked squares for this node.
     #[inline]
     pub fn threats(&mut self, pos: &Position) -> Bitboard {
@@ -405,6 +422,42 @@ pub fn score_qsearch_moves(
     }
 }
 
+/// Scores legal check evasions for quiescence search (TT -> captures/promos -> history quiets).
+pub fn score_qsearch_evasions(
+    pos: &Position,
+    moves: &MoveList,
+    scores: &mut [i32; MAX_MOVES],
+    tt_move: Move,
+    prev1: ContKey,
+    history: &HistoryTables,
+) {
+    let us = pos.side_to_move();
+    for (i, mv) in moves.iter().enumerate() {
+        if mv == tt_move && !tt_move.is_none() {
+            scores[i] = TT_SCORE;
+            continue;
+        }
+        let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
+        if mv.is_capture() {
+            let victim = if mv.is_en_passant() {
+                Piece::Pawn
+            } else {
+                pos.piece_on(mv.to()).map_or(Piece::Pawn, |(_, p)| p)
+            };
+            scores[i] =
+                GOOD_CAPTURE_BASE + SEE_VALUE[victim.index()] * 16 - SEE_VALUE[attacker.index()];
+            if let Some(p) = mv.promotion() {
+                scores[i] += QUEEN_PROMO_SCORE / 2 + SEE_VALUE[p.index()];
+            }
+        } else if let Some(p) = mv.promotion() {
+            scores[i] = QUEEN_PROMO_SCORE / 2 + SEE_VALUE[p.index()];
+        } else {
+            scores[i] = history.quiet_score(us, mv, Bitboard::EMPTY)
+                + history.continuation_score(prev1, attacker, mv.to());
+        }
+    }
+}
+
 /// Partial selection sort: swaps the highest-scoring remaining move into index `start`.
 #[inline]
 pub fn pick_next(moves: &mut [Move], scores: &mut [i32], start: usize) -> (Move, i32) {
@@ -534,5 +587,31 @@ mod tests {
         assert_eq!(ep_scores[k2_idx], KILLER_2_SCORE);
         let cm_idx = ep_list.iter().position(|m| m == cm).unwrap();
         assert_eq!(ep_scores[cm_idx], COUNTERMOVE_SCORE);
+
+        // Exercise MovePicker::skip_quiets (jumps straight to BadCaptures) and score_qsearch_evasions.
+        let mut picker_skip = MovePicker::new(
+            tt_mv,
+            Move::NONE,
+            hist.killers(1),
+            Move::NONE,
+            [ContKey::NONE; 3],
+        );
+        let first = picker_skip.next(&pos, &hist, &mut scratch).unwrap().mv;
+        assert_eq!(first, tt_mv);
+        let second = picker_skip.next(&pos, &hist, &mut scratch).unwrap().mv;
+        assert_eq!(second, good_cap);
+        // After good captures, stage is Killer1 -> skip_quiets jumps straight to bad_cap.
+        let third = picker_skip.next(&pos, &hist, &mut scratch).unwrap().mv;
+        assert_eq!(third, killer);
+        picker_skip.skip_quiets();
+        let tail = picker_skip.next(&pos, &hist, &mut scratch).unwrap().mv;
+        assert_eq!(tail, bad_cap);
+        assert!(picker_skip.next(&pos, &hist, &mut scratch).is_none());
+
+        let mut ev_scores = [0i32; MAX_MOVES];
+        score_qsearch_evasions(&ep_pos, &ep_list, &mut ev_scores, k1, ContKey::NONE, &hist);
+        let k1_idx = ep_list.iter().position(|m| m == k1).unwrap();
+        assert_eq!(ev_scores[k1_idx], TT_SCORE);
+        assert!(ev_scores[promo_idx] > 0);
     }
 }
