@@ -171,8 +171,13 @@ impl MovePicker {
                             };
                             let mvv_lva =
                                 SEE_VALUE[victim.index()] * 16 - SEE_VALUE[attacker.index()];
+                            let promo_bonus = if mv.promotion() == Some(Piece::Queen) {
+                                SEE_VALUE[Piece::Queen.index()] * 16
+                            } else {
+                                0
+                            };
                             let cap_hist = history.capture_score(attacker, mv.to(), victim);
-                            GOOD_CAPTURE_BASE + mvv_lva + cap_hist
+                            GOOD_CAPTURE_BASE + mvv_lva + promo_bonus + cap_hist
                         } else {
                             QUEEN_PROMO_SCORE
                         };
@@ -189,12 +194,22 @@ impl MovePicker {
                         let (mv, _score) =
                             pick_next(scratch.moves.as_mut_slice(), &mut scratch.scores, self.idx);
                         self.idx += 1;
-                        if mv.is_capture() && !see_ge(pos, mv, 0) {
-                            if self.bad_len < MAX_BAD_CAPTURES {
-                                scratch.bad_captures[self.bad_len] = mv;
-                                self.bad_len += 1;
+                        if mv.is_capture() && !mv.is_promotion() {
+                            let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
+                            let victim = if mv.is_en_passant() {
+                                Piece::Pawn
+                            } else {
+                                pos.piece_on(mv.to()).map_or(Piece::Pawn, |(_, p)| p)
+                            };
+                            let cap_hist = history.capture_score(attacker, mv.to(), victim);
+                            let see_thresh = -(cap_hist / 64).clamp(-100, 100);
+                            if !see_ge(pos, mv, see_thresh) {
+                                if self.bad_len < MAX_BAD_CAPTURES {
+                                    scratch.bad_captures[self.bad_len] = mv;
+                                    self.bad_len += 1;
+                                }
+                                continue;
                             }
-                            continue;
                         }
                         return Some(PickedMove {
                             mv,
@@ -376,12 +391,13 @@ pub fn score_main_moves(
     }
 }
 
-/// Scores tactical moves for quiescence search (MVV-LVA + promotion bonus).
+/// Scores tactical moves for quiescence search (MVV-LVA + capture history + promotion bonus).
 pub fn score_qsearch_moves(
     pos: &Position,
     moves: &MoveList,
     scores: &mut [i32; MAX_MOVES],
     tt_move: Move,
+    history: &HistoryTables,
 ) {
     for (i, mv) in moves.iter().enumerate() {
         if mv == tt_move && !tt_move.is_none() {
@@ -396,7 +412,9 @@ pub fn score_qsearch_moves(
                 pos.piece_on(mv.to()).map_or(Piece::Pawn, |(_, p)| p)
             };
             let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
-            s += GOOD_CAPTURE_BASE + SEE_VALUE[victim.index()] * 16 - SEE_VALUE[attacker.index()];
+            let cap_hist = history.capture_score(attacker, mv.to(), victim);
+            s += GOOD_CAPTURE_BASE + SEE_VALUE[victim.index()] * 16 - SEE_VALUE[attacker.index()]
+                + cap_hist;
         }
         if let Some(p) = mv.promotion() {
             s += QUEEN_PROMO_SCORE / 2 + SEE_VALUE[p.index()];
