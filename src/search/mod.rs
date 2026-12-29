@@ -1039,7 +1039,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 let eff_depth = i32::from(depth) - i32::from(improving);
                 let margin = RFP_MARGIN_PER_DEPTH * eff_depth.max(0) + 25 * i32::from(tt_pv);
                 if static_eval - margin >= beta {
-                    return static_eval;
+                    return (static_eval + beta) / 2;
                 }
             }
 

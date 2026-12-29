@@ -3,12 +3,12 @@
 use std::sync::LazyLock;
 
 /// Reverse Futility Pruning (static null move) parameters.
-pub const RFP_MAX_DEPTH: u8 = 6;
-pub const RFP_MARGIN_PER_DEPTH: i32 = 90;
+pub const RFP_MAX_DEPTH: u8 = 8;
+pub const RFP_MARGIN_PER_DEPTH: i32 = 85;
 
-/// Razoring margins indexed by depth `0..=1`.
-pub const RAZOR_MAX_DEPTH: u8 = 1;
-pub const RAZOR_MARGIN: [i32; 2] = [0, 350];
+/// Razoring margins indexed by depth `0..=2`.
+pub const RAZOR_MAX_DEPTH: u8 = 2;
+pub const RAZOR_MARGIN: [i32; 3] = [0, 350, 580];
 
 /// Null Move Pruning minimum depth.
 pub const NMP_MIN_DEPTH: u8 = 3;
