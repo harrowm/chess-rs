@@ -18,7 +18,7 @@ use crate::board::types::Piece;
 use crate::engine::tablebase::{EndgameTablebase, Wdl};
 use crate::eval::Evaluator;
 use crate::eval::nnue::{Accumulator, FinnyTable, NnueMoveDelta};
-use crate::search::history::{ContKey, HistoryTables, history_bonus};
+use crate::search::history::{ContKey, CorrKeys, HistoryTables, history_bonus};
 use crate::search::ordering::{MovePicker, PlyScratch, pick_next, score_qsearch_moves};
 use crate::search::params::{
     FUTILITY_BASE, FUTILITY_MAX_DEPTH, FUTILITY_PER_DEPTH, HISTORY_PRUNE_MARGIN,
@@ -978,14 +978,26 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         // Static evaluation + multi-factor correction history + improving heuristic.
         let us = pos.side_to_move();
         let pawn_hash = pos.pawn_hash();
-        let np_hashes = [
-            pos.non_pawn_hash(crate::board::types::Color::White),
-            pos.non_pawn_hash(crate::board::types::Color::Black),
-        ];
         let prev1 = if ply >= 1 {
             self.cont_keys[ply - 1]
         } else {
             ContKey::NONE
+        };
+        let prev2 = if ply >= 2 {
+            self.cont_keys[ply - 2]
+        } else {
+            ContKey::NONE
+        };
+        let corr_keys = CorrKeys {
+            pawn: pawn_hash,
+            non_pawn: [
+                pos.non_pawn_hash(crate::board::types::Color::White),
+                pos.non_pawn_hash(crate::board::types::Color::Black),
+            ],
+            minor: pos.minor_hash(),
+            major: pos.major_hash(),
+            prev1,
+            prev2,
         };
         let raw_eval = if in_check {
             -INFINITY
@@ -995,11 +1007,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         let corrected_eval = if in_check {
             -INFINITY
         } else {
-            (raw_eval
-                + self
-                    .heuristics
-                    .eval_correction(us, pawn_hash, np_hashes, prev1))
-            .clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
+            (raw_eval + self.heuristics.eval_correction(us, corr_keys))
+                .clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
         };
         self.static_evals[ply] = corrected_eval;
         let improving = if in_check {
@@ -1190,11 +1199,6 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             depth -= 1;
         }
 
-        let prev2 = if ply >= 2 {
-            self.cont_keys[ply - 2]
-        } else {
-            ContKey::NONE
-        };
         let prev4 = if ply >= 4 {
             self.cont_keys[ply - 4]
         } else {
@@ -1545,9 +1549,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             {
                 self.heuristics.update_correction(
                     us,
-                    pawn_hash,
-                    np_hashes,
-                    prev1,
+                    corr_keys,
                     depth,
                     best_score - corrected_eval,
                 );
@@ -1603,21 +1605,29 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         let stand_pat = if !in_check {
             let raw_sp = tt_eval.unwrap_or_else(|| self.eval_pos(pos, ply));
             raw_sp_eval = Some(raw_sp);
-            let q_prev1 = if ply >= 1 {
-                self.cont_keys[ply - 1]
-            } else {
-                ContKey::NONE
+            let q_corr_keys = CorrKeys {
+                pawn: pos.pawn_hash(),
+                non_pawn: [
+                    pos.non_pawn_hash(crate::board::types::Color::White),
+                    pos.non_pawn_hash(crate::board::types::Color::Black),
+                ],
+                minor: pos.minor_hash(),
+                major: pos.major_hash(),
+                prev1: if ply >= 1 {
+                    self.cont_keys[ply - 1]
+                } else {
+                    ContKey::NONE
+                },
+                prev2: if ply >= 2 {
+                    self.cont_keys[ply - 2]
+                } else {
+                    ContKey::NONE
+                },
             };
             let sp = (raw_sp
-                + self.heuristics.eval_correction(
-                    pos.side_to_move(),
-                    pos.pawn_hash(),
-                    [
-                        pos.non_pawn_hash(crate::board::types::Color::White),
-                        pos.non_pawn_hash(crate::board::types::Color::Black),
-                    ],
-                    q_prev1,
-                ))
+                + self
+                    .heuristics
+                    .eval_correction(pos.side_to_move(), q_corr_keys))
             .clamp(-MATE_BOUND + 1, MATE_BOUND - 1);
             if sp >= beta {
                 return sp;

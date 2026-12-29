@@ -49,6 +49,17 @@ impl ContKey {
     }
 }
 
+/// Position and move-history keys used for multi-table static-eval correction history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CorrKeys {
+    pub pawn: u64,
+    pub non_pawn: [u64; 2],
+    pub minor: u64,
+    pub major: u64,
+    pub prev1: ContKey,
+    pub prev2: ContKey,
+}
+
 /// Per-worker move ordering heuristic tables.
 pub struct HistoryTables {
     /// Two killer quiet moves per ply.
@@ -69,8 +80,14 @@ pub struct HistoryTables {
     pawn_corr: Box<[[i16; CORR_SIZE]; 2]>,
     /// Non-pawn piece-configuration correction history indexed by `[us][piece_color][hash & CORR_MASK]`.
     non_pawn_corr: Box<[[[i16; CORR_SIZE]; 2]; 2]>,
-    /// Previous-move continuation correction history indexed by `[us][prev_color_piece_to]`.
+    /// Minor-piece (knights, bishops, kings) correction history indexed by `[us][minor_hash & CORR_MASK]`.
+    minor_corr: Box<[[i16; CORR_SIZE]; 2]>,
+    /// Major-piece (rooks, queens, kings) correction history indexed by `[us][major_hash & CORR_MASK]`.
+    major_corr: Box<[[i16; CORR_SIZE]; 2]>,
+    /// Previous-move continuation correction history indexed by `[us][prev1_color_piece_to]`.
     cont_corr: Box<[[i16; CONT_PREV_SLOTS]; 2]>,
+    /// Two-ply followup continuation correction history indexed by `[us][prev2_color_piece_to]`.
+    cont2_corr: Box<[[i16; CONT_PREV_SLOTS]; 2]>,
 }
 
 impl std::fmt::Debug for HistoryTables {
@@ -100,7 +117,10 @@ impl HistoryTables {
             pawn_hist: vec![0i16; PAWN_HIST_LEN].into_boxed_slice(),
             pawn_corr: Box::new([[0i16; CORR_SIZE]; 2]),
             non_pawn_corr: Box::new([[[0i16; CORR_SIZE]; 2]; 2]),
+            minor_corr: Box::new([[0i16; CORR_SIZE]; 2]),
+            major_corr: Box::new([[0i16; CORR_SIZE]; 2]),
             cont_corr: Box::new([[0i16; CONT_PREV_SLOTS]; 2]),
+            cont2_corr: Box::new([[0i16; CONT_PREV_SLOTS]; 2]),
         }
     }
 
@@ -130,7 +150,16 @@ impl HistoryTables {
                 color.fill(0);
             }
         }
+        for side in self.minor_corr.iter_mut() {
+            side.fill(0);
+        }
+        for side in self.major_corr.iter_mut() {
+            side.fill(0);
+        }
         for side in self.cont_corr.iter_mut() {
+            side.fill(0);
+        }
+        for side in self.cont2_corr.iter_mut() {
             side.fill(0);
         }
     }
@@ -172,7 +201,22 @@ impl HistoryTables {
                 }
             }
         }
+        for side in self.minor_corr.iter_mut() {
+            for v in side.iter_mut() {
+                *v /= 2;
+            }
+        }
+        for side in self.major_corr.iter_mut() {
+            for v in side.iter_mut() {
+                *v /= 2;
+            }
+        }
         for side in self.cont_corr.iter_mut() {
+            for v in side.iter_mut() {
+                *v /= 2;
+            }
+        }
+        for side in self.cont2_corr.iter_mut() {
             for v in side.iter_mut() {
                 *v /= 2;
             }
@@ -355,57 +399,73 @@ impl HistoryTables {
         update_corr_entry(&mut self.pawn_corr[color.index()][idx], depth, diff);
     }
 
-    /// Combined multi-factor static-eval correction (pawn + White/Black non-pawn + prev-move).
+    /// Combined multi-factor static-eval correction (pawn + White/Black non-pawn + minor + major
+    /// + 1-ply and 2-ply continuation).
     #[inline]
     #[must_use]
-    pub fn eval_correction(
-        &self,
-        us: Color,
-        pawn_hash: u64,
-        non_pawn_hashes: [u64; 2],
-        prev1: ContKey,
-    ) -> i32 {
+    pub fn eval_correction(&self, us: Color, keys: CorrKeys) -> i32 {
         let c = us.index();
-        let pawn = i32::from(self.pawn_corr[c][(pawn_hash as usize) & CORR_MASK]);
-        let w_np = i32::from(self.non_pawn_corr[c][0][(non_pawn_hashes[0] as usize) & CORR_MASK]);
-        let b_np = i32::from(self.non_pawn_corr[c][1][(non_pawn_hashes[1] as usize) & CORR_MASK]);
-        let cont = if prev1.is_none() {
+        let pawn = i32::from(self.pawn_corr[c][(keys.pawn as usize) & CORR_MASK]);
+        let w_np = i32::from(self.non_pawn_corr[c][0][(keys.non_pawn[0] as usize) & CORR_MASK]);
+        let b_np = i32::from(self.non_pawn_corr[c][1][(keys.non_pawn[1] as usize) & CORR_MASK]);
+        let minor = i32::from(self.minor_corr[c][(keys.minor as usize) & CORR_MASK]);
+        let major = i32::from(self.major_corr[c][(keys.major as usize) & CORR_MASK]);
+        let cont1 = if keys.prev1.is_none() {
             0
         } else {
-            i32::from(self.cont_corr[c][usize::from(prev1.0)])
+            i32::from(self.cont_corr[c][usize::from(keys.prev1.0)])
         };
-        ((pawn * 4 + w_np * 3 + b_np * 3 + cont * 2) / (32 * 6)).clamp(-256, 256)
+        let cont2 = if keys.prev2.is_none() {
+            0
+        } else {
+            i32::from(self.cont2_corr[c][usize::from(keys.prev2.0)])
+        };
+        ((pawn * 4 + w_np * 3 + b_np * 3 + minor * 3 + major * 2 + cont1 * 2 + cont2) / (32 * 9))
+            .clamp(-256, 256)
     }
 
     /// Updates all multi-factor static-eval correction history tables together.
     #[inline]
-    pub fn update_correction(
-        &mut self,
-        us: Color,
-        pawn_hash: u64,
-        non_pawn_hashes: [u64; 2],
-        prev1: ContKey,
-        depth: u8,
-        diff: i32,
-    ) {
+    pub fn update_correction(&mut self, us: Color, keys: CorrKeys, depth: u8, diff: i32) {
         let c = us.index();
         update_corr_entry(
-            &mut self.pawn_corr[c][(pawn_hash as usize) & CORR_MASK],
+            &mut self.pawn_corr[c][(keys.pawn as usize) & CORR_MASK],
             depth,
             diff,
         );
         update_corr_entry(
-            &mut self.non_pawn_corr[c][0][(non_pawn_hashes[0] as usize) & CORR_MASK],
+            &mut self.non_pawn_corr[c][0][(keys.non_pawn[0] as usize) & CORR_MASK],
             depth,
             diff,
         );
         update_corr_entry(
-            &mut self.non_pawn_corr[c][1][(non_pawn_hashes[1] as usize) & CORR_MASK],
+            &mut self.non_pawn_corr[c][1][(keys.non_pawn[1] as usize) & CORR_MASK],
             depth,
             diff,
         );
-        if !prev1.is_none() {
-            update_corr_entry(&mut self.cont_corr[c][usize::from(prev1.0)], depth, diff);
+        update_corr_entry(
+            &mut self.minor_corr[c][(keys.minor as usize) & CORR_MASK],
+            depth,
+            diff,
+        );
+        update_corr_entry(
+            &mut self.major_corr[c][(keys.major as usize) & CORR_MASK],
+            depth,
+            diff,
+        );
+        if !keys.prev1.is_none() {
+            update_corr_entry(
+                &mut self.cont_corr[c][usize::from(keys.prev1.0)],
+                depth,
+                diff,
+            );
+        }
+        if !keys.prev2.is_none() {
+            update_corr_entry(
+                &mut self.cont2_corr[c][usize::from(keys.prev2.0)],
+                depth,
+                diff,
+            );
         }
     }
 }
@@ -518,20 +578,33 @@ mod tests {
         assert!(format!("{h:?}").contains("HistoryTables"));
 
         let np = [0x1234_5678_9ABC_DEF0u64, 0x0FED_CBA9_8765_4321u64];
+        let empty_keys = CorrKeys {
+            pawn: ph,
+            non_pawn: np,
+            minor: 0xAAAA_5555_1111_2222u64,
+            major: 0x3333_4444_5555_6666u64,
+            prev1: ContKey::NONE,
+            prev2: ContKey::NONE,
+        };
+        let keys = CorrKeys {
+            prev1: p1,
+            prev2: p2,
+            ..empty_keys
+        };
         assert_eq!(h.pawn_correction(Color::White, ph), 0);
-        assert_eq!(h.eval_correction(Color::White, ph, np, ContKey::NONE), 0);
+        assert_eq!(h.eval_correction(Color::White, empty_keys), 0);
         for _ in 0..16 {
             h.update_pawn_correction(Color::White, ph, 8, 80);
-            h.update_correction(Color::White, ph, np, p1, 8, 80);
+            h.update_correction(Color::White, keys, 8, 80);
         }
         assert!(h.pawn_correction(Color::White, ph) > 10);
-        assert!(h.eval_correction(Color::White, ph, np, p1) > 20);
+        assert!(h.eval_correction(Color::White, keys) > 20);
         h.age();
         assert!(h.pawn_correction(Color::White, ph) > 0);
-        assert!(h.eval_correction(Color::White, ph, np, p1) > 0);
+        assert!(h.eval_correction(Color::White, keys) > 0);
         h.clear();
         assert_eq!(h.pawn_correction(Color::White, ph), 0);
-        assert_eq!(h.eval_correction(Color::White, ph, np, p1), 0);
+        assert_eq!(h.eval_correction(Color::White, keys), 0);
 
         h.clear();
         assert_eq!(h.quiet_score(Color::White, m1, thr), 0);
