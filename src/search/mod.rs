@@ -1935,7 +1935,7 @@ fn adjusted_soft_limit(
     {
         // Clock-neutral node-TM: spend less time on easy moves (high best-move node share)
         // and invest deeper on contested tactical positions (low best-move node share).
-        let node_factor = (1.55 - frac).clamp(0.55, 1.45);
+        let node_factor = (1.62 - frac).clamp(0.55, 1.45);
         factor *= node_factor;
     }
     let scaled = ((base_soft_ms as f64) * factor).round() as u64;
