@@ -24,7 +24,7 @@ parameters:
     default: "main"
   sprt_rounds_per_shard:
     type: integer
-    default: 75
+    default: 20
   sprt_tc:
     type: string
     default: "8+0.08"
@@ -177,7 +177,7 @@ jobs:
 
   sprt_match:
     executor: rust_large
-    parallelism: 20
+    parallelism: 30
     steps:
       - attach_workspace:
           at: .
@@ -256,7 +256,7 @@ workflows:
           requires:
             - build_release
 
-  # Manual CircleCI parallel pentanomial SPRT (`run_sprt=true`, 20x4-vCPU = 3,000 games in ~15 min).
+  # Manual CircleCI parallel pentanomial SPRT (`run_sprt=true`, 30x4-vCPU = 1,200 Stage-1 games in ~7-8 min).
   sprt_manual:
     when: << pipeline.parameters.run_sprt >>
     jobs:

@@ -66,7 +66,7 @@ def cmd_run(token: str, args: argparse.Namespace) -> int:
     pnum = res.get("number")
     pid = res.get("id")
     print(f"Triggered CircleCI SPRT pipeline #{pnum} (id={pid})")
-    print(f"  New: {args.new_ref} vs Base: {args.base} | 20 shards x {args.rounds} rounds ({20 * args.rounds * 2} games) @ {args.tc} (book_start={args.book_start})")
+    print(f"  New: {args.new_ref} vs Base: {args.base} | 30 shards x {args.rounds} rounds ({30 * args.rounds * 2} games) @ {args.tc} (book_start={args.book_start})")
     print(f"  UI: https://app.circleci.com/pipelines/{PROJECT_SLUG}/{pnum}")
     return 0
 
@@ -119,10 +119,10 @@ def main() -> int:
     parser.add_argument("--token-file", default=os.path.expanduser("~/.circleci/APItoken"))
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_run = sub.add_parser("run", help="Trigger a 20-shard parallel SPRT run on CircleCI.")
+    p_run = sub.add_parser("run", help="Trigger a 30-shard parallel SPRT run on CircleCI.")
     p_run.add_argument("new_ref", help="Candidate branch/ref")
     p_run.add_argument("--base", default="main", help="Baseline branch/ref (default: main)")
-    p_run.add_argument("--rounds", type=int, default=75, help="Rounds per shard (20 * rounds * 2 games; 75 = 3,000)")
+    p_run.add_argument("--rounds", type=int, default=20, help="Rounds per shard (30 * rounds * 2 games; 20 = 1,200 Stage-1, 34 = 2,040 Stage-2)")
     p_run.add_argument("--tc", default="8+0.08")
     p_run.add_argument("--hash-mb", type=int, default=16)
     p_run.add_argument("--threads", type=int, default=1)
