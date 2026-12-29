@@ -21,7 +21,9 @@ use crate::eval::nnue::{
     Accumulator, FinnyTable, SideDelta, king_bucket_and_mirror, side_delta_from_parts,
 };
 use crate::search::history::{ContKey, CorrKeys, HistoryTables, history_bonus};
-use crate::search::ordering::{MovePicker, PlyScratch, pick_next, score_qsearch_moves};
+use crate::search::ordering::{
+    MovePicker, PlyScratch, pick_next, score_qsearch_evasions, score_qsearch_moves,
+};
 use crate::search::params::{
     FUTILITY_BASE, FUTILITY_MAX_DEPTH, FUTILITY_PER_DEPTH, HISTORY_PRUNE_MARGIN,
     HISTORY_PRUNE_MAX_DEPTH, IIR_MIN_DEPTH, LMP_MAX_DEPTH, NMP_MIN_DEPTH, PROBCUT_MARGIN,
@@ -1406,6 +1408,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                             && depth <= LMP_MAX_DEPTH
                             && quiet_count >= lmp_threshold(depth, improving)
                         {
+                            picker.skip_quiets();
                             prune_if_not_check = true;
                         }
                         // 6. LMR-depth Futility Pruning.
@@ -1802,14 +1805,27 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 if scratch.moves.is_empty() {
                     break 'qmoves -MATE_SCORE + ply as i32;
                 }
+                let q_prev1 = if ply >= 1 {
+                    self.cont_keys[ply - 1]
+                } else {
+                    ContKey::NONE
+                };
+                score_qsearch_evasions(
+                    pos,
+                    &scratch.moves,
+                    &mut scratch.scores,
+                    tt_move,
+                    q_prev1,
+                    &self.heuristics,
+                );
             } else {
                 pos.generate_captures(&mut scratch.moves);
+                score_qsearch_moves(pos, &scratch.moves, &mut scratch.scores, tt_move);
             }
-
-            score_qsearch_moves(pos, &scratch.moves, &mut scratch.scores, tt_move);
 
             let us = pos.side_to_move();
             let count = scratch.moves.len();
+            let mut quiet_evasions = 0usize;
             for i in 0..count {
                 let (mv, _) = pick_next(scratch.moves.as_mut_slice(), &mut scratch.scores, i);
 
@@ -1826,6 +1842,19 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         }
                     }
                     if self.config.use_see_qsearch && mv.is_capture() && !see_ge(pos, mv, 0) {
+                        continue;
+                    }
+                } else if best_score > -MATE_BOUND {
+                    if !mv.is_capture() && !mv.is_promotion() {
+                        quiet_evasions += 1;
+                        if quiet_evasions > 2 {
+                            continue;
+                        }
+                    } else if self.config.use_see_qsearch
+                        && mv.is_capture()
+                        && !mv.is_promotion()
+                        && !see_ge(pos, mv, 0)
+                    {
                         continue;
                     }
                 }
