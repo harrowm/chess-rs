@@ -1103,7 +1103,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
 
             // 3b. ProbCut: shallow verification of winning captures that exceed beta + margin.
             if self.config.use_probcut && excluded.is_none() && depth >= PROBCUT_MIN_DEPTH {
-                let pc_beta = (beta + PROBCUT_MARGIN).min(MATE_BOUND - 1);
+                let pc_margin = PROBCUT_MARGIN - 35 * i32::from(improving);
+                let pc_beta = (beta + pc_margin).min(MATE_BOUND - 1);
                 let pc_depth = depth - 4;
                 let tt_blocks_pc = tt_depth >= pc_depth
                     && tt_score < pc_beta
@@ -1311,7 +1312,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     && tt_depth >= depth - 3
                     && matches!(tt_bound, Some(Bound::Lower | Bound::Exact))
                     && tt_score.abs() < MATE_BOUND
-                    && parent_se < 2
+                    && parent_se < 4
                     && ply < MAX_PLY - 8
                 {
                     let singular_beta = (tt_score - SINGULAR_MARGIN_PER_DEPTH * i32::from(depth))
@@ -1338,8 +1339,11 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     }
                     if singular_score < singular_beta {
                         extension = 1;
-                        if !is_pv && singular_score < singular_beta - 20 {
+                        if !is_pv && singular_score < singular_beta - 25 {
                             extension = 2;
+                            if is_quiet && singular_score < singular_beta - 120 {
+                                extension = 3;
+                            }
                         }
                     } else if singular_beta >= beta {
                         // Multi-Cut: at least one alternative move already beats beta.
