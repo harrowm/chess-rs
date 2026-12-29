@@ -3,7 +3,7 @@
 ![Tests](badges/tests.svg)
 ![Coverage](badges/coverage.svg)
 
-A highly efficient, clean-room UCI chess engine written in pure safe Rust (`#![forbid(unsafe_code)]`) — rated **`~3568 ± 9` CCRL Blitz (1-CPU)** / **`~3685+` (4-CPU Lazy SMP)**.
+A highly efficient, clean-room UCI chess engine written in pure safe Rust (`#![forbid(unsafe_code)]`) — rated **`~3593` CCRL Blitz (1-CPU)** / **`~3710+` (4-CPU Lazy SMP)**.
 
 `chess-rs` is a **headless backend chess engine** — it has no built-in graphical board of its own
 and instead communicates over the standard **UCI (Universal Chess Interface)** protocol so you can
@@ -13,8 +13,8 @@ BanksiaGUI, Nibbler, or a Lichess bot.
 ## Estimated Playing Strength
 
 - **1-CPU CCRL Blitz Calibration (`Threads = 1`, `Hash = 16 MB`, `8+0.08s`, 3,024 disjoint UHO games):**
-  **`~3568 ± 9` CCRL Blitz** *(Stage 10B search/speed + Stage 10C Gen-7 `236.6M` combined `HL=512` `wdl=0.08, sb=100` Kaggle GPU `bullet` NNUE with Finny Table: beat `Stash v37.0` (~3431 CCRL Blitz) by **`+136.97 ± 9.19 Elo`** (`95% CI [3559, 3577]`): `W: 1588, L: 454, D: 982 (68.75%)`, `Ptnml [13, 107, 452, 613, 327]`, `LOS 100.0%`; **`+77 Elo`** over `v0.4.1`, **`+128 Elo`** over `v0.4.0`, and **`+235 Elo`** over `v0.3.0`)*
-- **4-CPU (`Threads = 4`, Lazy SMP):** **~3685+ CCRL Blitz** *(1-CPU already reaches `3568 ± 9`; Lazy SMP adds `+115–145 Elo` on 4 cores)*
+  **`3573 ± 9` CCRL Blitz anchored** (`+142.48 ± 9.11 Elo` vs `Stash v37.0` ~3431: `W: 1604, L: 429, D: 991 (69.43%)`, `Ptnml [11, 95, 445, 630, 331]`, `LOS 100.0%` after Gen-8 `8kb HL=768 SCReLU` NNUE + Stage 13C `+24%` NPS speedups), plus **`+13.90 ± 10.39 Elo`** (Stage 13E-1 256-bucket Pawn History, `LOS 99.57%`) and **`+6.01 ± 6.45 Elo`** (Stage 13F-1 Minor/Major + 2-Ply Continuation Correction History, `LOS 96.60%`, 3,240 games) → **`~3593` est. 1-CPU CCRL Blitz**
+- **4-CPU (`Threads = 4`, Lazy SMP):** **~3710+ CCRL Blitz** *(1-CPU reaches `~3593`; Lazy SMP adds `+115–145 Elo` on 4 cores)*
 - Adding a Polyglot opening book (`gm2001.bin`) pushes practical game strength higher still. See [docs/benchmarks.md](docs/benchmarks.md) for the full milestone-by-milestone progression.
 
 ## Playing in En Croissant
