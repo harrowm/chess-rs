@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chess_rs::board::Position;
@@ -79,6 +79,10 @@ fn main() {
             max_per_game,
             seed,
             progress_secs,
+            book,
+            opening_max_cp,
+            max_score_cp,
+            max_capture_see,
         }) => {
             let start = Instant::now();
             let cfg = DatagenConfig {
@@ -88,6 +92,10 @@ fn main() {
                 random_plies,
                 max_samples_per_game: max_per_game,
                 seed,
+                opening_book: book.map(PathBuf::from),
+                opening_max_cp,
+                max_score_cp,
+                max_capture_see,
             };
             let interval = (progress_secs > 0).then(|| Duration::from_secs(progress_secs));
             let stats =
@@ -131,9 +139,11 @@ fn main() {
                 });
             let secs = start.elapsed().as_secs_f64().max(1e-9);
             println!(
-                "Datagen complete: {} games, {} quiet samples in {:.2}s ({:.0} samples/s) -> {}",
+                "Datagen complete: {} games, {} quiet samples ({} openings rejected, {} tactical skips) in {:.2}s ({:.0} samples/s) -> {}",
                 stats.games_completed,
                 stats.samples_written,
+                stats.openings_rejected,
+                stats.samples_filtered_tactical,
                 secs,
                 stats.samples_written as f64 / secs,
                 output

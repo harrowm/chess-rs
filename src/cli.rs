@@ -69,6 +69,18 @@ pub enum Command {
         /// Progress heartbeat interval in seconds (`0` disables periodic reporting).
         #[arg(long, default_value_t = 300)]
         progress_secs: u64,
+        /// Optional `.epd`/`.fen` opening book path (defaults to `startpos`).
+        #[arg(long)]
+        book: Option<String>,
+        /// Reject randomized openings exceeding `|cp| > opening_max_cp` (`0` = disabled).
+        #[arg(long, default_value_t = 350)]
+        opening_max_cp: i32,
+        /// Discard samples with `|score_cp| >= max_score_cp`.
+        #[arg(long, default_value_t = 1200)]
+        max_score_cp: i32,
+        /// Discard positions with any legal capture/promotion having `SEE >= max_capture_see` (`0` = disabled).
+        #[arg(long, default_value_t = 100)]
+        max_capture_see: i32,
     },
     /// Run multi-threaded Texel tuning (coordinate descent or joint 818-param PST+HCE Adam).
     Tune {
@@ -192,6 +204,10 @@ mod tests {
                 max_per_game: 12,
                 seed: 42,
                 progress_secs: 300,
+                book: None,
+                opening_max_cp: 350,
+                max_score_cp: 1200,
+                max_capture_see: 100,
             })
         );
 
