@@ -1,13 +1,17 @@
-//! Lockless 16-byte transposition table using XOR key verification.
+//! Lockless 4-way set-associative 64-byte-aligned transposition table using XOR key verification.
 //!
-//! Each entry consists of two `AtomicU64` words (`key ^ data` and `data`), providing safe,
-//! lock-free reads and writes across Lazy SMP threads with `#![forbid(unsafe_code)]`.
+//! Each 64-byte cache-line bucket holds four 16-byte `AtomicEntry` slots (`key ^ data` and `data`),
+//! providing safe, lock-free reads and writes across Lazy SMP threads with `#![forbid(unsafe_code)]`
+//! while eliminating direct-mapped hash collisions at zero extra memory-fetch cost.
 //! Mate scores are normalized relative to root ply on store and restored on probe.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use crate::board::moves::Move;
 use crate::search::MATE_BOUND;
+
+/// Number of 16-byte entries per 64-byte cache-line bucket.
+const BUCKET_SIZE: usize = 4;
 
 /// Sentinel static-eval value meaning "not stored".
 pub const NO_EVAL: i16 = i16::MIN;
@@ -60,17 +64,32 @@ impl AtomicEntry {
     }
 }
 
-/// Fixed-size power-of-two lockless transposition table.
+/// Cache-line-aligned 4-entry bucket (64 bytes).
+#[repr(C, align(64))]
+struct Bucket {
+    slots: [AtomicEntry; BUCKET_SIZE],
+}
+
+impl Bucket {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| AtomicEntry::new()),
+        }
+    }
+}
+
+/// Fixed-size power-of-two 4-way bucketed lockless transposition table.
 pub struct TranspositionTable {
-    entries: Vec<AtomicEntry>,
-    mask: usize,
+    buckets: Vec<Bucket>,
+    bucket_mask: usize,
     generation: AtomicU8,
 }
 
 impl std::fmt::Debug for TranspositionTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TranspositionTable")
-            .field("entries", &self.entries.len())
+            .field("entries", &self.len())
+            .field("buckets", &self.buckets.len())
             .field("generation", &self.generation.load(Ordering::Relaxed))
             .finish()
     }
@@ -95,13 +114,14 @@ impl TranspositionTable {
     #[must_use]
     pub fn with_entries(count: usize) -> Self {
         let n = count.max(16).next_power_of_two();
-        let mut entries = Vec::with_capacity(n);
-        for _ in 0..n {
-            entries.push(AtomicEntry::new());
+        let num_buckets = (n / BUCKET_SIZE).max(4);
+        let mut buckets = Vec::with_capacity(num_buckets);
+        for _ in 0..num_buckets {
+            buckets.push(Bucket::new());
         }
         Self {
-            entries,
-            mask: n - 1,
+            buckets,
+            bucket_mask: num_buckets - 1,
             generation: AtomicU8::new(0),
         }
     }
@@ -110,14 +130,14 @@ impl TranspositionTable {
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.buckets.len() * BUCKET_SIZE
     }
 
     /// Always false (minimum table size is 16 entries).
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.buckets.is_empty()
     }
 
     /// Advances the 5-bit search generation counter (called once per root search).
@@ -130,47 +150,51 @@ impl TranspositionTable {
 
     /// Zeroes all entries and resets the generation counter.
     pub fn clear(&self) {
-        for slot in &self.entries {
-            slot.key_xor_data.store(0, Ordering::Relaxed);
-            slot.data.store(0, Ordering::Relaxed);
+        for bucket in &self.buckets {
+            for slot in &bucket.slots {
+                slot.key_xor_data.store(0, Ordering::Relaxed);
+                slot.data.store(0, Ordering::Relaxed);
+            }
         }
         self.generation.store(0, Ordering::Relaxed);
     }
 
-    /// Probes the table for `hash`, adjusting mate scores for `ply`.
+    /// Probes the 4-way bucket for `hash`, adjusting mate scores for `ply`.
     #[inline]
     #[must_use]
     pub fn probe(&self, hash: u64, ply: usize) -> Option<TtHit> {
-        let slot = &self.entries[(hash as usize) & self.mask];
-        let data = slot.data.load(Ordering::Relaxed);
-        if data == 0 {
-            return None;
+        let bucket = &self.buckets[(hash as usize) & self.bucket_mask];
+        for slot in &bucket.slots {
+            let data = slot.data.load(Ordering::Relaxed);
+            if data == 0 {
+                continue;
+            }
+            let key = slot.key_xor_data.load(Ordering::Relaxed) ^ data;
+            if key == hash {
+                let (mv, raw_score, raw_eval, depth, bound, tt_pv, _age) = unpack(data);
+                if bound == Bound::None {
+                    return None;
+                }
+                let score = score_from_tt(i32::from(raw_score), ply);
+                let static_eval = if raw_eval == NO_EVAL {
+                    None
+                } else {
+                    Some(i32::from(raw_eval))
+                };
+                return Some(TtHit {
+                    best_move: mv,
+                    score,
+                    static_eval,
+                    depth,
+                    bound,
+                    tt_pv,
+                });
+            }
         }
-        let key = slot.key_xor_data.load(Ordering::Relaxed) ^ data;
-        if key != hash {
-            return None;
-        }
-        let (mv, raw_score, raw_eval, depth, bound, tt_pv, _age) = unpack(data);
-        if bound == Bound::None {
-            return None;
-        }
-        let score = score_from_tt(i32::from(raw_score), ply);
-        let static_eval = if raw_eval == NO_EVAL {
-            None
-        } else {
-            Some(i32::from(raw_eval))
-        };
-        Some(TtHit {
-            best_move: mv,
-            score,
-            static_eval,
-            depth,
-            bound,
-            tt_pv,
-        })
+        None
     }
 
-    /// Stores a search result using depth + generation + exact-bound replacement.
+    /// Stores a search result into the 4-way bucket using in-place key match or age/depth eviction.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn store(
@@ -184,27 +208,42 @@ impl TranspositionTable {
         bound: Bound,
         tt_pv: bool,
     ) {
-        let slot = &self.entries[(hash as usize) & self.mask];
+        let bucket = &self.buckets[(hash as usize) & self.bucket_mask];
         let curr_age = self.generation.load(Ordering::Relaxed) & 0x1F;
 
-        let existing_data = slot.data.load(Ordering::Relaxed);
         let mut mv_to_store = best_move;
-        if existing_data != 0 {
-            let existing_key = slot.key_xor_data.load(Ordering::Relaxed) ^ existing_data;
-            let (old_mv, _, _, old_depth, _, _old_pv, old_age) = unpack(existing_data);
-            if depth == 0 && old_age == curr_age && old_depth >= 1 {
-                return;
+        let mut target_idx = 0usize;
+        let mut lowest_priority = i32::MAX;
+
+        for (i, slot) in bucket.slots.iter().enumerate() {
+            let existing_data = slot.data.load(Ordering::Relaxed);
+            if existing_data == 0 {
+                if lowest_priority > i32::MIN {
+                    lowest_priority = i32::MIN;
+                    target_idx = i;
+                }
+                continue;
             }
+            let existing_key = slot.key_xor_data.load(Ordering::Relaxed) ^ existing_data;
+            let (old_mv, _, _, old_depth, _, old_pv, old_age) = unpack(existing_data);
             if existing_key == hash {
-                // Preserve an existing move if this upper-bound store has no best move.
+                if depth == 0 && old_age == curr_age && old_depth >= 1 {
+                    return;
+                }
                 if mv_to_store.is_none() {
                     mv_to_store = old_mv;
                 }
                 if bound != Bound::Exact && depth + 2 < old_depth && old_age == curr_age {
                     return;
                 }
-            } else if old_age == curr_age && old_depth > depth + 1 && bound != Bound::Exact {
-                return;
+                target_idx = i;
+                break;
+            }
+            let age_diff = i32::from(curr_age.wrapping_sub(old_age) & 0x1F);
+            let priority = i32::from(old_depth) - 8 * age_diff + 2 * i32::from(old_pv);
+            if priority < lowest_priority {
+                lowest_priority = priority;
+                target_idx = i;
             }
         }
 
@@ -223,6 +262,7 @@ impl TranspositionTable {
             tt_pv,
             curr_age,
         );
+        let slot = &bucket.slots[target_idx];
         slot.data.store(packed, Ordering::Relaxed);
         slot.key_xor_data.store(hash ^ packed, Ordering::Relaxed);
     }
@@ -231,18 +271,21 @@ impl TranspositionTable {
     #[must_use]
     pub fn hashfull(&self) -> u32 {
         let curr_age = self.generation.load(Ordering::Relaxed) & 0x1F;
-        let sample = self.entries.len().min(1000);
+        let sample_buckets = self.buckets.len().min(1000 / BUCKET_SIZE);
+        let sample_entries = sample_buckets * BUCKET_SIZE;
         let mut used = 0u32;
-        for slot in &self.entries[..sample] {
-            let data = slot.data.load(Ordering::Relaxed);
-            if data != 0 {
-                let (_, _, _, _, bound, _, age) = unpack(data);
-                if bound != Bound::None && age == curr_age {
-                    used += 1;
+        for bucket in &self.buckets[..sample_buckets] {
+            for slot in &bucket.slots {
+                let data = slot.data.load(Ordering::Relaxed);
+                if data != 0 {
+                    let (_, _, _, _, bound, _, age) = unpack(data);
+                    if bound != Bound::None && age == curr_age {
+                        used += 1;
+                    }
                 }
             }
         }
-        (used * 1000) / sample as u32
+        (used * 1000) / sample_entries as u32
     }
 }
 
@@ -380,5 +423,34 @@ mod tests {
         let hit3 = tt.probe(0x1111, 0).unwrap();
         assert_eq!(hit3.best_move, mv2);
         assert_eq!(hit3.bound, Bound::Exact);
+
+        // 4-way bucket holds 4 colliding keys simultaneously, then evicts the lowest-depth victim.
+        let small = TranspositionTable::with_entries(16); // 4 buckets (mask = 3)
+        for k in 0u64..4 {
+            let h = (k << 8) | 1; // all map to bucket 1
+            small.store(
+                h,
+                0,
+                mv1,
+                10 * (k as i32 + 1),
+                Some(0),
+                (k as u8 + 1) * 2,
+                Bound::Lower,
+                false,
+            );
+        }
+        for k in 0u64..4 {
+            let h = (k << 8) | 1;
+            assert!(
+                small.probe(h, 0).is_some(),
+                "slot {k} should fit in 4-way bucket"
+            );
+        }
+        // Storing a 5th key into bucket 1 evicts k=0 (depth 2), keeping depths 4, 6, 8 intact.
+        let h5 = (4u64 << 8) | 1;
+        small.store(h5, 0, mv2, 99, Some(0), 5, Bound::Exact, true);
+        assert!(small.probe(1, 0).is_none());
+        assert!(small.probe(h5, 0).is_some());
+        assert!(small.probe((3u64 << 8) | 1, 0).is_some());
     }
 }
