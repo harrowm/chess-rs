@@ -1217,6 +1217,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         let mut scratch = self.acquire_scratch();
         self.history_hashes.push(hash);
         let mut move_index = 0usize;
+        let mut check_info = None;
 
         let early_ret = 'moves: {
             while let Some(picked) = picker.next(pos, &self.heuristics, &mut scratch) {
@@ -1226,15 +1227,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 let is_quiet = !mv.is_capture() && !mv.is_promotion();
                 let is_killer_or_counter = mv == killers[0] || mv == killers[1] || mv == counter;
                 let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
-                let quiet_hist = if is_quiet {
-                    picked.quiet_hist.unwrap_or_else(|| {
-                        let threats = picker.threats(pos);
-                        self.heuristics
-                            .combined_quiet_score(us, pawn_hash, mv, attacker, threats, cont)
-                    })
-                } else {
-                    0
-                };
+                let mut quiet_hist_opt = picked.quiet_hist;
 
                 let can_prune_candidate =
                     !is_root && !is_pv && !in_check && best_score > -MATE_BOUND;
@@ -1266,9 +1259,16 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                             && !is_killer_or_counter
                             && lmr_depth <= i32::from(HISTORY_PRUNE_MAX_DEPTH)
                             && quiet_count > 0
-                            && quiet_hist < HISTORY_PRUNE_MARGIN * lmr_depth.max(1)
                         {
-                            prune_if_not_check = true;
+                            let qh = *quiet_hist_opt.get_or_insert_with(|| {
+                                let threats = picker.threats(pos);
+                                self.heuristics.combined_quiet_score(
+                                    us, pawn_hash, mv, attacker, threats, cont,
+                                )
+                            });
+                            if qh < HISTORY_PRUNE_MARGIN * lmr_depth.max(1) {
+                                prune_if_not_check = true;
+                            }
                         }
                         // 7a. LMR-depth SEE quiet pruning (drops moves that immediately hang pieces).
                         if !prune_if_not_check
@@ -1290,6 +1290,31 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         prune_if_not_check = true;
                     }
                 }
+
+                if prune_if_not_check {
+                    let ci = check_info.get_or_insert_with(|| pos.check_info());
+                    if !pos.gives_check_with_info(mv, attacker, ci) {
+                        continue;
+                    }
+                }
+
+                // Lazily resolve quiet history for killers/countermoves before `make_move`
+                // only when LMR can actually consume it (skips move #0 TT cutoffs and shallow nodes).
+                let lmr_min_move = if is_pv { 3 } else { 2 };
+                let quiet_hist = if is_quiet
+                    && self.config.use_lmr
+                    && depth >= 3
+                    && i >= lmr_min_move
+                    && !in_check
+                {
+                    *quiet_hist_opt.get_or_insert_with(|| {
+                        let threats = picker.threats(pos);
+                        self.heuristics
+                            .combined_quiet_score(us, pawn_hash, mv, attacker, threats, cont)
+                    })
+                } else {
+                    0
+                };
 
                 let victim = if mv.is_en_passant() {
                     Some(Piece::Pawn)
@@ -1357,10 +1382,6 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 let b_king = pos.king_square(crate::board::types::Color::Black);
                 let undo = pos.make_move(mv);
                 let gives_check = pos.in_check();
-                if prune_if_not_check && !gives_check {
-                    pos.unmake_move(mv, undo);
-                    continue;
-                }
                 if self.eval.as_nnue().is_some() && ply + 1 < MAX_PLY {
                     let delta = NnueMoveDelta::from_parts(w_king, b_king, us, attacker, mv, victim);
                     self.record_nnue_after_move(pos, delta, ply);
@@ -1385,7 +1406,6 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 } else {
                     // 8. Late Move Reductions (LMR) for quiet moves and late non-PV captures.
                     let mut reduction = 0i32;
-                    let lmr_min_move = if is_pv { 3 } else { 2 };
                     if self.config.use_lmr
                         && depth >= 3
                         && i >= lmr_min_move

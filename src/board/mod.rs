@@ -16,7 +16,7 @@ use std::fmt;
 
 use crate::ChessError;
 use crate::board::attacks::{
-    between, bishop_attacks, bishop_empty_rays, king_attacks, knight_attacks, pawn_attacks,
+    between, bishop_attacks, bishop_empty_rays, king_attacks, knight_attacks, line, pawn_attacks,
     rook_attacks, rook_empty_rays,
 };
 use crate::board::bitboard::Bitboard;
@@ -51,6 +51,15 @@ pub struct NullUndo {
     hash: u64,
     checkers: Bitboard,
     pinned: Bitboard,
+}
+
+/// Precomputed direct-check squares and discovered-check blockers for a single position,
+/// enabling O(1) zero-`make_move` check detection across all candidate moves at a node.
+#[derive(Debug, Clone, Copy)]
+pub struct CheckInfo {
+    enemy_king: Square,
+    direct_checks: [Bitboard; 6],
+    dc_candidates: Bitboard,
 }
 
 /// Complete mutable chess position.
@@ -561,6 +570,126 @@ impl Position {
             .is_non_empty()
     }
 
+    /// Precomputes direct-check target squares and discovered-check blockers against the opponent
+    /// king for fast zero-`make_move` check detection via [`Position::gives_check_with_info`].
+    #[inline]
+    #[must_use]
+    pub fn check_info(&self) -> CheckInfo {
+        let us = self.side;
+        let them = us.flip();
+        let enemy_king = self.king_square(them);
+        let occ = self.occupied();
+        let them_bb = self.colors[them.index()];
+        let our_bb = self.colors[us.index()];
+
+        let b_checks = bishop_attacks(enemy_king, occ);
+        let r_checks = rook_attacks(enemy_king, occ);
+        let direct_checks = [
+            pawn_attacks(them, enemy_king),
+            knight_attacks(enemy_king),
+            b_checks,
+            r_checks,
+            b_checks | r_checks,
+            Bitboard::EMPTY,
+        ];
+
+        let queens = self.pieces[Piece::Queen.index()];
+        let our_diag = (self.pieces[Piece::Bishop.index()] | queens) & our_bb;
+        let our_ortho = (self.pieces[Piece::Rook.index()] | queens) & our_bb;
+
+        let mut snipers = Bitboard::EMPTY;
+        if (bishop_empty_rays(enemy_king) & our_diag).is_non_empty() {
+            snipers |= bishop_attacks(enemy_king, them_bb) & our_diag;
+        }
+        if (rook_empty_rays(enemy_king) & our_ortho).is_non_empty() {
+            snipers |= rook_attacks(enemy_king, them_bb) & our_ortho;
+        }
+
+        let mut dc_candidates = Bitboard::EMPTY;
+        for sniper in snipers {
+            let blockers = between(enemy_king, sniper) & our_bb;
+            if blockers.count() == 1 {
+                dc_candidates |= blockers;
+            }
+        }
+
+        CheckInfo {
+            enemy_king,
+            direct_checks,
+            dc_candidates,
+        }
+    }
+
+    /// Returns `true` iff legal move `mv` (by `moved_piece`) gives check to the opponent king,
+    /// without mutating board state (`make_move`/`unmake_move`).
+    #[inline]
+    #[must_use]
+    pub fn gives_check_with_info(&self, mv: Move, moved_piece: Piece, info: &CheckInfo) -> bool {
+        let from = mv.from();
+        let to = mv.to();
+
+        // Fast path for normal moves (neither promotion, en passant, nor castling).
+        if !mv.is_promotion() && !mv.is_en_passant() && !mv.is_castle() {
+            if info.direct_checks[moved_piece.index()].contains(to) {
+                return true;
+            }
+            return info.dc_candidates.contains(from) && !line(info.enemy_king, from).contains(to);
+        }
+
+        let us = self.side;
+        let occ = self.occupied();
+        let our_bb = self.colors[us.index()];
+        let queens = self.pieces[Piece::Queen.index()];
+        let our_diag = (self.pieces[Piece::Bishop.index()] | queens) & our_bb;
+        let our_ortho = (self.pieces[Piece::Rook.index()] | queens) & our_bb;
+
+        if let Some(promo) = mv.promotion() {
+            if info.dc_candidates.contains(from) && !line(info.enemy_king, from).contains(to) {
+                return true;
+            }
+            let occ_after = (occ ^ from.bitboard()) | to.bitboard();
+            let direct = match promo {
+                Piece::Knight => knight_attacks(info.enemy_king),
+                Piece::Bishop => bishop_attacks(info.enemy_king, occ_after),
+                Piece::Rook => rook_attacks(info.enemy_king, occ_after),
+                _ => {
+                    bishop_attacks(info.enemy_king, occ_after)
+                        | rook_attacks(info.enemy_king, occ_after)
+                }
+            };
+            return direct.contains(to);
+        }
+
+        if mv.is_en_passant() {
+            if info.direct_checks[Piece::Pawn.index()].contains(to) {
+                return true;
+            }
+            let cap_sq = Square::new(if us == Color::White {
+                to.index() as u8 - 8
+            } else {
+                to.index() as u8 + 8
+            });
+            let occ_after = (occ ^ from.bitboard() ^ cap_sq.bitboard()) | to.bitboard();
+            return ((bishop_attacks(info.enemy_king, occ_after) & our_diag)
+                | (rook_attacks(info.enemy_king, occ_after) & our_ortho))
+                .is_non_empty();
+        }
+
+        // Castling: king moves `from -> to`, rook moves `rook_from -> rook_to`.
+        let rook_to = Square::new(((from.index() + to.index()) / 2) as u8);
+        let rook_from = if to.file() == 6 {
+            Square::new(to.index() as u8 + 1)
+        } else {
+            Square::new(to.index() as u8 - 2)
+        };
+        let occ_after =
+            (occ ^ from.bitboard() ^ rook_from.bitboard()) | to.bitboard() | rook_to.bitboard();
+        let ortho_after = (our_ortho ^ rook_from.bitboard()) | rook_to.bitboard();
+        ((bishop_attacks(info.enemy_king, occ_after) & our_diag)
+            | (rook_attacks(info.enemy_king, occ_after) & ortho_after))
+            .is_non_empty()
+    }
+
     /// Updates `self.checkers` and `self.pinned` for `self.side`.
     fn update_checkers_and_pins(&mut self) {
         let us = self.side;
@@ -1065,5 +1194,47 @@ mod tests {
         w_pinned.assert_invariants();
         let w_pinned_no_ep = Position::from_fen("8/8/8/r2pP2K/8/8/8/4k3 w - - 0 1").unwrap();
         assert_eq!(w_pinned.hash(), w_pinned_no_ep.hash());
+    }
+
+    #[test]
+    fn gives_check_with_info_matches_make_move_exhaustively() {
+        let fens = [
+            // Kiwipete (castling, captures, discovered checks, pins)
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            // En passant direct + discovered checks (horizontal & diagonal)
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "4k3/8/8/1K1pP2r/8/8/8/8 w - d6 0 1",
+            "k7/8/8/2Pp4/8/4B3/8/4K3 w - d6 0 1",
+            "4k3/8/8/8/3pP3/8/8/4K2R b - e3 0 1",
+            // Promotions (direct slider check unblocking own pawn, knight promo, discovered)
+            "3qk3/4P3/8/8/8/8/8/4K3 w - - 0 1",
+            "6k1/4P3/8/8/8/8/8/4K2R w - - 0 1",
+            "8/4P3/8/8/8/8/4k3/7K w - - 0 1",
+            // Castling giving check (kingside & queenside, both colors)
+            "5k2/8/8/8/8/8/8/R3K2R w KQ - 0 1",
+            "3k4/8/8/8/8/8/8/R3K2R w KQ - 0 1",
+            "r3k2r/8/8/8/8/8/8/3K1B2 b kq - 0 1",
+            "r3k2r/8/8/8/8/8/8/5K2 b kq - 0 1",
+            // Discovered checks with aligned vs non-aligned movement
+            "4k3/8/8/8/4B3/8/4R3/4K3 w - - 0 1",
+            "4k3/4r3/8/8/4N3/8/4Q3/4K3 w - - 0 1",
+        ];
+        for fen in fens {
+            let mut pos = Position::from_fen(fen).unwrap();
+            let mut moves = MoveList::new();
+            pos.generate_legal(&mut moves);
+            let info = pos.check_info();
+            for mv in moves.iter() {
+                let piece = pos.piece_on(mv.from()).unwrap().1;
+                let fast = pos.gives_check_with_info(mv, piece, &info);
+                let undo = pos.make_move(mv);
+                let exact = pos.in_check();
+                pos.unmake_move(mv, undo);
+                assert_eq!(
+                    fast, exact,
+                    "gives_check mismatch for {mv} in FEN {fen}: fast={fast}, exact={exact}"
+                );
+            }
+        }
     }
 }
