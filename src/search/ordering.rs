@@ -93,6 +93,7 @@ pub struct MovePicker {
     counter: Move,
     cont: [ContKey; 3],
     threats: Option<Bitboard>,
+    pinned: Option<Bitboard>,
     idx: usize,
     bad_len: usize,
     bad_idx: usize,
@@ -117,6 +118,7 @@ impl MovePicker {
             counter,
             cont,
             threats: None,
+            pinned: None,
             idx: 0,
             bad_len: 0,
             bad_idx: 0,
@@ -154,7 +156,8 @@ impl MovePicker {
                     }
                 }
                 PickerStage::GenerateCaptures => {
-                    pos.generate_captures(&mut scratch.moves);
+                    let pinned = *self.pinned.get_or_insert_with(|| pos.pinned());
+                    pos.generate_captures_with_pinned(pinned, &mut scratch.moves);
                     let mut write = 0usize;
                     let total = scratch.moves.len();
                     for read in 0..total {
@@ -255,7 +258,8 @@ impl MovePicker {
                     }
                 }
                 PickerStage::GenerateQuiets => {
-                    pos.generate_quiets(&mut scratch.moves);
+                    let pinned = *self.pinned.get_or_insert_with(|| pos.pinned());
+                    pos.generate_quiets_with_pinned(pinned, &mut scratch.moves);
                     let us = pos.side_to_move();
                     let threats = self.threats(pos);
                     let mut write = 0usize;

@@ -20,21 +20,33 @@ impl Position {
     /// Generates all strictly legal moves into `list` (clears `list` first).
     pub fn generate_legal(&self, list: &mut MoveList) {
         list.clear();
-        self.generate_moves_inner::<GEN_ALL>(list);
+        self.generate_moves_inner::<GEN_ALL>(list, None);
     }
 
     /// Generates strictly legal tactical moves (captures, en passant, and queen promotions)
     /// into `list` for quiescence search and staged move picking (clears `list` first).
     pub fn generate_captures(&self, list: &mut MoveList) {
         list.clear();
-        self.generate_moves_inner::<GEN_CAPTURES>(list);
+        self.generate_moves_inner::<GEN_CAPTURES>(list, None);
+    }
+
+    /// Generates strictly legal tactical moves reusing a precomputed `pinned` bitboard.
+    pub fn generate_captures_with_pinned(&self, pinned: Bitboard, list: &mut MoveList) {
+        list.clear();
+        self.generate_moves_inner::<GEN_CAPTURES>(list, Some(pinned));
     }
 
     /// Generates the exact disjoint complement of `generate_captures` (quiet moves, castling,
     /// and non-queen underpromotions) into `list` (clears `list` first).
     pub fn generate_quiets(&self, list: &mut MoveList) {
         list.clear();
-        self.generate_moves_inner::<GEN_QUIETS>(list);
+        self.generate_moves_inner::<GEN_QUIETS>(list, None);
+    }
+
+    /// Generates strictly legal quiet moves reusing a precomputed `pinned` bitboard.
+    pub fn generate_quiets_with_pinned(&self, pinned: Bitboard, list: &mut MoveList) {
+        list.clear();
+        self.generate_moves_inner::<GEN_QUIETS>(list, Some(pinned));
     }
 
     /// Returns `true` iff `mv` is a strictly legal move in the current position, without
@@ -161,7 +173,7 @@ impl Position {
                         return false;
                     }
                 }
-                if self.pinned.contains(from) && !line(ksq, from).contains(to) {
+                if !line(ksq, from).contains(to) && self.is_pinned_piece(ksq, from) {
                     return false;
                 }
 
@@ -213,7 +225,11 @@ impl Position {
         }
     }
 
-    fn generate_moves_inner<const MODE: u8>(&self, list: &mut MoveList) {
+    fn generate_moves_inner<const MODE: u8>(
+        &self,
+        list: &mut MoveList,
+        pinned_opt: Option<Bitboard>,
+    ) {
         let us = self.side;
         let them = us.flip();
         let own = self.color_bb(us);
@@ -258,8 +274,10 @@ impl Position {
             self.generate_castling(occ, list);
         }
 
+        let pinned = pinned_opt.unwrap_or_else(|| self.pinned());
+
         // 5. Pawns.
-        self.generate_pawns::<MODE>(us, ksq, occ, enemy, check_mask, list);
+        self.generate_pawns::<MODE>(us, ksq, occ, enemy, check_mask, pinned, list);
 
         let target_mask = match MODE {
             GEN_CAPTURES => enemy & check_mask,
@@ -268,7 +286,7 @@ impl Position {
         };
 
         // 6. Knights (a pinned knight can never move).
-        let knights = self.piece_bb(us, Piece::Knight) & !self.pinned;
+        let knights = self.piece_bb(us, Piece::Knight) & !pinned;
         for from in knights {
             let targets = knight_attacks(from) & target_mask;
             for to in targets {
@@ -285,7 +303,7 @@ impl Position {
         let diag_sliders = self.piece_bb(us, Piece::Bishop) | self.piece_bb(us, Piece::Queen);
         for from in diag_sliders {
             let mut targets = bishop_attacks(from, occ) & target_mask;
-            if self.pinned.contains(from) {
+            if pinned.contains(from) {
                 targets &= line(ksq, from);
             }
             for to in targets {
@@ -302,7 +320,7 @@ impl Position {
         let ortho_sliders = self.piece_bb(us, Piece::Rook) | self.piece_bb(us, Piece::Queen);
         for from in ortho_sliders {
             let mut targets = rook_attacks(from, occ) & target_mask;
-            if self.pinned.contains(from) {
+            if pinned.contains(from) {
                 targets &= line(ksq, from);
             }
             for to in targets {
@@ -363,6 +381,7 @@ impl Position {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn generate_pawns<const MODE: u8>(
         &self,
         us: Color,
@@ -370,6 +389,7 @@ impl Position {
         occ: Bitboard,
         enemy: Bitboard,
         check_mask: Bitboard,
+        pinned: Bitboard,
         list: &mut MoveList,
     ) {
         let pawns = self.piece_bb(us, Piece::Pawn);
@@ -380,7 +400,7 @@ impl Position {
         };
 
         for from in pawns {
-            let pin_mask = if self.pinned.contains(from) {
+            let pin_mask = if pinned.contains(from) {
                 line(ksq, from)
             } else {
                 Bitboard::FULL

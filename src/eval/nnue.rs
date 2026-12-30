@@ -485,6 +485,21 @@ impl NnueMoveDelta {
     }
 }
 
+/// Computes a single-perspective `SideDelta` on demand (used by deferred lazy NNUE updates).
+#[inline]
+#[must_use]
+pub fn side_delta_from_parts(
+    perspective: Color,
+    own_king: Square,
+    us: Color,
+    moved_piece: Piece,
+    mv: Move,
+    cap_piece: Option<Piece>,
+) -> SideDelta {
+    let (bucket, mirror) = king_bucket_and_mirror(perspective, own_king);
+    build_side_delta(perspective, bucket, mirror, us, moved_piece, mv, cap_piece)
+}
+
 #[inline]
 fn build_side_delta(
     perspective: Color,
@@ -635,6 +650,59 @@ fn screlu_dot_i64(acc: &[i16; HIDDEN_SIZE], weights: &[i16]) -> i64 {
     sum
 }
 
+#[inline]
+fn sub1_add1_screlu_256(
+    dst: &mut [i16],
+    src: &[i16],
+    sub: &[i16],
+    add: &[i16],
+    weights: &[i16],
+) -> i32 {
+    let dst = &mut dst[..256];
+    let src = &src[..256];
+    let sub = &sub[..256];
+    let add = &add[..256];
+    let weights = &weights[..256];
+    let mut sum = 0i32;
+    for i in 0..256 {
+        let v = src[i].wrapping_sub(sub[i]).wrapping_add(add[i]);
+        dst[i] = v;
+        let c = v.clamp(0, QA as i16);
+        let cw = c.wrapping_mul(weights[i]);
+        sum += i32::from(c) * i32::from(cw);
+    }
+    sum
+}
+
+#[inline]
+fn sub2_add1_screlu_256(
+    dst: &mut [i16],
+    src: &[i16],
+    sub1: &[i16],
+    sub2: &[i16],
+    add: &[i16],
+    weights: &[i16],
+) -> i32 {
+    let dst = &mut dst[..256];
+    let src = &src[..256];
+    let sub1 = &sub1[..256];
+    let sub2 = &sub2[..256];
+    let add = &add[..256];
+    let weights = &weights[..256];
+    let mut sum = 0i32;
+    for i in 0..256 {
+        let v = src[i]
+            .wrapping_sub(sub1[i])
+            .wrapping_sub(sub2[i])
+            .wrapping_add(add[i]);
+        dst[i] = v;
+        let c = v.clamp(0, QA as i16);
+        let cw = c.wrapping_mul(weights[i]);
+        sum += i32::from(c) * i32::from(cw);
+    }
+    sum
+}
+
 impl Accumulator {
     /// Returns an all-zero accumulator (used to pre-allocate the per-ply search stack).
     #[must_use]
@@ -780,6 +848,105 @@ impl Accumulator {
             screlu_dot_i64(stm, &ow[..HIDDEN_SIZE]) + screlu_dot_i64(nstm, &ow[HIDDEN_SIZE..])
         };
 
+        let scaled = acc_sum / i64::from(QA) + i64::from(net.out_bias[b]) * i64::from(QA);
+        ((scaled * i64::from(EVAL_SCALE)) / (i64::from(QA) * i64::from(QB))) as i32
+    }
+
+    /// Evaluates one perspective dot product against `out_weights[bucket]` slice (`stm` or `nstm`).
+    #[inline]
+    #[must_use]
+    pub fn dot_side(
+        acc: &[i16; HIDDEN_SIZE],
+        is_stm: bool,
+        bucket: usize,
+        net: &NnueNetwork,
+    ) -> i64 {
+        let b = bucket.min(OUTPUT_BUCKETS - 1);
+        let ow = &net.out_weights[b];
+        let w = if is_stm {
+            &ow[..HIDDEN_SIZE]
+        } else {
+            &ow[HIDDEN_SIZE..]
+        };
+        if net.fast_screlu {
+            screlu_dot_fast(acc, w)
+        } else {
+            screlu_dot_i64(acc, w)
+        }
+    }
+
+    /// Fuses a single-ply `SideDelta` materialization (`dst = src + delta`) with its SCReLU dot
+    /// product in one pass so `dst` values stay hot in SIMD registers without a second read pass.
+    #[inline]
+    #[must_use]
+    pub fn apply_side_delta_and_dot(
+        dst: &mut [i16; HIDDEN_SIZE],
+        src: &[i16; HIDDEN_SIZE],
+        delta: SideDelta,
+        is_stm: bool,
+        bucket: usize,
+        net: &NnueNetwork,
+    ) -> i64 {
+        if !net.fast_screlu {
+            Self::apply_side_delta(dst, src, delta, net);
+            return Self::dot_side(dst, is_stm, bucket, net);
+        }
+        let b = bucket.min(OUTPUT_BUCKETS - 1);
+        let ow = &net.out_weights[b];
+        let w = if is_stm {
+            &ow[..HIDDEN_SIZE]
+        } else {
+            &ow[HIDDEN_SIZE..]
+        };
+        match delta {
+            SideDelta::Sub1Add1 { sub, add } => {
+                let s = &net.ft_weights[usize::from(sub)];
+                let a = &net.ft_weights[usize::from(add)];
+                let mut sum = 0i64;
+                let mut off = 0;
+                while off < HIDDEN_SIZE {
+                    sum += i64::from(sub1_add1_screlu_256(
+                        &mut dst[off..off + 256],
+                        &src[off..off + 256],
+                        &s[off..off + 256],
+                        &a[off..off + 256],
+                        &w[off..off + 256],
+                    ));
+                    off += 256;
+                }
+                sum
+            }
+            SideDelta::Sub2Add1 { sub1, sub2, add } => {
+                let s1 = &net.ft_weights[usize::from(sub1)];
+                let s2 = &net.ft_weights[usize::from(sub2)];
+                let a = &net.ft_weights[usize::from(add)];
+                let mut sum = 0i64;
+                let mut off = 0;
+                while off < HIDDEN_SIZE {
+                    sum += i64::from(sub2_add1_screlu_256(
+                        &mut dst[off..off + 256],
+                        &src[off..off + 256],
+                        &s1[off..off + 256],
+                        &s2[off..off + 256],
+                        &a[off..off + 256],
+                        &w[off..off + 256],
+                    ));
+                    off += 256;
+                }
+                sum
+            }
+            _ => {
+                Self::apply_side_delta(dst, src, delta, net);
+                screlu_dot_fast(dst, w)
+            }
+        }
+    }
+
+    /// Converts summed `(white_dot + black_dot)` into centipawns for `bucket`.
+    #[inline]
+    #[must_use]
+    pub fn finalize_dots(acc_sum: i64, bucket: usize, net: &NnueNetwork) -> i32 {
+        let b = bucket.min(OUTPUT_BUCKETS - 1);
         let scaled = acc_sum / i64::from(QA) + i64::from(net.out_bias[b]) * i64::from(QA);
         ((scaled * i64::from(EVAL_SCALE)) / (i64::from(QA) * i64::from(QB))) as i32
     }
@@ -1163,6 +1330,64 @@ mod tests {
             finny.refresh_side(&mut b, &pos, Color::Black, &net);
             assert_eq!(w, expected.white, "white Finny mismatch on {fen}");
             assert_eq!(b, expected.black, "black Finny mismatch on {fen}");
+        }
+    }
+
+    #[test]
+    fn fused_delta_and_dot_matches_separate_delta_and_evaluate() {
+        let fast_net = NnueNetwork::default();
+        let mut slow_out = fast_net.out_weights;
+        slow_out[0][0] = 200; // forces `fast_screlu = false` fallback path
+        let slow_net = NnueNetwork::from_parts(
+            fast_net.ft_weights.clone(),
+            fast_net.ft_bias,
+            slow_out,
+            fast_net.out_bias,
+        );
+
+        let pos = Position::from_fen(
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        )
+        .unwrap();
+        let moves = ["e2a6", "e1g1", "d5e6", "g2h3", "c3b1"];
+        for uci in moves {
+            let mv = pos.parse_uci_move(uci).unwrap();
+            let us = pos.side_to_move();
+            let (_, attacker) = pos.piece_on(mv.from()).unwrap();
+            let victim = if mv.is_capture() && !mv.is_en_passant() {
+                pos.piece_on(mv.to()).map(|(_, p)| p)
+            } else {
+                None
+            };
+            let w_king = pos.king_square(Color::White);
+            let b_king = pos.king_square(Color::Black);
+            let mut next = pos.clone();
+            let _ = next.make_move(mv);
+            let bucket = output_bucket(next.occupied().count());
+
+            for net in [&fast_net, &slow_net] {
+                let src = Accumulator::refresh(&pos, net);
+                let mut dst_w = [0i16; HIDDEN_SIZE];
+                let mut dst_b = [0i16; HIDDEN_SIZE];
+                let dw = side_delta_from_parts(Color::White, w_king, us, attacker, mv, victim);
+                let db = side_delta_from_parts(Color::Black, b_king, us, attacker, mv, victim);
+                let w_dot = Accumulator::apply_side_delta_and_dot(
+                    &mut dst_w, &src.white, dw, false, bucket, net,
+                );
+                let b_dot = Accumulator::apply_side_delta_and_dot(
+                    &mut dst_b, &src.black, db, true, bucket, net,
+                );
+                let fused_cp = Accumulator::finalize_dots(w_dot + b_dot, bucket, net);
+
+                let mut ref_w = [0i16; HIDDEN_SIZE];
+                let mut ref_b = [0i16; HIDDEN_SIZE];
+                Accumulator::apply_side_delta(&mut ref_w, &src.white, dw, net);
+                Accumulator::apply_side_delta(&mut ref_b, &src.black, db, net);
+                let sep_cp = Accumulator::evaluate_sides(&ref_w, &ref_b, Color::Black, bucket, net);
+                assert_eq!(dst_w, ref_w);
+                assert_eq!(dst_b, ref_b);
+                assert_eq!(fused_cp, sep_cp, "fused mismatch on {uci}");
+            }
         }
     }
 }
