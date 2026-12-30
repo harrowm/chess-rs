@@ -1,0 +1,157 @@
+name: Profile x86-64 AVX2 Hotspots & Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      new_ref:
+        description: "Candidate branch/commit to profile"
+        required: true
+        default: "perf/stage14-nps"
+      base_ref:
+        description: "Baseline branch/commit to compare against"
+        required: true
+        default: "main"
+      bench_depth:
+        description: "Bench depth for 5x interleaved median NPS"
+        required: false
+        default: "15"
+      callgrind_depth:
+        description: "Bench depth for Valgrind Callgrind cache/branch/hotspot profile"
+        required: false
+        default: "10"
+
+jobs:
+  profile-x86:
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C target-feature=+avx2"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain & profiling tools
+        run: |
+          rustup show
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq valgrind binutils
+
+      - name: Machine & CPU info
+        run: |
+          lscpu | grep -E "Model name|CPU\(s\)|Flags|cache" || true
+
+      - name: Build Base and New release binaries (with symbols for profiling)
+        run: |
+          set -euo pipefail
+          git fetch origin "+refs/heads/*:refs/remotes/origin/*"
+          resolve_ref() {
+            git rev-parse --verify "origin/$1" 2>/dev/null || git rev-parse --verify "$1"
+          }
+          BASE_COMMIT="$(resolve_ref "${{ inputs.base_ref }}")"
+          NEW_COMMIT="$(resolve_ref "${{ inputs.new_ref }}")"
+          echo "BASE_COMMIT=$BASE_COMMIT" >> "$GITHUB_ENV"
+          echo "NEW_COMMIT=$NEW_COMMIT" >> "$GITHUB_ENV"
+          echo "Comparing New (${{ inputs.new_ref }} @ ${NEW_COMMIT:0:7}) vs Base (${{ inputs.base_ref }} @ ${BASE_COMMIT:0:7})"
+
+          mkdir -p /tmp/prof_bin
+          git worktree add --detach /tmp/wt_base "$BASE_COMMIT"
+          git worktree add --detach /tmp/wt_new "$NEW_COMMIT"
+
+          # Keep exact CircleCI release flags (stripped) for wall-clock timing
+          export CARGO_TARGET_DIR="$PWD/target"
+          (cd /tmp/wt_base && cargo build --release)
+          cp "$CARGO_TARGET_DIR/release/chess-rs" /tmp/prof_bin/base
+          (cd /tmp/wt_new && cargo build --release)
+          cp "$CARGO_TARGET_DIR/release/chess-rs" /tmp/prof_bin/new
+
+          # Also build with debuginfo (symbols kept, strip=false) for nm & callgrind
+          export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
+          export CARGO_PROFILE_RELEASE_STRIP=false
+          (cd /tmp/wt_base && cargo build --release)
+          cp "$CARGO_TARGET_DIR/release/chess-rs" /tmp/prof_bin/base-sym
+          (cd /tmp/wt_new && cargo build --release)
+          cp "$CARGO_TARGET_DIR/release/chess-rs" /tmp/prof_bin/new-sym
+
+      - name: Interleaved 5x bench (wall-clock median NPS + bit-exactness)
+        run: |
+          python3 - <<'PY'
+          import re, statistics, subprocess
+
+          depth = "${{ inputs.bench_depth }}"
+          rx = re.compile(r"(\d+) nodes in ([0-9.]+)s \((\d+) nps\)")
+
+          def run_once(path):
+              out = subprocess.check_output([path, "bench", depth], text=True)
+              m = rx.search(out)
+              assert m, f"Unexpected bench output: {out}"
+              return int(m.group(1)), float(m.group(2)), int(m.group(3))
+
+          # Warmup
+          run_once("/tmp/prof_bin/base")
+          run_once("/tmp/prof_bin/new")
+
+          base_runs, new_runs = [], []
+          for i in range(5):
+              if i % 2 == 0:
+                  b = run_once("/tmp/prof_bin/base")
+                  n = run_once("/tmp/prof_bin/new")
+              else:
+                  n = run_once("/tmp/prof_bin/new")
+                  b = run_once("/tmp/prof_bin/base")
+              base_runs.append(b)
+              new_runs.append(n)
+              print(f"Run {i+1}: Base={b[2]:,} nps ({b[1]:.3f}s, {b[0]} nodes) | New={n[2]:,} nps ({n[1]:.3f}s, {n[0]} nodes) | ratio={(n[2]/b[2]-1)*100:+.2f}%")
+
+          b_med = statistics.median(r[2] for r in base_runs)
+          n_med = statistics.median(r[2] for r in new_runs)
+          b_nodes = base_runs[0][0]
+          n_nodes = new_runs[0][0]
+          print("\n=== MEDIAN WALL-CLOCK SUMMARY ===")
+          print(f"Bench depth {depth}: Base={b_med:,.0f} nps ({b_nodes} nodes) | New={n_med:,.0f} nps ({n_nodes} nodes) | Delta={(n_med/b_med-1)*100:+.2f}% | Bit-exact={b_nodes == n_nodes}")
+          PY
+
+      - name: Function code size comparison (L1i footprint)
+        run: |
+          echo "=== TOP 25 HOT/LARGE SYMBOLS: BASE ==="
+          nm -C -S --size-sort /tmp/prof_bin/base-sym | grep "chess_rs::" | tail -n 25
+          echo ""
+          echo "=== TOP 25 HOT/LARGE SYMBOLS: NEW ==="
+          nm -C -S --size-sort /tmp/prof_bin/new-sym | grep "chess_rs::" | tail -n 25
+
+      - name: Valgrind Callgrind (Exact x86-64 Ir, I1mr, D1mr, Bcm & Hotspots)
+        run: |
+          set -euo pipefail
+          CG_DEPTH="${{ inputs.callgrind_depth }}"
+          echo "Running Callgrind (cache-sim + branch-sim) on bench $CG_DEPTH..."
+          valgrind --tool=callgrind --cache-sim=yes --branch-sim=yes --dump-instr=no \
+            --callgrind-out-file=/tmp/cg_base.out /tmp/prof_bin/base-sym bench "$CG_DEPTH" 2>/tmp/cg_base.err
+          valgrind --tool=callgrind --cache-sim=yes --branch-sim=yes --dump-instr=no \
+            --callgrind-out-file=/tmp/cg_new.out /tmp/prof_bin/new-sym bench "$CG_DEPTH" 2>/tmp/cg_new.err
+
+          echo "=== CALLGRIND SUMMARY: BASE ==="
+          grep -E "==.*(I   refs|I1  misses|LLi misses|D   refs|D1  misses|LLd misses|Branches|Mispredicts|Collected)" /tmp/cg_base.err || cat /tmp/cg_base.err
+          echo ""
+          echo "=== CALLGRIND SUMMARY: NEW ==="
+          grep -E "==.*(I   refs|I1  misses|LLi misses|D   refs|D1  misses|LLd misses|Branches|Mispredicts|Collected)" /tmp/cg_new.err || cat /tmp/cg_new.err
+
+          echo ""
+          echo "=== TOP 30 HOTSPOT FUNCTIONS (Ir): BASE ==="
+          callgrind_annotate --threshold=99 --auto=no /tmp/cg_base.out | head -n 55
+          echo ""
+          echo "=== TOP 30 HOTSPOT FUNCTIONS (Ir): NEW ==="
+          callgrind_annotate --threshold=99 --auto=no /tmp/cg_new.out | head -n 55
+
+          echo ""
+          echo "=== TOP 20 L1i MISS FUNCTIONS (I1mr): BASE ==="
+          callgrind_annotate --sort=I1mr --show=I1mr,Ir --threshold=95 --auto=no /tmp/cg_base.out | head -n 40
+          echo ""
+          echo "=== TOP 20 L1i MISS FUNCTIONS (I1mr): NEW ==="
+          callgrind_annotate --sort=I1mr --show=I1mr,Ir --threshold=95 --auto=no /tmp/cg_new.out | head -n 40
+
+          echo ""
+          echo "=== TOP 20 BRANCH MISPREDICT FUNCTIONS (Bcm): BASE ==="
+          callgrind_annotate --sort=Bcm --show=Bcm,Bc,Ir --threshold=95 --auto=no /tmp/cg_base.out | head -n 40
+          echo ""
+          echo "=== TOP 20 BRANCH MISPREDICT FUNCTIONS (Bcm): NEW ==="
+          callgrind_annotate --sort=Bcm --show=Bcm,Bc,Ir --threshold=95 --auto=no /tmp/cg_new.out | head -n 40
