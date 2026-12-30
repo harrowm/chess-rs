@@ -316,6 +316,7 @@ pub struct Searcher<'a, E: Evaluator> {
     heuristics: HistoryTables,
     heuristics_dirty: bool,
     static_evals: [i32; MAX_PLY],
+    reductions: [i32; MAX_PLY],
     cont_keys: [ContKey; MAX_PLY],
     excluded_moves: [Move; MAX_PLY],
     se_counts: [u8; MAX_PLY],
@@ -405,6 +406,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             heuristics,
             heuristics_dirty,
             static_evals: [0; MAX_PLY],
+            reductions: [0; MAX_PLY],
             cont_keys: [ContKey::NONE; MAX_PLY],
             excluded_moves: [Move::NONE; MAX_PLY],
             se_counts: [0; MAX_PLY],
@@ -1011,6 +1013,26 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 .clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
         };
         self.static_evals[ply] = corrected_eval;
+        self.reductions[ply] = 0;
+
+        // Hindsight LMR adjustment: if the parent move was reduced, revise depth based on
+        // whether that move actually improved or worsened the moving side's static eval.
+        if !is_pv
+            && !in_check
+            && excluded.is_none()
+            && ply >= 1
+            && self.static_evals[ply - 1] != -INFINITY
+        {
+            let prev_red = self.reductions[ply - 1];
+            if prev_red > 0 {
+                let eval_sum = corrected_eval + self.static_evals[ply - 1];
+                if prev_red >= 3 && eval_sum < -15 && depth < (MAX_PLY - 3) as u8 {
+                    depth += 1;
+                } else if depth >= 2 && eval_sum > 175 {
+                    depth -= 1;
+                }
+            }
+        }
         let improving = if in_check {
             false
         } else if ply >= 2 && self.static_evals[ply - 2] != -INFINITY {
@@ -1429,6 +1451,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     }
 
                     let reduced_depth = new_depth - reduction as u8;
+                    self.reductions[ply] = reduction;
                     let mut s = -self.pvs(
                         pos,
                         reduced_depth,
@@ -1439,6 +1462,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         true,
                         true,
                     );
+                    self.reductions[ply] = 0;
                     if s > alpha && reduction > 0 && !self.aborted {
                         s = -self.pvs(
                             pos,
