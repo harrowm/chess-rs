@@ -12,7 +12,7 @@
 use crate::board::Position;
 use crate::board::bitboard::Bitboard;
 use crate::board::moves::{MAX_MOVES, Move, MoveList};
-use crate::board::types::{Piece, Square};
+use crate::board::types::{Color, Piece, Square};
 use crate::search::history::{ContKey, HistoryTables};
 use crate::search::see::{SEE_VALUE, see_ge};
 
@@ -99,6 +99,17 @@ pub struct MovePicker {
     bad_idx: usize,
 }
 
+/// Computes the bitboard of squares attacked by `attacker_color`'s pawns (2 shifts, zero magic lookups).
+#[inline]
+#[must_use]
+fn pawn_threat_map(pos: &Position, attacker_color: Color) -> Bitboard {
+    let pawns = pos.piece_bb(attacker_color, Piece::Pawn);
+    match attacker_color {
+        Color::White => pawns.north_east() | pawns.north_west(),
+        Color::Black => pawns.south_east() | pawns.south_west(),
+    }
+}
+
 impl MovePicker {
     /// Creates a staged move picker for the current node without generating any moves yet.
     #[inline]
@@ -125,12 +136,12 @@ impl MovePicker {
         }
     }
 
-    /// Lazily computes and caches enemy-attacked squares for this node.
+    /// Lazily computes and caches enemy pawn-attacked squares for this node.
     #[inline]
     pub fn threats(&mut self, pos: &Position) -> Bitboard {
         *self
             .threats
-            .get_or_insert_with(|| pos.attacked_by(pos.side_to_move().flip()))
+            .get_or_insert_with(|| pawn_threat_map(pos, pos.side_to_move().flip()))
     }
 
     /// Returns the next highest-priority legal move (never yielding `excluded` or duplicates).
@@ -341,7 +352,7 @@ pub fn score_main_moves(
     history: &HistoryTables,
 ) {
     let us = pos.side_to_move();
-    let threats = pos.attacked_by(us.flip());
+    let threats = pawn_threat_map(pos, us.flip());
     let killers = history.killers(ply);
     let counter = history.countermove(prev_move);
 
