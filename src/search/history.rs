@@ -489,15 +489,34 @@ fn apply_gravity(entry: &mut i16, bonus: i32) {
     *entry = next.clamp(-MAX_HISTORY, MAX_HISTORY) as i16;
 }
 
-/// Linear depth-based history bonus (`(300 * depth - 250).clamp(50, 2400)`).
+/// Quadratic depth-based history bonus (`(16 * d^2 + 64 * d - 48).clamp(32, 2400)`).
+///
+/// Mirrors modern Stockfish/Viridithas history scaling: avoids overweighting shallow cutoffs
+/// (d=2..5) while giving decisive credit to deep beta cutoffs (d=8..12+).
 #[inline]
 #[must_use]
 pub const fn history_bonus(depth: u8) -> i32 {
-    let raw = (depth as i32) * 300 - 250;
-    if raw < 50 {
-        50
+    let d = depth as i32;
+    let raw = 16 * d * d + 64 * d - 48;
+    if raw < 32 {
+        32
     } else if raw > 2400 {
         2400
+    } else {
+        raw
+    }
+}
+
+/// Slightly gentler quadratic malus for failed moves before a beta cutoff.
+#[inline]
+#[must_use]
+pub const fn history_malus(depth: u8) -> i32 {
+    let d = depth as i32;
+    let raw = 12 * d * d + 48 * d - 32;
+    if raw < 24 {
+        24
+    } else if raw > 1800 {
+        1800
     } else {
         raw
     }
