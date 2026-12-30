@@ -41,23 +41,35 @@ pub const PROBCUT_MARGIN: i32 = 200;
 pub const HISTORY_PRUNE_MAX_DEPTH: u8 = 3;
 pub const HISTORY_PRUNE_MARGIN: i32 = -2048;
 
-/// Precomputed LMR base reduction table indexed by `[depth.min(63)][move_index.min(63)]`.
-static LMR_TABLE: LazyLock<[[u8; 64]; 64]> = LazyLock::new(|| {
-    let mut table = [[0u8; 64]; 64];
+/// Fixed-point scale factor (`1024` = 1.0 ply) for fractional LMR calculations.
+pub const LMR_SCALE: i32 = 1024;
+
+/// Precomputed fractional LMR base reduction table (`1/1024` plies) indexed by
+/// `[depth.min(63)][move_index.min(63)]`.
+static LMR_TABLE: LazyLock<[[i16; 64]; 64]> = LazyLock::new(|| {
+    let mut table = [[0i16; 64]; 64];
     for (d, row) in table.iter_mut().enumerate().skip(1) {
         for (m, cell) in row.iter_mut().enumerate().skip(1) {
             let r = 0.50 + (d as f64).ln() * (m as f64).ln() / 2.50;
-            *cell = r.clamp(0.0, 12.0) as u8;
+            *cell = (r.clamp(0.0, 12.0) * f64::from(LMR_SCALE)) as i16;
         }
     }
     table
 });
 
-/// Returns the base LMR reduction for a move at `depth` and 1-based `move_number`.
+/// Returns the fractional base LMR reduction in `1/1024`-ply units for `depth` and 1-based
+/// `move_number`.
+#[inline]
+#[must_use]
+pub fn lmr_reduction_scaled(depth: u8, move_number: usize) -> i32 {
+    i32::from(LMR_TABLE[usize::from(depth).min(63)][move_number.min(63)])
+}
+
+/// Returns the integer base LMR reduction (whole plies) for `depth` and 1-based `move_number`.
 #[inline]
 #[must_use]
 pub fn lmr_reduction(depth: u8, move_number: usize) -> i32 {
-    i32::from(LMR_TABLE[usize::from(depth).min(63)][move_number.min(63)])
+    lmr_reduction_scaled(depth, move_number) / LMR_SCALE
 }
 
 /// Returns the quiet-move count threshold for Late Move Pruning at `depth`.
