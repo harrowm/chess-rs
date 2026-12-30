@@ -346,6 +346,7 @@ pub struct Searcher<'a, E: Evaluator> {
     excluded_moves: [Move; MAX_PLY],
     se_counts: [u8; MAX_PLY],
     min_nmp_ply: usize,
+    optimism: [i32; 2],
     nnue_stack: Vec<Accumulator>,
     nnue_moves: [PendingNnueMove; MAX_PLY],
     nnue_white_state: [u8; MAX_PLY],
@@ -435,6 +436,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             excluded_moves: [Move::NONE; MAX_PLY],
             se_counts: [0; MAX_PLY],
             min_nmp_ply: 0,
+            optimism: [0; 2],
             nnue_stack,
             nnue_moves: [PendingNnueMove::NULL; MAX_PLY],
             nnue_white_state: [0; MAX_PLY],
@@ -512,6 +514,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         self.nodes = 0;
         self.aborted = false;
         self.min_nmp_ply = 0;
+        self.optimism = [0; 2];
         self.start_time = Instant::now();
         self.limits = limits;
         self.root_nodes.fill(0);
@@ -559,9 +562,11 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             .max_depth
             .unwrap_or((MAX_PLY - 1) as u8)
             .min((MAX_PLY - 1) as u8);
+        let root_us = pos.side_to_move();
         let mut best_move = root_moves.as_slice()[0];
         let mut best_score = 0i32;
         let mut prev_score = 0i32;
+        let mut avg_score = 0i32;
         let mut stability = 0u8;
         let mut completed_depth = 0u8;
         let mut best_pv = vec![best_move];
@@ -605,6 +610,15 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             let score_drop = if depth > 1 { prev_score - score } else { 0 };
             prev_score = score;
             best_score = score;
+            let clamped = score.clamp(-1500, 1500);
+            avg_score = if depth == first_depth {
+                clamped
+            } else {
+                (avg_score + clamped) / 2
+            };
+            let opt = (88 * avg_score) / (avg_score.abs() + 180);
+            self.optimism[root_us.index()] = opt;
+            self.optimism[root_us.flip().index()] = -opt;
             completed_depth = depth;
 
             let info = IterationInfo {
@@ -1158,7 +1172,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         let corrected_eval = if in_check {
             -INFINITY
         } else {
-            (raw_eval + self.heuristics.eval_correction(us, corr_keys))
+            let opt = (self.optimism[us.index()] * (pos.occupied().count() as i32 + 8)) / 40;
+            (raw_eval + self.heuristics.eval_correction(us, corr_keys) + opt)
                 .clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
         };
         self.static_evals[ply] = corrected_eval;
@@ -1781,11 +1796,10 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     ContKey::NONE
                 },
             };
-            let sp = (raw_sp
-                + self
-                    .heuristics
-                    .eval_correction(pos.side_to_move(), q_corr_keys))
-            .clamp(-MATE_BOUND + 1, MATE_BOUND - 1);
+            let q_us = pos.side_to_move();
+            let q_opt = (self.optimism[q_us.index()] * (pos.occupied().count() as i32 + 8)) / 40;
+            let sp = (raw_sp + self.heuristics.eval_correction(q_us, q_corr_keys) + q_opt)
+                .clamp(-MATE_BOUND + 1, MATE_BOUND - 1);
             if sp >= beta {
                 return sp;
             }
