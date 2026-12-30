@@ -14,10 +14,12 @@ use std::time::{Duration, Instant};
 
 use crate::board::Position;
 use crate::board::moves::{MAX_MOVES, Move, MoveList};
-use crate::board::types::Piece;
+use crate::board::types::{Color, Piece, Square};
 use crate::engine::tablebase::{EndgameTablebase, Wdl};
 use crate::eval::Evaluator;
-use crate::eval::nnue::{Accumulator, FinnyTable, NnueMoveDelta};
+use crate::eval::nnue::{
+    Accumulator, FinnyTable, SideDelta, king_bucket_and_mirror, side_delta_from_parts,
+};
 use crate::search::history::{ContKey, CorrKeys, HistoryTables, history_bonus};
 use crate::search::ordering::{MovePicker, PlyScratch, pick_next, score_qsearch_moves};
 use crate::search::params::{
@@ -295,6 +297,28 @@ impl PvTable {
     }
 }
 
+/// Compact un-encoded move record for deferred NNUE feature-delta extraction.
+#[derive(Clone, Copy)]
+struct PendingNnueMove {
+    w_king: Square,
+    b_king: Square,
+    us: Color,
+    attacker: Piece,
+    victim: Option<Piece>,
+    mv: Move,
+}
+
+impl PendingNnueMove {
+    const NULL: Self = Self {
+        w_king: Square::A1,
+        b_king: Square::A1,
+        us: Color::White,
+        attacker: Piece::Pawn,
+        victim: None,
+        mv: Move::NONE,
+    };
+}
+
 /// Stateful PVS + TT + SEE + selectivity searcher.
 pub struct Searcher<'a, E: Evaluator> {
     eval: &'a E,
@@ -321,7 +345,7 @@ pub struct Searcher<'a, E: Evaluator> {
     se_counts: [u8; MAX_PLY],
     min_nmp_ply: usize,
     nnue_stack: Vec<Accumulator>,
-    nnue_deltas: [NnueMoveDelta; MAX_PLY],
+    nnue_moves: [PendingNnueMove; MAX_PLY],
     nnue_white_state: [u8; MAX_PLY],
     nnue_black_state: [u8; MAX_PLY],
     nnue_white_slot: [u8; MAX_PLY],
@@ -410,7 +434,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             se_counts: [0; MAX_PLY],
             min_nmp_ply: 0,
             nnue_stack,
-            nnue_deltas: [NnueMoveDelta::NULL; MAX_PLY],
+            nnue_moves: [PendingNnueMove::NULL; MAX_PLY],
             nnue_white_state: [0; MAX_PLY],
             nnue_black_state: [0; MAX_PLY],
             nnue_white_slot: std::array::from_fn(|i| i as u8),
@@ -740,9 +764,17 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
     #[inline]
     fn eval_pos(&mut self, pos: &Position, ply: usize) -> i32 {
         if let Some(net) = self.eval.as_nnue() {
+            let bucket = crate::eval::nnue::output_bucket(pos.occupied().count());
+            let side = pos.side_to_move();
+            let w_is_stm = side == Color::White;
+
             // Per-perspective lazy accumulator materialization with deferred Finny Table
-            // king-bucket refreshes (state: 0 = needs delta, 1 = valid, 2 = needs refresh).
-            if self.nnue_white_state[ply] != 1 {
+            // king-bucket refreshes and fused final-step delta + SCReLU dot product
+            // (state: 0 = needs delta, 1 = valid, 2 = needs refresh).
+            let white_dot = if self.nnue_white_state[ply] == 1 {
+                let w_slot = usize::from(self.nnue_white_slot[ply]);
+                Accumulator::dot_side(&self.nnue_stack[w_slot].white, w_is_stm, bucket, net)
+            } else {
                 let mut k = ply;
                 while self.nnue_white_state[k] == 0 {
                     k -= 1;
@@ -753,26 +785,70 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     finny.refresh_side(
                         &mut self.nnue_stack[dst_slot].white,
                         pos,
-                        crate::board::types::Color::White,
+                        Color::White,
                         net,
                     );
                     self.nnue_white_state[ply] = 1;
+                    Accumulator::dot_side(&self.nnue_stack[dst_slot].white, w_is_stm, bucket, net)
                 } else {
-                    for p in k..ply {
+                    for p in k..ply - 1 {
                         let src_slot = usize::from(self.nnue_white_slot[p]);
                         let dst_slot = usize::from(self.nnue_white_slot[p + 1]);
+                        let pm = self.nnue_moves[p + 1];
+                        let delta = if pm.mv.is_none() {
+                            SideDelta::Null
+                        } else {
+                            side_delta_from_parts(
+                                Color::White,
+                                pm.w_king,
+                                pm.us,
+                                pm.attacker,
+                                pm.mv,
+                                pm.victim,
+                            )
+                        };
                         let (left, right) = self.nnue_stack.split_at_mut(dst_slot);
                         Accumulator::apply_side_delta(
                             &mut right[0].white,
                             &left[src_slot].white,
-                            self.nnue_deltas[p + 1].white,
+                            delta,
                             net,
                         );
                         self.nnue_white_state[p + 1] = 1;
                     }
+                    let src_slot = usize::from(self.nnue_white_slot[ply - 1]);
+                    let dst_slot = usize::from(self.nnue_white_slot[ply]);
+                    let pm = self.nnue_moves[ply];
+                    let delta = if pm.mv.is_none() {
+                        SideDelta::Null
+                    } else {
+                        side_delta_from_parts(
+                            Color::White,
+                            pm.w_king,
+                            pm.us,
+                            pm.attacker,
+                            pm.mv,
+                            pm.victim,
+                        )
+                    };
+                    let (left, right) = self.nnue_stack.split_at_mut(dst_slot);
+                    let dot = Accumulator::apply_side_delta_and_dot(
+                        &mut right[0].white,
+                        &left[src_slot].white,
+                        delta,
+                        w_is_stm,
+                        bucket,
+                        net,
+                    );
+                    self.nnue_white_state[ply] = 1;
+                    dot
                 }
-            }
-            if self.nnue_black_state[ply] != 1 {
+            };
+
+            let black_dot = if self.nnue_black_state[ply] == 1 {
+                let b_slot = usize::from(self.nnue_black_slot[ply]);
+                Accumulator::dot_side(&self.nnue_stack[b_slot].black, !w_is_stm, bucket, net)
+            } else {
                 let mut k = ply;
                 while self.nnue_black_state[k] == 0 {
                     k -= 1;
@@ -783,36 +859,68 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     finny.refresh_side(
                         &mut self.nnue_stack[dst_slot].black,
                         pos,
-                        crate::board::types::Color::Black,
+                        Color::Black,
                         net,
                     );
                     self.nnue_black_state[ply] = 1;
+                    Accumulator::dot_side(&self.nnue_stack[dst_slot].black, !w_is_stm, bucket, net)
                 } else {
-                    for p in k..ply {
+                    for p in k..ply - 1 {
                         let src_slot = usize::from(self.nnue_black_slot[p]);
                         let dst_slot = usize::from(self.nnue_black_slot[p + 1]);
+                        let pm = self.nnue_moves[p + 1];
+                        let delta = if pm.mv.is_none() {
+                            SideDelta::Null
+                        } else {
+                            side_delta_from_parts(
+                                Color::Black,
+                                pm.b_king,
+                                pm.us,
+                                pm.attacker,
+                                pm.mv,
+                                pm.victim,
+                            )
+                        };
                         let (left, right) = self.nnue_stack.split_at_mut(dst_slot);
                         Accumulator::apply_side_delta(
                             &mut right[0].black,
                             &left[src_slot].black,
-                            self.nnue_deltas[p + 1].black,
+                            delta,
                             net,
                         );
                         self.nnue_black_state[p + 1] = 1;
                     }
+                    let src_slot = usize::from(self.nnue_black_slot[ply - 1]);
+                    let dst_slot = usize::from(self.nnue_black_slot[ply]);
+                    let pm = self.nnue_moves[ply];
+                    let delta = if pm.mv.is_none() {
+                        SideDelta::Null
+                    } else {
+                        side_delta_from_parts(
+                            Color::Black,
+                            pm.b_king,
+                            pm.us,
+                            pm.attacker,
+                            pm.mv,
+                            pm.victim,
+                        )
+                    };
+                    let (left, right) = self.nnue_stack.split_at_mut(dst_slot);
+                    let dot = Accumulator::apply_side_delta_and_dot(
+                        &mut right[0].black,
+                        &left[src_slot].black,
+                        delta,
+                        !w_is_stm,
+                        bucket,
+                        net,
+                    );
+                    self.nnue_black_state[ply] = 1;
+                    dot
                 }
-            }
-            let bucket = crate::eval::nnue::output_bucket(pos.occupied().count());
-            let w_slot = usize::from(self.nnue_white_slot[ply]);
-            let b_slot = usize::from(self.nnue_black_slot[ply]);
+            };
+
             crate::eval::nnue::apply_fifty_move_decay(
-                Accumulator::evaluate_sides(
-                    &self.nnue_stack[w_slot].white,
-                    &self.nnue_stack[b_slot].black,
-                    pos.side_to_move(),
-                    bucket,
-                    net,
-                ),
+                Accumulator::finalize_dots(white_dot + black_dot, bucket, net),
                 pos.halfmove_clock(),
             )
         } else {
@@ -821,20 +929,61 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
     }
 
     #[inline]
-    fn record_nnue_after_move(&mut self, _pos_after: &Position, delta: NnueMoveDelta, ply: usize) {
+    #[allow(clippy::too_many_arguments)]
+    fn record_nnue_move(
+        &mut self,
+        w_king: Square,
+        b_king: Square,
+        us: Color,
+        attacker: Piece,
+        mv: Move,
+        victim: Option<Piece>,
+        ply: usize,
+    ) {
         if self.eval.as_nnue().is_some() && ply + 1 < MAX_PLY {
-            self.nnue_deltas[ply + 1] = delta;
-            self.nnue_white_slot[ply + 1] = (ply + 1) as u8;
-            self.nnue_black_slot[ply + 1] = (ply + 1) as u8;
-            self.nnue_white_state[ply + 1] = if delta.refresh_white { 2 } else { 0 };
-            self.nnue_black_state[ply + 1] = if delta.refresh_black { 2 } else { 0 };
+            let next = ply + 1;
+            self.nnue_moves[next] = PendingNnueMove {
+                w_king,
+                b_king,
+                us,
+                attacker,
+                victim,
+                mv,
+            };
+            self.nnue_white_slot[next] = next as u8;
+            self.nnue_black_slot[next] = next as u8;
+            if attacker == Piece::King {
+                let to = mv.to();
+                if us == Color::White {
+                    self.nnue_white_state[next] = if king_bucket_and_mirror(Color::White, to)
+                        != king_bucket_and_mirror(Color::White, w_king)
+                    {
+                        2
+                    } else {
+                        0
+                    };
+                    self.nnue_black_state[next] = 0;
+                } else {
+                    self.nnue_white_state[next] = 0;
+                    self.nnue_black_state[next] = if king_bucket_and_mirror(Color::Black, to)
+                        != king_bucket_and_mirror(Color::Black, b_king)
+                    {
+                        2
+                    } else {
+                        0
+                    };
+                }
+            } else {
+                self.nnue_white_state[next] = 0;
+                self.nnue_black_state[next] = 0;
+            }
         }
     }
 
     #[inline]
     fn push_nnue_null(&mut self, ply: usize) {
         if self.eval.as_nnue().is_some() && ply + 1 < MAX_PLY {
-            self.nnue_deltas[ply + 1] = NnueMoveDelta::NULL;
+            self.nnue_moves[ply + 1] = PendingNnueMove::NULL;
             if self.nnue_white_state[ply] == 1 {
                 self.nnue_white_slot[ply + 1] = self.nnue_white_slot[ply];
                 self.nnue_white_state[ply + 1] = 1;
@@ -1133,13 +1282,17 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                             }
                             let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
                             let moved_piece = mv.promotion().unwrap_or(attacker);
-                            let delta = if self.eval.as_nnue().is_some() {
-                                NnueMoveDelta::from_move(pos, mv)
+                            let cap_piece = if mv.is_capture() && !mv.is_en_passant() {
+                                pos.piece_on(mv.to()).map(|(_, p)| p)
                             } else {
-                                NnueMoveDelta::NULL
+                                None
                             };
+                            let w_king = pos.king_square(Color::White);
+                            let b_king = pos.king_square(Color::Black);
                             let undo = pos.make_move(mv);
-                            self.record_nnue_after_move(pos, delta, ply);
+                            self.record_nnue_move(
+                                w_king, b_king, us_pc, attacker, mv, cap_piece, ply,
+                            );
                             self.cont_keys[ply] = ContKey::new(us_pc, moved_piece, mv.to());
                             let mut pc_score =
                                 -self.quiescence(pos, ply + 1, -pc_beta, -pc_beta + 1);
@@ -1217,6 +1370,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         let mut scratch = self.acquire_scratch();
         self.history_hashes.push(hash);
         let mut move_index = 0usize;
+        let mut check_info: Option<crate::board::CheckInfo> = None;
 
         let early_ret = 'moves: {
             while let Some(picked) = picker.next(pos, &self.heuristics, &mut scratch) {
@@ -1353,18 +1507,18 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 }
                 self.se_counts[ply] = parent_se + u8::from(extension > 0);
 
-                let w_king = pos.king_square(crate::board::types::Color::White);
-                let b_king = pos.king_square(crate::board::types::Color::Black);
+                if prune_if_not_check {
+                    let ci = check_info.get_or_insert_with(|| pos.check_info());
+                    if !pos.gives_check_fast(mv, attacker, ci) {
+                        continue;
+                    }
+                }
+
+                let w_king = pos.king_square(Color::White);
+                let b_king = pos.king_square(Color::Black);
                 let undo = pos.make_move(mv);
                 let gives_check = pos.in_check();
-                if prune_if_not_check && !gives_check {
-                    pos.unmake_move(mv, undo);
-                    continue;
-                }
-                if self.eval.as_nnue().is_some() && ply + 1 < MAX_PLY {
-                    let delta = NnueMoveDelta::from_parts(w_king, b_king, us, attacker, mv, victim);
-                    self.record_nnue_after_move(pos, delta, ply);
-                }
+                self.record_nnue_move(w_king, b_king, us, attacker, mv, victim, ply);
                 let moved_piece = mv.promotion().unwrap_or(attacker);
                 self.cont_keys[ply] = ContKey::new(us, moved_piece, mv.to());
                 let new_depth = (i32::from(depth) - 1 + i32::from(extension))
@@ -1678,25 +1832,15 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
 
                 let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
                 let moved_piece = mv.promotion().unwrap_or(attacker);
-                let delta = if self.eval.as_nnue().is_some() {
-                    let cap_piece = if mv.is_capture() && !mv.is_en_passant() {
-                        pos.piece_on(mv.to()).map(|(_, p)| p)
-                    } else {
-                        None
-                    };
-                    NnueMoveDelta::from_parts(
-                        pos.king_square(crate::board::types::Color::White),
-                        pos.king_square(crate::board::types::Color::Black),
-                        us,
-                        attacker,
-                        mv,
-                        cap_piece,
-                    )
+                let cap_piece = if mv.is_capture() && !mv.is_en_passant() {
+                    pos.piece_on(mv.to()).map(|(_, p)| p)
                 } else {
-                    NnueMoveDelta::NULL
+                    None
                 };
+                let w_king = pos.king_square(Color::White);
+                let b_king = pos.king_square(Color::Black);
                 let undo = pos.make_move(mv);
-                self.record_nnue_after_move(pos, delta, ply);
+                self.record_nnue_move(w_king, b_king, us, attacker, mv, cap_piece, ply);
                 self.cont_keys[ply] = ContKey::new(us, moved_piece, mv.to());
                 let score = -self.quiescence(pos, ply + 1, -beta, -alpha);
                 pos.unmake_move(mv, undo);

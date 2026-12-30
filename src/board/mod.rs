@@ -39,7 +39,6 @@ pub struct Undo {
     minor_hash: u64,
     major_hash: u64,
     checkers: Bitboard,
-    pinned: Bitboard,
 }
 
 /// Irreversible state saved by `Position::make_null_move` (used by Null Move Pruning).
@@ -50,7 +49,14 @@ pub struct NullUndo {
     halfmove_clock: u16,
     hash: u64,
     checkers: Bitboard,
-    pinned: Bitboard,
+}
+
+/// Precomputed per-node check squares and discovered-check blockers against the opponent king.
+#[derive(Debug, Clone, Copy)]
+pub struct CheckInfo {
+    enemy_ksq: Square,
+    check_sq: [Bitboard; 6],
+    dc_candidates: Bitboard,
 }
 
 /// Complete mutable chess position.
@@ -71,7 +77,6 @@ pub struct Position {
     minor_hash: u64,
     major_hash: u64,
     pub(crate) checkers: Bitboard,
-    pub(crate) pinned: Bitboard,
 }
 
 impl Default for Position {
@@ -100,7 +105,6 @@ impl Position {
             minor_hash: 0,
             major_hash: 0,
             checkers: Bitboard::EMPTY,
-            pinned: Bitboard::EMPTY,
         }
     }
 
@@ -195,11 +199,63 @@ impl Position {
         self.checkers.is_non_empty()
     }
 
-    /// Bitboard of friendly pieces pinned to the friendly king.
+    /// Bitboard of friendly pieces pinned to the friendly king (computed lazily on demand).
     #[inline]
     #[must_use]
-    pub const fn pinned(&self) -> Bitboard {
-        self.pinned
+    pub fn pinned(&self) -> Bitboard {
+        let us = self.side;
+        let them = us.flip();
+        let ksq = self.king_square(us);
+        let enemy = self.colors[them.index()];
+        let own = self.colors[us.index()];
+        let queens = self.pieces[Piece::Queen.index()];
+        let diag_enemy = (self.pieces[Piece::Bishop.index()] | queens) & enemy;
+        let ortho_enemy = (self.pieces[Piece::Rook.index()] | queens) & enemy;
+
+        let mut snipers = Bitboard::EMPTY;
+        if (bishop_empty_rays(ksq) & diag_enemy).is_non_empty() {
+            snipers |= bishop_attacks(ksq, enemy) & diag_enemy;
+        }
+        if (rook_empty_rays(ksq) & ortho_enemy).is_non_empty() {
+            snipers |= rook_attacks(ksq, enemy) & ortho_enemy;
+        }
+
+        let mut pinned = Bitboard::EMPTY;
+        for sniper in snipers {
+            let blockers = between(ksq, sniper) & own;
+            if blockers.count() == 1 {
+                pinned |= blockers;
+            }
+        }
+        pinned
+    }
+
+    /// Fast single-square pin test for `is_legal`: skips magic lookups unless `from` lies on a
+    /// king ray containing an enemy slider.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_pinned_piece(&self, ksq: Square, from: Square) -> bool {
+        let from_bb = from.bitboard();
+        let on_diag = (bishop_empty_rays(ksq) & from_bb).is_non_empty();
+        let on_ortho = !on_diag && (rook_empty_rays(ksq) & from_bb).is_non_empty();
+        if !on_diag && !on_ortho {
+            return false;
+        }
+        let us = self.side;
+        let enemy = self.colors[us.flip().index()];
+        let queens = self.pieces[Piece::Queen.index()];
+        let ray = crate::board::attacks::line(ksq, from);
+        if on_diag {
+            let diag_enemy =
+                (self.pieces[Piece::Bishop.index()] | queens) & enemy & ray & !self.checkers;
+            diag_enemy.is_non_empty()
+                && (bishop_attacks(ksq, self.occupied() ^ from_bb) & diag_enemy).is_non_empty()
+        } else {
+            let ortho_enemy =
+                (self.pieces[Piece::Rook.index()] | queens) & enemy & ray & !self.checkers;
+            ortho_enemy.is_non_empty()
+                && (rook_attacks(ksq, self.occupied() ^ from_bb) & ortho_enemy).is_non_empty()
+        }
     }
 
     /// Bitboard of all pieces of `color`.
@@ -356,7 +412,7 @@ impl Position {
         ];
         self.minor_hash = self.compute_minor_hash_from_scratch();
         self.major_hash = self.compute_major_hash_from_scratch();
-        self.update_checkers_and_pins();
+        self.update_checkers();
     }
 
     /// Computes full 64-bit Zobrist hash from scratch (useful for invariant checks).
@@ -561,13 +617,14 @@ impl Position {
             .is_non_empty()
     }
 
-    /// Updates `self.checkers` and `self.pinned` for `self.side`.
-    fn update_checkers_and_pins(&mut self) {
+    /// Updates `self.checkers` for `self.side` (pins are computed lazily only during movegen).
+    #[inline]
+    fn update_checkers(&mut self) {
         let us = self.side;
         let them = us.flip();
         let ksq = self.king_square(us);
         let enemy = self.colors[them.index()];
-        let own = self.colors[us.index()];
+        let occ = self.occupied();
 
         let pawns = self.pieces[Piece::Pawn.index()] & enemy;
         let knights = self.pieces[Piece::Knight.index()] & enemy;
@@ -575,28 +632,189 @@ impl Position {
 
         let queens = self.pieces[Piece::Queen.index()];
         let diag_enemy = (self.pieces[Piece::Bishop.index()] | queens) & enemy;
-        let ortho_enemy = (self.pieces[Piece::Rook.index()] | queens) & enemy;
-
-        let mut snipers = Bitboard::EMPTY;
         if (bishop_empty_rays(ksq) & diag_enemy).is_non_empty() {
-            snipers |= bishop_attacks(ksq, enemy) & diag_enemy;
+            checkers |= bishop_attacks(ksq, occ) & diag_enemy;
         }
+        let ortho_enemy = (self.pieces[Piece::Rook.index()] | queens) & enemy;
         if (rook_empty_rays(ksq) & ortho_enemy).is_non_empty() {
-            snipers |= rook_attacks(ksq, enemy) & ortho_enemy;
-        }
-
-        let mut pinned = Bitboard::EMPTY;
-        for sniper in snipers {
-            let blockers = between(ksq, sniper) & own;
-            let cnt = blockers.count();
-            if cnt == 0 {
-                checkers |= sniper.bitboard();
-            } else if cnt == 1 {
-                pinned |= blockers;
-            }
+            checkers |= rook_attacks(ksq, occ) & ortho_enemy;
         }
         self.checkers = checkers;
-        self.pinned = pinned;
+    }
+
+    /// Returns `true` if legal move `mv` gives check to the opponent king, without mutating
+    /// board state or updating Zobrist hashes / pins.
+    #[inline]
+    #[must_use]
+    pub fn gives_check(&self, mv: Move) -> bool {
+        let us = self.side;
+        let them = us.flip();
+        let from = mv.from();
+        let to = mv.to();
+        let enemy_ksq = self.king_square(them);
+        let (_, moved_piece) = self.mailbox[from.index()].expect("source square has piece");
+        let placed = mv.promotion().unwrap_or(moved_piece);
+
+        let from_bb = from.bitboard();
+        let to_bb = to.bitboard();
+
+        // 1. Fast non-sliding direct checks (pawn / knight) need no occupancy computation.
+        match placed {
+            Piece::Pawn if (pawn_attacks(them, enemy_ksq) & to_bb).is_non_empty() => {
+                return true;
+            }
+            Piece::Knight if (knight_attacks(enemy_ksq) & to_bb).is_non_empty() => {
+                return true;
+            }
+            _ => {}
+        }
+
+        let mut occ_after = (self.occupied() ^ from_bb) | to_bb;
+        let is_ep = mv.is_en_passant();
+        if is_ep {
+            let cap_sq = match us {
+                Color::White => Square::new(to.raw() - 8),
+                Color::Black => Square::new(to.raw() + 8),
+            };
+            occ_after ^= cap_sq.bitboard();
+        }
+
+        // 2. Direct sliding checks from `to`.
+        match placed {
+            Piece::Bishop
+                if (bishop_empty_rays(enemy_ksq) & to_bb).is_non_empty()
+                    && (bishop_attacks(enemy_ksq, occ_after) & to_bb).is_non_empty() =>
+            {
+                return true;
+            }
+            Piece::Rook
+                if (rook_empty_rays(enemy_ksq) & to_bb).is_non_empty()
+                    && (rook_attacks(enemy_ksq, occ_after) & to_bb).is_non_empty() =>
+            {
+                return true;
+            }
+            Piece::Queen
+                if ((bishop_empty_rays(enemy_ksq) & to_bb).is_non_empty()
+                    && (bishop_attacks(enemy_ksq, occ_after) & to_bb).is_non_empty())
+                    || ((rook_empty_rays(enemy_ksq) & to_bb).is_non_empty()
+                        && (rook_attacks(enemy_ksq, occ_after) & to_bb).is_non_empty()) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+
+        // 3. Castling rook check.
+        if mv.is_castle() {
+            let (rf, rt) = match (us, to.file()) {
+                (Color::White, 6) => (Square::H1, Square::F1),
+                (Color::White, _) => (Square::A1, Square::D1),
+                (Color::Black, 6) => (Square::H8, Square::F8),
+                (Color::Black, _) => (Square::A8, Square::D8),
+            };
+            let rt_bb = rt.bitboard();
+            if (rook_empty_rays(enemy_ksq) & rt_bb).is_non_empty() {
+                let occ_castle = (occ_after ^ rf.bitboard()) | rt_bb;
+                if (rook_attacks(enemy_ksq, occ_castle) & rt_bb).is_non_empty() {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // 4. Discovered checks from vacating `from` (and `cap_sq` on en passant).
+        let vacated = if is_ep {
+            let cap_sq = match us {
+                Color::White => Square::new(to.raw() - 8),
+                Color::Black => Square::new(to.raw() + 8),
+            };
+            from_bb | cap_sq.bitboard()
+        } else {
+            from_bb
+        };
+        let own = self.colors[us.index()] & !from_bb;
+        let queens = self.pieces[Piece::Queen.index()];
+        if (bishop_empty_rays(enemy_ksq) & vacated).is_non_empty() {
+            let diag_us = (self.pieces[Piece::Bishop.index()] | queens) & own;
+            if (bishop_empty_rays(enemy_ksq) & diag_us).is_non_empty()
+                && (bishop_attacks(enemy_ksq, occ_after) & diag_us).is_non_empty()
+            {
+                return true;
+            }
+        }
+        if (rook_empty_rays(enemy_ksq) & vacated).is_non_empty() {
+            let ortho_us = (self.pieces[Piece::Rook.index()] | queens) & own;
+            if (rook_empty_rays(enemy_ksq) & ortho_us).is_non_empty()
+                && (rook_attacks(enemy_ksq, occ_after) & ortho_us).is_non_empty()
+            {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Precomputes direct check target squares and discovered-check candidate blockers against
+    /// the opponent king once per search node so pruning checks cost ~4 instructions per move.
+    #[inline]
+    #[must_use]
+    pub fn check_info(&self) -> CheckInfo {
+        let us = self.side;
+        let them = us.flip();
+        let enemy_ksq = self.king_square(them);
+        let occ = self.occupied();
+        let own = self.colors[us.index()];
+
+        let b_chk = bishop_attacks(enemy_ksq, occ);
+        let r_chk = rook_attacks(enemy_ksq, occ);
+        let check_sq = [
+            pawn_attacks(them, enemy_ksq),
+            knight_attacks(enemy_ksq),
+            b_chk,
+            r_chk,
+            b_chk | r_chk,
+            Bitboard::EMPTY,
+        ];
+
+        let queens = self.pieces[Piece::Queen.index()];
+        let diag_us = (self.pieces[Piece::Bishop.index()] | queens) & own;
+        let ortho_us = (self.pieces[Piece::Rook.index()] | queens) & own;
+        let mut snipers = Bitboard::EMPTY;
+        if (bishop_empty_rays(enemy_ksq) & diag_us).is_non_empty() {
+            snipers |= bishop_attacks(enemy_ksq, diag_us) & diag_us;
+        }
+        if (rook_empty_rays(enemy_ksq) & ortho_us).is_non_empty() {
+            snipers |= rook_attacks(enemy_ksq, ortho_us) & ortho_us;
+        }
+
+        let mut dc_candidates = Bitboard::EMPTY;
+        for sniper in snipers {
+            let blockers = between(enemy_ksq, sniper) & occ;
+            if blockers.count() == 1 {
+                dc_candidates |= blockers & own;
+            }
+        }
+
+        CheckInfo {
+            enemy_ksq,
+            check_sq,
+            dc_candidates,
+        }
+    }
+
+    /// Ultra-fast exact check test using precomputed [`CheckInfo`] for `attacker` playing `mv`.
+    #[inline]
+    #[must_use]
+    pub fn gives_check_fast(&self, mv: Move, attacker: Piece, ci: &CheckInfo) -> bool {
+        if mv.is_promotion() || mv.is_castle() || mv.is_en_passant() {
+            return self.gives_check(mv);
+        }
+        if (ci.check_sq[attacker.index()] & mv.to().bitboard()).is_non_empty() {
+            return true;
+        }
+        let from = mv.from();
+        ci.dc_candidates.contains(from)
+            && !crate::board::attacks::line(ci.enemy_ksq, from).contains(mv.to())
     }
 
     /// Executes a legal move in place, updating bitboards, mailbox, hashes, checkers, and pins.
@@ -623,7 +841,6 @@ impl Position {
             minor_hash: self.minor_hash,
             major_hash: self.major_hash,
             checkers: self.checkers,
-            pinned: self.pinned,
         };
 
         // Remove old en passant & castling contributions from hash.
@@ -724,7 +941,7 @@ impl Position {
             self.fullmove_number += 1;
         }
 
-        self.update_checkers_and_pins();
+        self.update_checkers();
         undo
     }
 
@@ -750,7 +967,6 @@ impl Position {
         self.minor_hash = undo.minor_hash;
         self.major_hash = undo.major_hash;
         self.checkers = undo.checkers;
-        self.pinned = undo.pinned;
 
         if let Some(promo) = mv.promotion() {
             self.remove_piece(us, promo, to);
@@ -795,7 +1011,6 @@ impl Position {
             halfmove_clock: self.halfmove_clock,
             hash: self.hash,
             checkers: self.checkers,
-            pinned: self.pinned,
         };
         if let Some(ep) = self.ep_square {
             if self.ep_hashed {
@@ -807,7 +1022,7 @@ impl Position {
         self.side = self.side.flip();
         self.hash ^= side_key();
         self.halfmove_clock += 1;
-        self.update_checkers_and_pins();
+        self.checkers = Bitboard::EMPTY;
         undo
     }
 
@@ -819,7 +1034,6 @@ impl Position {
         self.halfmove_clock = undo.halfmove_clock;
         self.hash = undo.hash;
         self.checkers = undo.checkers;
-        self.pinned = undo.pinned;
     }
 
     /// Parses a UCI move string (e.g. `"e2e4"`, `"e7e8q"`) and validates legality in this position.
@@ -1065,5 +1279,63 @@ mod tests {
         w_pinned.assert_invariants();
         let w_pinned_no_ep = Position::from_fen("8/8/8/r2pP2K/8/8/8/4k3 w - - 0 1").unwrap();
         assert_eq!(w_pinned.hash(), w_pinned_no_ep.hash());
+    }
+
+    #[test]
+    fn gives_check_and_fast_check_info_match_make_move_exhaustively() {
+        let fens = [
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1",
+            "4k3/2P5/8/3pP3/8/8/8/R3K2R w KQ d6 0 1",
+            "r3k2r/8/8/8/3pP3/8/2p5/4K3 b kq e3 0 1",
+            "3k4/8/3N4/3R4/8/8/8/3K4 w - - 0 1",
+            "4k3/3N4/2B5/3PP3/8/4R3/8/4K3 w - - 0 1",
+            "4k3/8/8/1b6/8/8/3N1N2/4K3 w - - 0 1",
+            "4k3/8/8/8/4q3/8/4R3/4K3 w - - 0 1",
+            "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
+            "r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1",
+            "5k2/8/8/8/8/8/8/R3K2R w KQ - 0 1",
+            "3k4/8/8/8/8/8/8/R3K2R w KQ - 0 1",
+            "r3k2r/8/8/8/8/8/8/5K2 b kq - 0 1",
+            "r3k2r/8/8/8/8/8/8/3K4 b kq - 0 1",
+        ];
+        for fen in fens {
+            let mut pos = Position::from_fen(fen).unwrap();
+            let ci = pos.check_info();
+            let mut moves = MoveList::new();
+            pos.generate_legal(&mut moves);
+            for mv in moves.iter() {
+                let (_, attacker) = pos.piece_on(mv.from()).unwrap();
+                let gc = pos.gives_check(mv);
+                let gcf = pos.gives_check_fast(mv, attacker, &ci);
+                let undo = pos.make_move(mv);
+                let actual = pos.in_check();
+                pos.unmake_move(mv, undo);
+                assert_eq!(
+                    gc,
+                    actual,
+                    "gives_check mismatch on {fen} mv={}",
+                    mv.to_uci()
+                );
+                assert_eq!(
+                    gcf,
+                    actual,
+                    "gives_check_fast mismatch on {fen} mv={}",
+                    mv.to_uci()
+                );
+            }
+            // Exercise `is_pinned_piece` directly on every friendly piece square.
+            let ksq = pos.king_square(pos.side_to_move());
+            let pinned_bb = pos.pinned();
+            for sq in pos.color_bb(pos.side_to_move()) {
+                if sq != ksq {
+                    assert_eq!(
+                        pos.is_pinned_piece(ksq, sq),
+                        pinned_bb.contains(sq),
+                        "is_pinned_piece mismatch on {fen} sq={sq:?}"
+                    );
+                }
+            }
+        }
     }
 }
