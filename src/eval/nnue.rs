@@ -650,6 +650,7 @@ fn screlu_dot_i64(acc: &[i16; HIDDEN_SIZE], weights: &[i16]) -> i64 {
     sum
 }
 
+#[cfg(target_arch = "aarch64")]
 #[inline]
 fn sub1_add1_screlu_256(
     dst: &mut [i16],
@@ -674,6 +675,7 @@ fn sub1_add1_screlu_256(
     sum
 }
 
+#[cfg(target_arch = "aarch64")]
 #[inline]
 fn sub2_add1_screlu_256(
     dst: &mut [i16],
@@ -876,7 +878,8 @@ impl Accumulator {
     }
 
     /// Fuses a single-ply `SideDelta` materialization (`dst = src + delta`) with its SCReLU dot
-    /// product in one pass so `dst` values stay hot in SIMD registers without a second read pass.
+    /// product on 32-register `aarch64` NEON, and uses separate cache-hot passes on 16-register
+    /// `x86_64` AVX2 to avoid YMM register spills while preserving 4x-unrolled `vpmaddwd`.
     #[inline]
     #[must_use]
     pub fn apply_side_delta_and_dot(
@@ -887,59 +890,57 @@ impl Accumulator {
         bucket: usize,
         net: &NnueNetwork,
     ) -> i64 {
-        if !net.fast_screlu {
-            Self::apply_side_delta(dst, src, delta, net);
-            return Self::dot_side(dst, is_stm, bucket, net);
-        }
-        let b = bucket.min(OUTPUT_BUCKETS - 1);
-        let ow = &net.out_weights[b];
-        let w = if is_stm {
-            &ow[..HIDDEN_SIZE]
-        } else {
-            &ow[HIDDEN_SIZE..]
-        };
-        match delta {
-            SideDelta::Sub1Add1 { sub, add } => {
-                let s = &net.ft_weights[usize::from(sub)];
-                let a = &net.ft_weights[usize::from(add)];
-                let mut sum = 0i64;
-                let mut off = 0;
-                while off < HIDDEN_SIZE {
-                    sum += i64::from(sub1_add1_screlu_256(
-                        &mut dst[off..off + 256],
-                        &src[off..off + 256],
-                        &s[off..off + 256],
-                        &a[off..off + 256],
-                        &w[off..off + 256],
-                    ));
-                    off += 256;
+        #[cfg(target_arch = "aarch64")]
+        if net.fast_screlu {
+            let b = bucket.min(OUTPUT_BUCKETS - 1);
+            let ow = &net.out_weights[b];
+            let w = if is_stm {
+                &ow[..HIDDEN_SIZE]
+            } else {
+                &ow[HIDDEN_SIZE..]
+            };
+            match delta {
+                SideDelta::Sub1Add1 { sub, add } => {
+                    let s = &net.ft_weights[usize::from(sub)];
+                    let a = &net.ft_weights[usize::from(add)];
+                    let mut sum = 0i64;
+                    let mut off = 0;
+                    while off < HIDDEN_SIZE {
+                        sum += i64::from(sub1_add1_screlu_256(
+                            &mut dst[off..off + 256],
+                            &src[off..off + 256],
+                            &s[off..off + 256],
+                            &a[off..off + 256],
+                            &w[off..off + 256],
+                        ));
+                        off += 256;
+                    }
+                    return sum;
                 }
-                sum
-            }
-            SideDelta::Sub2Add1 { sub1, sub2, add } => {
-                let s1 = &net.ft_weights[usize::from(sub1)];
-                let s2 = &net.ft_weights[usize::from(sub2)];
-                let a = &net.ft_weights[usize::from(add)];
-                let mut sum = 0i64;
-                let mut off = 0;
-                while off < HIDDEN_SIZE {
-                    sum += i64::from(sub2_add1_screlu_256(
-                        &mut dst[off..off + 256],
-                        &src[off..off + 256],
-                        &s1[off..off + 256],
-                        &s2[off..off + 256],
-                        &a[off..off + 256],
-                        &w[off..off + 256],
-                    ));
-                    off += 256;
+                SideDelta::Sub2Add1 { sub1, sub2, add } => {
+                    let s1 = &net.ft_weights[usize::from(sub1)];
+                    let s2 = &net.ft_weights[usize::from(sub2)];
+                    let a = &net.ft_weights[usize::from(add)];
+                    let mut sum = 0i64;
+                    let mut off = 0;
+                    while off < HIDDEN_SIZE {
+                        sum += i64::from(sub2_add1_screlu_256(
+                            &mut dst[off..off + 256],
+                            &src[off..off + 256],
+                            &s1[off..off + 256],
+                            &s2[off..off + 256],
+                            &a[off..off + 256],
+                            &w[off..off + 256],
+                        ));
+                        off += 256;
+                    }
+                    return sum;
                 }
-                sum
-            }
-            _ => {
-                Self::apply_side_delta(dst, src, delta, net);
-                screlu_dot_fast(dst, w)
+                _ => {}
             }
         }
+        Self::apply_side_delta(dst, src, delta, net);
+        Self::dot_side(dst, is_stm, bucket, net)
     }
 
     /// Converts summed `(white_dot + black_dot)` into centipawns for `bucket`.
