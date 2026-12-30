@@ -376,18 +376,24 @@ pub fn score_main_moves(
     }
 }
 
-/// Scores tactical moves for quiescence search (MVV-LVA + promotion bonus).
+/// Scores tactical moves (and check evasions) for quiescence search and ProbCut using MVV-LVA,
+/// capture history, promotion bonus, and pawn/continuation history for quiet evasions.
 pub fn score_qsearch_moves(
     pos: &Position,
     moves: &MoveList,
     scores: &mut [i32; MAX_MOVES],
     tt_move: Move,
+    prev1: ContKey,
+    history: &HistoryTables,
 ) {
+    let us = pos.side_to_move();
+    let pawn_hash = pos.pawn_hash();
     for (i, mv) in moves.iter().enumerate() {
         if mv == tt_move && !tt_move.is_none() {
             scores[i] = TT_SCORE;
             continue;
         }
+        let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
         let mut s = 0;
         if mv.is_capture() {
             let victim = if mv.is_en_passant() {
@@ -395,11 +401,14 @@ pub fn score_qsearch_moves(
             } else {
                 pos.piece_on(mv.to()).map_or(Piece::Pawn, |(_, p)| p)
             };
-            let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
-            s += GOOD_CAPTURE_BASE + SEE_VALUE[victim.index()] * 16 - SEE_VALUE[attacker.index()];
+            s += GOOD_CAPTURE_BASE + SEE_VALUE[victim.index()] * 16 - SEE_VALUE[attacker.index()]
+                + history.capture_score(attacker, mv.to(), victim);
         }
         if let Some(p) = mv.promotion() {
             s += QUEEN_PROMO_SCORE / 2 + SEE_VALUE[p.index()];
+        } else if !mv.is_capture() {
+            s = history.pawn_history_score(us, pawn_hash, attacker, mv.to())
+                + history.continuation_score(prev1, attacker, mv.to());
         }
         scores[i] = s;
     }

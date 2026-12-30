@@ -1117,6 +1117,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                             &pc_scratch.moves,
                             &mut pc_scratch.scores,
                             tt_move,
+                            prev1,
+                            &self.heuristics,
                         );
                         let us_pc = pos.side_to_move();
                         let pc_see_thresh = (pc_beta - static_eval).max(1);
@@ -1584,6 +1586,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         let hash = pos.hash();
         let mut tt_move = Move::NONE;
         let mut tt_eval = None;
+        let mut tt_hit_score = None;
         let mut tt_pv = beta - alpha > 1;
         if self.config.use_tt
             && let Some(hit) = self.tt.probe(hash, ply)
@@ -1591,6 +1594,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             tt_move = hit.best_move;
             tt_eval = hit.static_eval;
             tt_pv |= hit.tt_pv;
+            if hit.score.abs() < MATE_BOUND {
+                tt_hit_score = Some((hit.score, hit.bound));
+            }
             match hit.bound {
                 Bound::Exact => return hit.score,
                 Bound::Lower if hit.score >= beta => return hit.score,
@@ -1599,6 +1605,11 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             }
         }
 
+        let prev1 = if ply >= 1 {
+            self.cont_keys[ply - 1]
+        } else {
+            ContKey::NONE
+        };
         let mut best_score = -INFINITY;
         let mut best_move = Move::NONE;
         let mut raw_sp_eval = None;
@@ -1613,22 +1624,26 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 ],
                 minor: pos.minor_hash(),
                 major: pos.major_hash(),
-                prev1: if ply >= 1 {
-                    self.cont_keys[ply - 1]
-                } else {
-                    ContKey::NONE
-                },
+                prev1,
                 prev2: if ply >= 2 {
                     self.cont_keys[ply - 2]
                 } else {
                     ContKey::NONE
                 },
             };
-            let sp = (raw_sp
+            let mut sp = (raw_sp
                 + self
                     .heuristics
                     .eval_correction(pos.side_to_move(), q_corr_keys))
             .clamp(-MATE_BOUND + 1, MATE_BOUND - 1);
+            if let Some((score, bound)) = tt_hit_score {
+                match bound {
+                    Bound::Exact => sp = score,
+                    Bound::Lower if score > sp => sp = score,
+                    Bound::Upper if score < sp => sp = score,
+                    _ => {}
+                }
+            }
             if sp >= beta {
                 return sp;
             }
@@ -1652,7 +1667,14 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 pos.generate_captures(&mut scratch.moves);
             }
 
-            score_qsearch_moves(pos, &scratch.moves, &mut scratch.scores, tt_move);
+            score_qsearch_moves(
+                pos,
+                &scratch.moves,
+                &mut scratch.scores,
+                tt_move,
+                prev1,
+                &self.heuristics,
+            );
 
             let us = pos.side_to_move();
             let count = scratch.moves.len();
