@@ -20,7 +20,7 @@ use crate::eval::Evaluator;
 use crate::eval::nnue::{
     Accumulator, FinnyTable, SideDelta, king_bucket_and_mirror, side_delta_from_parts,
 };
-use crate::search::history::{ContKey, CorrKeys, HistoryTables, history_bonus};
+use crate::search::history::{ContKey, CorrKeys, HistoryTables, history_bonus, history_malus};
 use crate::search::ordering::{
     MovePicker, PlyScratch, pick_next, score_qsearch_evasions, score_qsearch_moves,
 };
@@ -1634,6 +1634,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                             let bonus_depth =
                                 depth + u8::from(!in_check && static_eval <= orig_alpha);
                             let bonus = history_bonus(bonus_depth);
+                            let malus = history_malus(bonus_depth);
                             if is_quiet {
                                 let threats = picker.threats(pos);
                                 self.heuristics.record_killer(ply, mv);
@@ -1643,14 +1644,14 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                                 );
                                 for &(failed_q, failed_p) in &scratch.quiets_tried[..quiet_count] {
                                     self.heuristics.update_quiet_all(
-                                        us, pawn_hash, failed_q, failed_p, threats, cont, -bonus,
+                                        us, pawn_hash, failed_q, failed_p, threats, cont, -malus,
                                     );
                                 }
                             } else if let Some(v) = victim {
                                 self.heuristics.update_capture(attacker, mv.to(), v, bonus);
                             }
                             for &(fa, ft, fv) in &scratch.captures_tried[..capture_count] {
-                                self.heuristics.update_capture(fa, ft, fv, -bonus);
+                                self.heuristics.update_capture(fa, ft, fv, -malus);
                             }
                             break;
                         }
