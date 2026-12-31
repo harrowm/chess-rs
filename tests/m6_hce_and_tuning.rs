@@ -119,13 +119,13 @@ fn hce_outperforms_pesto_in_equal_node_match() {
         SearchConfig::m3_baseline(),
         &PestoEvaluator,
         SearchConfig::m3_baseline(),
-        10,
+        12,
         SearchLimits {
-            max_nodes: Some(25_000),
+            max_nodes: Some(35_000),
             ..Default::default()
         },
     );
-    assert_eq!(score.total(), 20);
+    assert_eq!(score.total(), 24);
     assert!(
         score.score_ratio() >= 0.5,
         "expected HCE >= PeSTO at equal nodes, got {score:?} (elo {:+.1})",
