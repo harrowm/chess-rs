@@ -105,8 +105,10 @@ jobs:
         with:
           key: train-nnue-avx2
 
-      - name: Build release binary (AVX2)
-        run: cargo build --release
+      - name: Build release binary (AVX2) and fetch UHO opening book
+        run: |
+          cargo build --release
+          ./scripts/fetch_uho.sh
 
       - name: Generate self-play shard (5-min heartbeat)
         run: |
@@ -118,7 +120,8 @@ jobs:
             --games "${{ inputs.games_per_shard }}" \
             --threads "$threads" \
             --nodes "${{ inputs.nodes }}" \
-            --random-plies 8 \
+            --book testdata/UHO_Lichess_4852_v1.epd \
+            --random-plies 2 \
             --max-per-game 28 \
             --seed "$seed" \
             --progress-secs "${{ inputs.progress_secs }}"

@@ -61,9 +61,9 @@ impl Default for DatagenConfig {
             max_samples_per_game: 12,
             seed: 0xC4E5_5251_D47A_6E01,
             opening_book: None,
-            opening_max_cp: 350,
-            max_score_cp: 1200,
-            max_capture_see: 100,
+            opening_max_cp: 450,
+            max_score_cp: 3000,
+            max_capture_see: 0,
         }
     }
 }
@@ -740,9 +740,9 @@ invalid short
     fn datagen_handles_terminal_and_adjudicated_positions() {
         let def = DatagenConfig::default();
         assert_eq!(def.games, 1000);
-        assert_eq!(def.opening_max_cp, 350);
-        assert_eq!(def.max_score_cp, 1200);
-        assert_eq!(def.max_capture_see, 100);
+        assert_eq!(def.opening_max_cp, 450);
+        assert_eq!(def.max_score_cp, 3000);
+        assert_eq!(def.max_capture_see, 0);
         let eval = NnueEvaluator::default();
         let tt = TranspositionTable::with_mb(1);
         let mut h = Some(HistoryTables::new());

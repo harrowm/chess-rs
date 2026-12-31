@@ -60,10 +60,14 @@ jobs:
             - cargo-v1-{{ checksum "Cargo.lock" }}
             - cargo-v1-
       - run:
-          name: Build chess-rs release binary (AVX2)
+          name: Build chess-rs release binary (AVX2) and fetch UHO book
           command: |
+            if ! command -v unzip >/dev/null; then
+              apt-get update -qq && apt-get install -y -qq unzip
+            fi
             cargo build --release
             ./target/release/chess-rs bench 10
+            ./scripts/fetch_uho.sh
       - save_cache:
           key: cargo-v1-{{ checksum "Cargo.lock" }}
           paths:
@@ -75,6 +79,7 @@ jobs:
           root: .
           paths:
             - target/release/chess-rs
+            - testdata/UHO_Lichess_4852_v1.epd
 
   datagen:
     executor: rust_large
@@ -101,7 +106,8 @@ jobs:
               --games "<< pipeline.parameters.games_per_shard >>" \
               --threads "${threads}" \
               --nodes "<< pipeline.parameters.nodes >>" \
-              --random-plies 8 \
+              --book testdata/UHO_Lichess_4852_v1.epd \
+              --random-plies 2 \
               --max-per-game 28 \
               --seed "${seed}" \
               --progress-secs 300
