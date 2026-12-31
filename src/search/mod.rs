@@ -1345,12 +1345,17 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             }
         }
 
-        // 4. Internal Iterative Reductions (IIR): reduce unordered high-depth non-check nodes.
+        // 4. Internal Iterative Reductions (IIR): reduce unordered high-depth nodes or
+        // PV/cut nodes backed only by a stale shallow TT entry.
         if self.config.use_iir
             && !in_check
             && excluded.is_none()
-            && depth >= IIR_MIN_DEPTH
-            && tt_move.is_none()
+            && ((tt_move.is_none()
+                && (depth >= IIR_MIN_DEPTH || ((is_pv || cut_node) && depth >= 3)))
+                || ((is_pv || cut_node)
+                    && depth >= 6
+                    && !tt_move.is_none()
+                    && tt_depth + 3 < depth))
         {
             depth -= 1;
         }
