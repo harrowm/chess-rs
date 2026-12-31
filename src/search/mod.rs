@@ -1458,9 +1458,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     None
                 };
 
-                // 7c. Singular Extensions + Multi-Cut on promising TT moves (strictly capped per line).
+                // 7c. Singular Extensions + Multi-Cut on promising TT moves (double/triple capped per line).
                 let mut extension = 0i8;
-                let parent_se = if ply > 0 { self.se_counts[ply - 1] } else { 0 };
+                let parent_dse = if ply > 0 { self.se_counts[ply - 1] } else { 0 };
                 if self.config.use_singular_ext
                     && !is_root
                     && !in_check
@@ -1470,7 +1470,6 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     && tt_depth >= depth - 3
                     && matches!(tt_bound, Some(Bound::Lower | Bound::Exact))
                     && tt_score.abs() < MATE_BOUND
-                    && parent_se < 4
                     && ply < MAX_PLY - 8
                 {
                     let singular_beta = (tt_score - SINGULAR_MARGIN_PER_DEPTH * i32::from(depth))
@@ -1497,7 +1496,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     }
                     if singular_score < singular_beta {
                         extension = 1;
-                        if !is_pv && singular_score < singular_beta - 25 {
+                        if !is_pv && parent_dse < 6 && singular_score < singular_beta - 25 {
                             extension = 2;
                             if is_quiet && singular_score < singular_beta - 120 {
                                 extension = 3;
@@ -1513,7 +1512,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         extension = -1;
                     }
                 }
-                self.se_counts[ply] = parent_se + u8::from(extension > 0);
+                self.se_counts[ply] = parent_dse + u8::from(extension >= 2);
 
                 if prune_if_not_check {
                     let ci = check_info.get_or_insert_with(|| pos.check_info());
