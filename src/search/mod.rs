@@ -1269,6 +1269,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                             &pc_scratch.moves,
                             &mut pc_scratch.scores,
                             tt_move,
+                            &self.heuristics,
                         );
                         let us_pc = pos.side_to_move();
                         let pc_see_thresh = (pc_beta - static_eval).max(1);
@@ -1824,7 +1825,13 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 );
             } else {
                 pos.generate_captures(&mut scratch.moves);
-                score_qsearch_moves(pos, &scratch.moves, &mut scratch.scores, tt_move);
+                score_qsearch_moves(
+                    pos,
+                    &scratch.moves,
+                    &mut scratch.scores,
+                    tt_move,
+                    &self.heuristics,
+                );
             }
 
             let us = pos.side_to_move();
