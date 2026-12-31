@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::board::Position;
+use crate::board::bitboard::Bitboard;
 use crate::board::moves::{MAX_MOVES, Move, MoveList};
 use crate::board::types::{Color, Piece, Square};
 use crate::engine::tablebase::{EndgameTablebase, Wdl};
@@ -343,6 +344,8 @@ pub struct Searcher<'a, E: Evaluator> {
     heuristics_dirty: bool,
     static_evals: [i32; MAX_PLY],
     cont_keys: [ContKey; MAX_PLY],
+    prev_pawn_hashes: [u64; MAX_PLY],
+    prev_threats: [Bitboard; MAX_PLY],
     excluded_moves: [Move; MAX_PLY],
     se_counts: [u8; MAX_PLY],
     min_nmp_ply: usize,
@@ -432,6 +435,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             heuristics_dirty,
             static_evals: [0; MAX_PLY],
             cont_keys: [ContKey::NONE; MAX_PLY],
+            prev_pawn_hashes: [0; MAX_PLY],
+            prev_threats: [Bitboard::EMPTY; MAX_PLY],
             excluded_moves: [Move::NONE; MAX_PLY],
             se_counts: [0; MAX_PLY],
             min_nmp_ply: 0,
@@ -1162,6 +1167,28 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 .clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
         };
         self.static_evals[ply] = corrected_eval;
+        if !in_check
+            && ply >= 1
+            && !prev_move.is_none()
+            && !prev_move.is_capture()
+            && !prev_move.is_promotion()
+            && self.static_evals[ply - 1] != -INFINITY
+            && !prev1.is_none()
+        {
+            let eval_gain = -(self.static_evals[ply - 1] + corrected_eval);
+            let bonus = (eval_gain * 4).clamp(-512, 512);
+            let prev_us = us.flip();
+            let prev_piece = pos.piece_on(prev_move.to()).map_or(Piece::Pawn, |(_, p)| p);
+            self.heuristics
+                .update_quiet(prev_us, prev_move, self.prev_threats[ply - 1], bonus);
+            self.heuristics.update_pawn_history(
+                prev_us,
+                self.prev_pawn_hashes[ply - 1],
+                prev_piece,
+                prev_move.to(),
+                bonus,
+            );
+        }
         let improving = if in_check {
             false
         } else if ply >= 2 && self.static_evals[ply - 2] != -INFINITY {
@@ -1513,6 +1540,10 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     }
                 }
                 self.se_counts[ply] = parent_se + u8::from(extension > 0);
+                if is_quiet {
+                    self.prev_pawn_hashes[ply] = pawn_hash;
+                    self.prev_threats[ply] = picker.threats(pos);
+                }
 
                 if prune_if_not_check {
                     let ci = check_info.get_or_insert_with(|| pos.check_info());
