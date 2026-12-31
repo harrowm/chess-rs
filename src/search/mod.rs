@@ -424,6 +424,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         } else {
             (Vec::new(), None)
         };
+        let mut history_hashes = Vec::with_capacity(game_history.len() + MAX_PLY + 8);
+        history_hashes.extend_from_slice(game_history);
         Self {
             eval,
             tt,
@@ -439,7 +441,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             aborted: false,
             start_time: Instant::now(),
             limits: SearchLimits::default(),
-            history_hashes: game_history.to_vec(),
+            history_hashes,
             game_history_len: game_history.len(),
             heuristics,
             heuristics_dirty,
@@ -795,7 +797,6 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         }
     }
 
-    #[cold]
     #[inline(never)]
     fn eval_side_slow(
         &mut self,

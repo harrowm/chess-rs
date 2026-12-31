@@ -110,6 +110,10 @@ pub fn see_ge(pos: &Position, mv: Move, threshold: i32) -> bool {
         attackers |= rook_attacks(to, occ) & ortho_sliders & us_bb;
     }
 
+    let pawns = pos.kind_bb(Piece::Pawn);
+    let knights = pos.kind_bb(Piece::Knight);
+    let bishops = pos.kind_bb(Piece::Bishop);
+    let rooks = pos.kind_bb(Piece::Rook);
     let mut side = them;
     let mut res = 1u8;
 
@@ -122,35 +126,69 @@ pub fn see_ge(pos: &Position, mv: Move, threshold: i32) -> bool {
 
         res ^= 1;
 
-        let mut picked_piece = Piece::King;
-        let mut picked_sq = Square::A1;
-        for piece in Piece::ALL {
-            let subset = side_attackers & pos.kind_bb(piece);
-            if let Some(sq) = subset.lsb() {
-                picked_piece = piece;
-                picked_sq = sq;
+        let subset = side_attackers & pawns;
+        if subset.is_non_empty() {
+            swap = SEE_VALUE[Piece::Pawn.index()] - swap;
+            if swap < i32::from(res) {
                 break;
             }
-        }
-
-        if picked_piece == Piece::King {
-            break;
-        }
-
-        swap = SEE_VALUE[picked_piece.index()] - swap;
-        if swap < i32::from(res) {
-            break;
-        }
-
-        occ ^= picked_sq.bitboard();
-        if matches!(picked_piece, Piece::Pawn | Piece::Bishop | Piece::Queen) {
+            let r = subset.0;
+            occ ^= crate::board::bitboard::Bitboard(r & r.wrapping_neg());
             attackers |= bishop_attacks(to, occ) & diag_sliders;
+            side = side.flip();
+            continue;
         }
-        if matches!(picked_piece, Piece::Rook | Piece::Queen) {
+        let subset = side_attackers & knights;
+        if subset.is_non_empty() {
+            swap = SEE_VALUE[Piece::Knight.index()] - swap;
+            if swap < i32::from(res) {
+                break;
+            }
+            let r = subset.0;
+            occ ^= crate::board::bitboard::Bitboard(r & r.wrapping_neg());
+            side = side.flip();
+            continue;
+        }
+        let subset = side_attackers & bishops;
+        if subset.is_non_empty() {
+            swap = SEE_VALUE[Piece::Bishop.index()] - swap;
+            if swap < i32::from(res) {
+                break;
+            }
+            let r = subset.0;
+            occ ^= crate::board::bitboard::Bitboard(r & r.wrapping_neg());
+            attackers |= bishop_attacks(to, occ) & diag_sliders;
+            side = side.flip();
+            continue;
+        }
+        let subset = side_attackers & rooks;
+        if subset.is_non_empty() {
+            swap = SEE_VALUE[Piece::Rook.index()] - swap;
+            if swap < i32::from(res) {
+                break;
+            }
+            let r = subset.0;
+            occ ^= crate::board::bitboard::Bitboard(r & r.wrapping_neg());
             attackers |= rook_attacks(to, occ) & ortho_sliders;
+            side = side.flip();
+            continue;
+        }
+        let subset = side_attackers & queens;
+        if subset.is_non_empty() {
+            swap = SEE_VALUE[Piece::Queen.index()] - swap;
+            if swap < i32::from(res) {
+                break;
+            }
+            let r = subset.0;
+            occ ^= crate::board::bitboard::Bitboard(r & r.wrapping_neg());
+            attackers |=
+                (bishop_attacks(to, occ) & diag_sliders) | (rook_attacks(to, occ) & ortho_sliders);
+            side = side.flip();
+            continue;
         }
 
-        side = side.flip();
+        // Only a king attacker remains; the exchange terminates here.
+        break;
     }
 
     res != 0

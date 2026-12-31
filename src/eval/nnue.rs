@@ -71,28 +71,28 @@ pub const fn output_bucket(piece_count: u32) -> usize {
 }
 
 /// Maps `perspective`'s own king square into `(king_bucket in 0..KING_BUCKETS, horizontal_mirror)`.
+/// Precomputed king-bucket lookup table indexed by perspective-oriented square (`0..64`).
+/// Eliminates the 8-way rank jump table in `king_bucket_and_mirror` / `pending_delta`.
+const KING_BUCKET_LUT: [u8; 64] = [
+    0, 0, 1, 1, 1, 1, 0, 0, // rank 0
+    2, 2, 3, 3, 3, 3, 2, 2, // rank 1
+    4, 4, 5, 5, 5, 5, 4, 4, // rank 2
+    4, 4, 5, 5, 5, 5, 4, 4, // rank 3
+    6, 6, 6, 6, 6, 6, 6, 6, // rank 4
+    6, 6, 6, 6, 6, 6, 6, 6, // rank 5
+    7, 7, 7, 7, 7, 7, 7, 7, // rank 6
+    7, 7, 7, 7, 7, 7, 7, 7, // rank 7
+];
+
 #[inline]
 #[must_use]
 pub const fn king_bucket_and_mirror(perspective: Color, own_king_sq: Square) -> (usize, bool) {
     let rel_sq = match perspective {
-        Color::White => own_king_sq,
-        Color::Black => own_king_sq.flip_rank(),
+        Color::White => own_king_sq.raw(),
+        Color::Black => own_king_sq.raw() ^ 56,
     };
-    let mirror = rel_sq.file() >= 4;
-    let file = if mirror {
-        7 - rel_sq.file()
-    } else {
-        rel_sq.file()
-    };
-    let rank = rel_sq.rank();
-    let center = if file < 2 { 0 } else { 1 };
-    let bucket = match rank {
-        0 => center,
-        1 => 2 + center,
-        2 | 3 => 4 + center,
-        4 | 5 => 6,
-        _ => 7,
-    };
+    let mirror = (rel_sq & 4) != 0;
+    let bucket = KING_BUCKET_LUT[rel_sq as usize] as usize;
     (bucket, mirror)
 }
 
@@ -962,52 +962,38 @@ impl Accumulator {
             SideDelta::Sub1Add1 { sub, add } => {
                 let s = &net.ft_weights[usize::from(sub)];
                 let a = &net.ft_weights[usize::from(add)];
-                i64::from(sub1_add1_screlu_256(
-                    &mut dst[0..256],
-                    &src[0..256],
-                    &s[0..256],
-                    &a[0..256],
-                    &w[0..256],
-                )) + i64::from(sub1_add1_screlu_256(
-                    &mut dst[256..512],
-                    &src[256..512],
-                    &s[256..512],
-                    &a[256..512],
-                    &w[256..512],
-                )) + i64::from(sub1_add1_screlu_256(
-                    &mut dst[512..768],
-                    &src[512..768],
-                    &s[512..768],
-                    &a[512..768],
-                    &w[512..768],
-                ))
+                let mut sum = 0i64;
+                let mut offset = 0;
+                while offset < HIDDEN_SIZE {
+                    sum += i64::from(sub1_add1_screlu_256(
+                        &mut dst[offset..offset + 256],
+                        &src[offset..offset + 256],
+                        &s[offset..offset + 256],
+                        &a[offset..offset + 256],
+                        &w[offset..offset + 256],
+                    ));
+                    offset += 256;
+                }
+                sum
             }
             SideDelta::Sub2Add1 { sub1, sub2, add } => {
                 let s1 = &net.ft_weights[usize::from(sub1)];
                 let s2 = &net.ft_weights[usize::from(sub2)];
                 let a = &net.ft_weights[usize::from(add)];
-                i64::from(sub2_add1_screlu_256(
-                    &mut dst[0..256],
-                    &src[0..256],
-                    &s1[0..256],
-                    &s2[0..256],
-                    &a[0..256],
-                    &w[0..256],
-                )) + i64::from(sub2_add1_screlu_256(
-                    &mut dst[256..512],
-                    &src[256..512],
-                    &s1[256..512],
-                    &s2[256..512],
-                    &a[256..512],
-                    &w[256..512],
-                )) + i64::from(sub2_add1_screlu_256(
-                    &mut dst[512..768],
-                    &src[512..768],
-                    &s1[512..768],
-                    &s2[512..768],
-                    &a[512..768],
-                    &w[512..768],
-                ))
+                let mut sum = 0i64;
+                let mut offset = 0;
+                while offset < HIDDEN_SIZE {
+                    sum += i64::from(sub2_add1_screlu_256(
+                        &mut dst[offset..offset + 256],
+                        &src[offset..offset + 256],
+                        &s1[offset..offset + 256],
+                        &s2[offset..offset + 256],
+                        &a[offset..offset + 256],
+                        &w[offset..offset + 256],
+                    ));
+                    offset += 256;
+                }
+                sum
             }
             _ => {
                 Self::apply_side_delta(dst, src, delta, net);
@@ -1042,50 +1028,36 @@ impl Accumulator {
             SideDelta::Sub1Add1 { sub, add } => {
                 let s = &net.ft_weights[usize::from(sub)];
                 let a = &net.ft_weights[usize::from(add)];
-                Some(
-                    i64::from(sub1_add1_screlu_ro_256(
-                        &src[0..256],
-                        &s[0..256],
-                        &a[0..256],
-                        &w[0..256],
-                    )) + i64::from(sub1_add1_screlu_ro_256(
-                        &src[256..512],
-                        &s[256..512],
-                        &a[256..512],
-                        &w[256..512],
-                    )) + i64::from(sub1_add1_screlu_ro_256(
-                        &src[512..768],
-                        &s[512..768],
-                        &a[512..768],
-                        &w[512..768],
-                    )),
-                )
+                let mut sum = 0i64;
+                let mut offset = 0;
+                while offset < HIDDEN_SIZE {
+                    sum += i64::from(sub1_add1_screlu_ro_256(
+                        &src[offset..offset + 256],
+                        &s[offset..offset + 256],
+                        &a[offset..offset + 256],
+                        &w[offset..offset + 256],
+                    ));
+                    offset += 256;
+                }
+                Some(sum)
             }
             SideDelta::Sub2Add1 { sub1, sub2, add } => {
                 let s1 = &net.ft_weights[usize::from(sub1)];
                 let s2 = &net.ft_weights[usize::from(sub2)];
                 let a = &net.ft_weights[usize::from(add)];
-                Some(
-                    i64::from(sub2_add1_screlu_ro_256(
-                        &src[0..256],
-                        &s1[0..256],
-                        &s2[0..256],
-                        &a[0..256],
-                        &w[0..256],
-                    )) + i64::from(sub2_add1_screlu_ro_256(
-                        &src[256..512],
-                        &s1[256..512],
-                        &s2[256..512],
-                        &a[256..512],
-                        &w[256..512],
-                    )) + i64::from(sub2_add1_screlu_ro_256(
-                        &src[512..768],
-                        &s1[512..768],
-                        &s2[512..768],
-                        &a[512..768],
-                        &w[512..768],
-                    )),
-                )
+                let mut sum = 0i64;
+                let mut offset = 0;
+                while offset < HIDDEN_SIZE {
+                    sum += i64::from(sub2_add1_screlu_ro_256(
+                        &src[offset..offset + 256],
+                        &s1[offset..offset + 256],
+                        &s2[offset..offset + 256],
+                        &a[offset..offset + 256],
+                        &w[offset..offset + 256],
+                    ));
+                    offset += 256;
+                }
+                Some(sum)
             }
             SideDelta::Sub2Add2 { .. } => None,
         }

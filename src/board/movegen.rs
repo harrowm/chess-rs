@@ -16,6 +16,19 @@ const GEN_ALL: u8 = 0;
 const GEN_CAPTURES: u8 = 1;
 const GEN_QUIETS: u8 = 2;
 
+#[inline]
+const fn move_flag<const MODE: u8>(enemy: Bitboard, to: Square) -> u16 {
+    if MODE == GEN_CAPTURES {
+        flag::CAPTURE
+    } else if MODE == GEN_QUIETS {
+        flag::QUIET
+    } else if enemy.contains(to) {
+        flag::CAPTURE
+    } else {
+        flag::QUIET
+    }
+}
+
 impl Position {
     /// Generates all strictly legal moves into `list` (clears `list` first).
     pub fn generate_legal(&self, list: &mut MoveList) {
@@ -246,12 +259,7 @@ impl Position {
         };
         for to in king_targets {
             if !self.is_attacked_with_occ(to, them, occ_no_king) {
-                let f = if enemy.contains(to) {
-                    flag::CAPTURE
-                } else {
-                    flag::QUIET
-                };
-                list.push(Move::new(ksq, to, f));
+                list.push(Move::new(ksq, to, move_flag::<MODE>(enemy, to)));
             }
         }
 
@@ -290,12 +298,7 @@ impl Position {
         for from in knights {
             let targets = knight_attacks(from) & target_mask;
             for to in targets {
-                let f = if enemy.contains(to) {
-                    flag::CAPTURE
-                } else {
-                    flag::QUIET
-                };
-                list.push(Move::new(from, to, f));
+                list.push(Move::new(from, to, move_flag::<MODE>(enemy, to)));
             }
         }
 
@@ -307,12 +310,7 @@ impl Position {
                 targets &= line(ksq, from);
             }
             for to in targets {
-                let f = if enemy.contains(to) {
-                    flag::CAPTURE
-                } else {
-                    flag::QUIET
-                };
-                list.push(Move::new(from, to, f));
+                list.push(Move::new(from, to, move_flag::<MODE>(enemy, to)));
             }
         }
 
@@ -324,12 +322,7 @@ impl Position {
                 targets &= line(ksq, from);
             }
             for to in targets {
-                let f = if enemy.contains(to) {
-                    flag::CAPTURE
-                } else {
-                    flag::QUIET
-                };
-                list.push(Move::new(from, to, f));
+                list.push(Move::new(from, to, move_flag::<MODE>(enemy, to)));
             }
         }
     }

@@ -498,22 +498,17 @@ impl Position {
 
     #[inline]
     fn xor_piece_hashes(&mut self, color: Color, piece: Piece, delta: u64) {
-        match piece {
-            Piece::Pawn => self.pawn_hash ^= delta,
-            Piece::Knight | Piece::Bishop => {
-                self.non_pawn_hash[color.index()] ^= delta;
-                self.minor_hash ^= delta;
-            }
-            Piece::Rook | Piece::Queen => {
-                self.non_pawn_hash[color.index()] ^= delta;
-                self.major_hash ^= delta;
-            }
-            Piece::King => {
-                self.non_pawn_hash[color.index()] ^= delta;
-                self.minor_hash ^= delta;
-                self.major_hash ^= delta;
-            }
-        }
+        // Branchless masks indexed by Piece::index() (Pawn=0, Knight=1, Bishop=2, Rook=3, Queen=4, King=5).
+        // Avoids a 6-way jump table in `make_move` (which previously accounted for ~45% of all Bim).
+        const PAWN_MASK: [u64; 6] = [!0, 0, 0, 0, 0, 0];
+        const MINOR_MASK: [u64; 6] = [0, !0, !0, 0, 0, !0];
+        const MAJOR_MASK: [u64; 6] = [0, 0, 0, !0, !0, !0];
+        let p = piece.index();
+        let pm = PAWN_MASK[p];
+        self.pawn_hash ^= delta & pm;
+        self.non_pawn_hash[color.index()] ^= delta & !pm;
+        self.minor_hash ^= delta & MINOR_MASK[p];
+        self.major_hash ^= delta & MAJOR_MASK[p];
     }
 
     /// Bitboard of all pieces of `attacker_color` attacking `sq` under occupancy `occ`.
