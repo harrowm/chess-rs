@@ -1413,10 +1413,14 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                             picker.skip_quiets();
                             prune_if_not_check = true;
                         }
-                        // 6. LMR-depth Futility Pruning.
+                        // 6. LMR-depth history-adjusted Futility Pruning.
                         if self.config.use_futility
                             && lmr_depth <= i32::from(FUTILITY_MAX_DEPTH)
-                            && static_eval + FUTILITY_BASE + FUTILITY_PER_DEPTH * lmr_depth <= alpha
+                            && static_eval
+                                + FUTILITY_BASE
+                                + FUTILITY_PER_DEPTH * lmr_depth
+                                + quiet_hist / 64
+                                <= alpha
                         {
                             prune_if_not_check = true;
                         }
@@ -1429,13 +1433,17 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         {
                             prune_if_not_check = true;
                         }
-                        // 7a. LMR-depth SEE quiet pruning (drops moves that immediately hang pieces).
+                        // 7a. LMR-depth history-adjusted SEE quiet pruning.
                         if !prune_if_not_check
                             && self.config.use_see_pruning
                             && lmr_depth <= i32::from(SEE_PRUNE_MAX_DEPTH)
                         {
                             let see_d = lmr_depth.max(1);
-                            if !see_ge(pos, mv, -SEE_QUIET_MARGIN_SQ * see_d * see_d) {
+                            if !see_ge(
+                                pos,
+                                mv,
+                                -SEE_QUIET_MARGIN_SQ * see_d * see_d - quiet_hist / 128,
+                            ) {
                                 prune_if_not_check = true;
                             }
                         }
