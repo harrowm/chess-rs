@@ -64,9 +64,7 @@ enum PickerStage {
     TtMove,
     GenerateCaptures,
     GoodCaptures,
-    Killer1,
-    Killer2,
-    Countermove,
+    SpecialQuiets,
     GenerateQuiets,
     Quiets,
     BadCaptures,
@@ -91,6 +89,7 @@ pub struct MovePicker {
     excluded: Move,
     killers: [Move; 2],
     counter: Move,
+    special_idx: u8,
     cont: [ContKey; 3],
     threats: Option<Bitboard>,
     pinned: Option<Bitboard>,
@@ -116,6 +115,7 @@ impl MovePicker {
             excluded,
             killers,
             counter,
+            special_idx: 0,
             cont,
             threats: None,
             pinned: None,
@@ -131,11 +131,7 @@ impl MovePicker {
     pub fn skip_quiets(&mut self) {
         if matches!(
             self.stage,
-            PickerStage::Killer1
-                | PickerStage::Killer2
-                | PickerStage::Countermove
-                | PickerStage::GenerateQuiets
-                | PickerStage::Quiets
+            PickerStage::SpecialQuiets | PickerStage::GenerateQuiets | PickerStage::Quiets
         ) {
             self.bad_idx = 0;
             self.stage = PickerStage::BadCaptures;
@@ -158,6 +154,18 @@ impl MovePicker {
         history: &HistoryTables,
         scratch: &mut PlyScratch,
     ) -> Option<PickedMove> {
+        // Direct-branch fast path for the hottest repeating stage (quiet moves).
+        if self.stage == PickerStage::Quiets && self.idx < scratch.moves.len() {
+            let (mv, score) =
+                pick_next(scratch.moves.as_mut_slice(), &mut scratch.scores, self.idx);
+            self.idx += 1;
+            let quiet_hist = if !mv.is_capture() && !mv.is_promotion() {
+                Some(score)
+            } else {
+                None
+            };
+            return Some(PickedMove { mv, quiet_hist });
+        }
         loop {
             match self.stage {
                 PickerStage::TtMove => {
@@ -236,64 +244,39 @@ impl MovePicker {
                             quiet_hist: None,
                         });
                     }
-                    self.stage = PickerStage::Killer1;
+                    self.stage = PickerStage::SpecialQuiets;
                 }
-                PickerStage::Killer1 => {
-                    self.stage = PickerStage::Killer2;
-                    let mv = self.killers[0];
-                    if !mv.is_none()
-                        && mv != self.tt_move
-                        && mv != self.excluded
-                        && !mv.is_capture()
-                        && !mv.is_promotion()
-                        && pos.is_legal(mv)
-                    {
-                        return Some(PickedMove {
-                            mv,
-                            quiet_hist: None,
-                        });
+                PickerStage::SpecialQuiets => {
+                    let specials = [self.killers[0], self.killers[1], self.counter];
+                    while usize::from(self.special_idx) < 3 {
+                        let idx = usize::from(self.special_idx);
+                        self.special_idx += 1;
+                        let mv = specials[idx];
+                        if mv.is_none()
+                            || mv == self.tt_move
+                            || mv == self.excluded
+                            || mv.is_capture()
+                            || mv.is_promotion()
+                            || (idx >= 1 && mv == self.killers[0])
+                            || (idx == 2 && mv == self.killers[1])
+                        {
+                            continue;
+                        }
+                        if pos.is_legal(mv) {
+                            return Some(PickedMove {
+                                mv,
+                                quiet_hist: None,
+                            });
+                        }
                     }
-                }
-                PickerStage::Killer2 => {
-                    self.stage = PickerStage::Countermove;
-                    let mv = self.killers[1];
-                    if !mv.is_none()
-                        && mv != self.tt_move
-                        && mv != self.excluded
-                        && mv != self.killers[0]
-                        && !mv.is_capture()
-                        && !mv.is_promotion()
-                        && pos.is_legal(mv)
-                    {
-                        return Some(PickedMove {
-                            mv,
-                            quiet_hist: None,
-                        });
-                    }
-                }
-                PickerStage::Countermove => {
                     self.stage = PickerStage::GenerateQuiets;
-                    let mv = self.counter;
-                    if !mv.is_none()
-                        && mv != self.tt_move
-                        && mv != self.excluded
-                        && mv != self.killers[0]
-                        && mv != self.killers[1]
-                        && !mv.is_capture()
-                        && !mv.is_promotion()
-                        && pos.is_legal(mv)
-                    {
-                        return Some(PickedMove {
-                            mv,
-                            quiet_hist: None,
-                        });
-                    }
                 }
                 PickerStage::GenerateQuiets => {
                     let pinned = *self.pinned.get_or_insert_with(|| pos.pinned());
                     pos.generate_quiets_with_pinned(pinned, &mut scratch.moves);
                     let us = pos.side_to_move();
                     let threats = self.threats(pos);
+                    let qctx = history.quiet_ctx(us, pos.pawn_hash(), self.cont);
                     let mut write = 0usize;
                     let total = scratch.moves.len();
                     for read in 0..total {
@@ -310,14 +293,7 @@ impl MovePicker {
                             UNDERPROMO_SCORE
                         } else {
                             let attacker = pos.piece_on(mv.from()).map_or(Piece::Pawn, |(_, p)| p);
-                            history.combined_quiet_score(
-                                us,
-                                pos.pawn_hash(),
-                                mv,
-                                attacker,
-                                threats,
-                                self.cont,
-                            )
+                            qctx.score(mv, attacker, threats)
                         };
                         scratch.moves.as_mut_slice()[write] = mv;
                         scratch.scores[write] = score;

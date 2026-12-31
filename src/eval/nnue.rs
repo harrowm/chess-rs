@@ -718,6 +718,51 @@ fn sub2_add1_screlu_256(
     sum
 }
 
+/// Write-free fused `Sub1Add1` + SCReLU dot product for leaf (QSearch) evaluations where `dst`
+/// is not written back to `nnue_stack`, avoiding 1.5 KB of L1D store traffic per perspective.
+#[inline]
+fn sub1_add1_screlu_ro_256(src: &[i16], sub: &[i16], add: &[i16], weights: &[i16]) -> i32 {
+    let src = &src[..256];
+    let sub = &sub[..256];
+    let add = &add[..256];
+    let weights = &weights[..256];
+    let mut sum = 0i32;
+    for i in 0..256 {
+        let v = src[i].wrapping_sub(sub[i]).wrapping_add(add[i]);
+        let c = v.clamp(0, QA as i16);
+        let cw = c.wrapping_mul(weights[i]);
+        sum += i32::from(c) * i32::from(cw);
+    }
+    sum
+}
+
+/// Write-free fused `Sub2Add1` + SCReLU dot product for leaf (QSearch) capture evaluations.
+#[inline]
+fn sub2_add1_screlu_ro_256(
+    src: &[i16],
+    sub1: &[i16],
+    sub2: &[i16],
+    add: &[i16],
+    weights: &[i16],
+) -> i32 {
+    let src = &src[..256];
+    let sub1 = &sub1[..256];
+    let sub2 = &sub2[..256];
+    let add = &add[..256];
+    let weights = &weights[..256];
+    let mut sum = 0i32;
+    for i in 0..256 {
+        let v = src[i]
+            .wrapping_sub(sub1[i])
+            .wrapping_sub(sub2[i])
+            .wrapping_add(add[i]);
+        let c = v.clamp(0, QA as i16);
+        let cw = c.wrapping_mul(weights[i]);
+        sum += i32::from(c) * i32::from(cw);
+    }
+    sum
+}
+
 impl Accumulator {
     /// Returns an all-zero accumulator (used to pre-allocate the per-ply search stack).
     #[must_use]
@@ -892,7 +937,7 @@ impl Accumulator {
 
     /// Fuses a single-ply `SideDelta` materialization (`dst = src + delta`) with its SCReLU dot
     /// product in one pass so `dst` values stay hot in SIMD registers without a second read pass.
-    #[inline]
+    #[inline(never)]
     #[must_use]
     pub fn apply_side_delta_and_dot(
         dst: &mut [i16; HIDDEN_SIZE],
@@ -917,43 +962,132 @@ impl Accumulator {
             SideDelta::Sub1Add1 { sub, add } => {
                 let s = &net.ft_weights[usize::from(sub)];
                 let a = &net.ft_weights[usize::from(add)];
-                let mut sum = 0i64;
-                let mut off = 0;
-                while off < HIDDEN_SIZE {
-                    sum += i64::from(sub1_add1_screlu_256(
-                        &mut dst[off..off + 256],
-                        &src[off..off + 256],
-                        &s[off..off + 256],
-                        &a[off..off + 256],
-                        &w[off..off + 256],
-                    ));
-                    off += 256;
-                }
-                sum
+                i64::from(sub1_add1_screlu_256(
+                    &mut dst[0..256],
+                    &src[0..256],
+                    &s[0..256],
+                    &a[0..256],
+                    &w[0..256],
+                )) + i64::from(sub1_add1_screlu_256(
+                    &mut dst[256..512],
+                    &src[256..512],
+                    &s[256..512],
+                    &a[256..512],
+                    &w[256..512],
+                )) + i64::from(sub1_add1_screlu_256(
+                    &mut dst[512..768],
+                    &src[512..768],
+                    &s[512..768],
+                    &a[512..768],
+                    &w[512..768],
+                ))
             }
             SideDelta::Sub2Add1 { sub1, sub2, add } => {
                 let s1 = &net.ft_weights[usize::from(sub1)];
                 let s2 = &net.ft_weights[usize::from(sub2)];
                 let a = &net.ft_weights[usize::from(add)];
-                let mut sum = 0i64;
-                let mut off = 0;
-                while off < HIDDEN_SIZE {
-                    sum += i64::from(sub2_add1_screlu_256(
-                        &mut dst[off..off + 256],
-                        &src[off..off + 256],
-                        &s1[off..off + 256],
-                        &s2[off..off + 256],
-                        &a[off..off + 256],
-                        &w[off..off + 256],
-                    ));
-                    off += 256;
-                }
-                sum
+                i64::from(sub2_add1_screlu_256(
+                    &mut dst[0..256],
+                    &src[0..256],
+                    &s1[0..256],
+                    &s2[0..256],
+                    &a[0..256],
+                    &w[0..256],
+                )) + i64::from(sub2_add1_screlu_256(
+                    &mut dst[256..512],
+                    &src[256..512],
+                    &s1[256..512],
+                    &s2[256..512],
+                    &a[256..512],
+                    &w[256..512],
+                )) + i64::from(sub2_add1_screlu_256(
+                    &mut dst[512..768],
+                    &src[512..768],
+                    &s1[512..768],
+                    &s2[512..768],
+                    &a[512..768],
+                    &w[512..768],
+                ))
             }
             _ => {
                 Self::apply_side_delta(dst, src, delta, net);
                 screlu_dot_fast(dst, w)
             }
+        }
+    }
+
+    /// Evaluates a single-ply `SideDelta` + SCReLU dot product without writing `dst` back to
+    /// memory (used at QSearch leaves where most nodes stand-pat cut off without child moves).
+    #[inline(never)]
+    #[must_use]
+    pub fn delta_and_dot_readonly(
+        src: &[i16; HIDDEN_SIZE],
+        delta: SideDelta,
+        is_stm: bool,
+        bucket: usize,
+        net: &NnueNetwork,
+    ) -> Option<i64> {
+        if !net.fast_screlu {
+            return None;
+        }
+        let b = bucket.min(OUTPUT_BUCKETS - 1);
+        let ow = &net.out_weights[b];
+        let w = if is_stm {
+            &ow[..HIDDEN_SIZE]
+        } else {
+            &ow[HIDDEN_SIZE..]
+        };
+        match delta {
+            SideDelta::Null => Some(screlu_dot_fast(src, w)),
+            SideDelta::Sub1Add1 { sub, add } => {
+                let s = &net.ft_weights[usize::from(sub)];
+                let a = &net.ft_weights[usize::from(add)];
+                Some(
+                    i64::from(sub1_add1_screlu_ro_256(
+                        &src[0..256],
+                        &s[0..256],
+                        &a[0..256],
+                        &w[0..256],
+                    )) + i64::from(sub1_add1_screlu_ro_256(
+                        &src[256..512],
+                        &s[256..512],
+                        &a[256..512],
+                        &w[256..512],
+                    )) + i64::from(sub1_add1_screlu_ro_256(
+                        &src[512..768],
+                        &s[512..768],
+                        &a[512..768],
+                        &w[512..768],
+                    )),
+                )
+            }
+            SideDelta::Sub2Add1 { sub1, sub2, add } => {
+                let s1 = &net.ft_weights[usize::from(sub1)];
+                let s2 = &net.ft_weights[usize::from(sub2)];
+                let a = &net.ft_weights[usize::from(add)];
+                Some(
+                    i64::from(sub2_add1_screlu_ro_256(
+                        &src[0..256],
+                        &s1[0..256],
+                        &s2[0..256],
+                        &a[0..256],
+                        &w[0..256],
+                    )) + i64::from(sub2_add1_screlu_ro_256(
+                        &src[256..512],
+                        &s1[256..512],
+                        &s2[256..512],
+                        &a[256..512],
+                        &w[256..512],
+                    )) + i64::from(sub2_add1_screlu_ro_256(
+                        &src[512..768],
+                        &s1[512..768],
+                        &s2[512..768],
+                        &a[512..768],
+                        &w[512..768],
+                    )),
+                )
+            }
+            SideDelta::Sub2Add2 { .. } => None,
         }
     }
 
@@ -1402,7 +1536,23 @@ mod tests {
                 assert_eq!(dst_w, ref_w);
                 assert_eq!(dst_b, ref_b);
                 assert_eq!(fused_cp, sep_cp, "fused mismatch on {uci}");
+
+                if let Some(ro_w) =
+                    Accumulator::delta_and_dot_readonly(&src.white, dw, false, bucket, net)
+                {
+                    assert_eq!(ro_w, w_dot, "readonly white mismatch on {uci}");
+                }
+                if let Some(ro_b) =
+                    Accumulator::delta_and_dot_readonly(&src.black, db, true, bucket, net)
+                {
+                    assert_eq!(ro_b, b_dot, "readonly black mismatch on {uci}");
+                }
             }
         }
+        let src = Accumulator::refresh(&pos, &fast_net);
+        assert_eq!(
+            Accumulator::delta_and_dot_readonly(&src.white, SideDelta::Null, true, 0, &fast_net),
+            Some(Accumulator::dot_side(&src.white, true, 0, &fast_net))
+        );
     }
 }

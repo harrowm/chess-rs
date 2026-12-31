@@ -321,6 +321,19 @@ impl PendingNnueMove {
     };
 }
 
+#[inline]
+fn pending_delta(perspective: Color, pm: PendingNnueMove) -> SideDelta {
+    if pm.mv.is_none() {
+        SideDelta::Null
+    } else {
+        let king = match perspective {
+            Color::White => pm.w_king,
+            Color::Black => pm.b_king,
+        };
+        side_delta_from_parts(perspective, king, pm.us, pm.attacker, pm.mv, pm.victim)
+    }
+}
+
 /// Stateful PVS + TT + SEE + selectivity searcher.
 pub struct Searcher<'a, E: Evaluator> {
     eval: &'a E,
@@ -764,163 +777,185 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
     }
 
     #[inline]
+    fn side_acc(acc: &Accumulator, perspective: Color) -> &[i16; crate::eval::nnue::HIDDEN_SIZE] {
+        match perspective {
+            Color::White => &acc.white,
+            Color::Black => &acc.black,
+        }
+    }
+
+    #[inline]
+    fn side_acc_mut(
+        acc: &mut Accumulator,
+        perspective: Color,
+    ) -> &mut [i16; crate::eval::nnue::HIDDEN_SIZE] {
+        match perspective {
+            Color::White => &mut acc.white,
+            Color::Black => &mut acc.black,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn eval_side_slow(
+        &mut self,
+        pos: &Position,
+        ply: usize,
+        perspective: Color,
+        is_stm: bool,
+        bucket: usize,
+        net: &crate::eval::nnue::NnueNetwork,
+    ) -> i64 {
+        let (states, slots) = match perspective {
+            Color::White => (&mut self.nnue_white_state, &self.nnue_white_slot),
+            Color::Black => (&mut self.nnue_black_state, &self.nnue_black_slot),
+        };
+        let mut k = ply;
+        while states[k] == 0 {
+            k -= 1;
+        }
+        if states[k] == 2 {
+            let dst_slot = usize::from(slots[ply]);
+            let finny = self.finny.as_mut().expect("finny initialized for NNUE");
+            finny.refresh_side(
+                Self::side_acc_mut(&mut self.nnue_stack[dst_slot], perspective),
+                pos,
+                perspective,
+                net,
+            );
+            states[ply] = 1;
+            return Accumulator::dot_side(
+                Self::side_acc(&self.nnue_stack[dst_slot], perspective),
+                is_stm,
+                bucket,
+                net,
+            );
+        }
+        for p in k..ply - 1 {
+            let src_slot = usize::from(slots[p]);
+            let dst_slot = usize::from(slots[p + 1]);
+            let delta = pending_delta(perspective, self.nnue_moves[p + 1]);
+            let (left, right) = self.nnue_stack.split_at_mut(dst_slot);
+            Accumulator::apply_side_delta(
+                Self::side_acc_mut(&mut right[0], perspective),
+                Self::side_acc(&left[src_slot], perspective),
+                delta,
+                net,
+            );
+            states[p + 1] = 1;
+        }
+        let src_slot = usize::from(slots[ply - 1]);
+        let dst_slot = usize::from(slots[ply]);
+        let delta = pending_delta(perspective, self.nnue_moves[ply]);
+        let (left, right) = self.nnue_stack.split_at_mut(dst_slot);
+        let dot = Accumulator::apply_side_delta_and_dot(
+            Self::side_acc_mut(&mut right[0], perspective),
+            Self::side_acc(&left[src_slot], perspective),
+            delta,
+            is_stm,
+            bucket,
+            net,
+        );
+        states[ply] = 1;
+        dot
+    }
+
+    #[inline]
+    fn eval_side<const LEAF: bool>(
+        &mut self,
+        pos: &Position,
+        ply: usize,
+        perspective: Color,
+        is_stm: bool,
+        bucket: usize,
+        net: &crate::eval::nnue::NnueNetwork,
+    ) -> i64 {
+        let (state_ply, slot_ply, state_prev, slot_prev) = match perspective {
+            Color::White => (
+                self.nnue_white_state[ply],
+                usize::from(self.nnue_white_slot[ply]),
+                if ply > 0 {
+                    self.nnue_white_state[ply - 1]
+                } else {
+                    0
+                },
+                if ply > 0 {
+                    usize::from(self.nnue_white_slot[ply - 1])
+                } else {
+                    0
+                },
+            ),
+            Color::Black => (
+                self.nnue_black_state[ply],
+                usize::from(self.nnue_black_slot[ply]),
+                if ply > 0 {
+                    self.nnue_black_state[ply - 1]
+                } else {
+                    0
+                },
+                if ply > 0 {
+                    usize::from(self.nnue_black_slot[ply - 1])
+                } else {
+                    0
+                },
+            ),
+        };
+        if state_ply == 1 {
+            return Accumulator::dot_side(
+                Self::side_acc(&self.nnue_stack[slot_ply], perspective),
+                is_stm,
+                bucket,
+                net,
+            );
+        }
+        if state_ply == 0 && state_prev == 1 {
+            let delta = pending_delta(perspective, self.nnue_moves[ply]);
+            if LEAF
+                && let Some(dot) = Accumulator::delta_and_dot_readonly(
+                    Self::side_acc(&self.nnue_stack[slot_prev], perspective),
+                    delta,
+                    is_stm,
+                    bucket,
+                    net,
+                )
+            {
+                return dot;
+            }
+            let (left, right) = self.nnue_stack.split_at_mut(slot_ply);
+            let dot = Accumulator::apply_side_delta_and_dot(
+                Self::side_acc_mut(&mut right[0], perspective),
+                Self::side_acc(&left[slot_prev], perspective),
+                delta,
+                is_stm,
+                bucket,
+                net,
+            );
+            match perspective {
+                Color::White => self.nnue_white_state[ply] = 1,
+                Color::Black => self.nnue_black_state[ply] = 1,
+            }
+            return dot;
+        }
+        self.eval_side_slow(pos, ply, perspective, is_stm, bucket, net)
+    }
+
+    #[inline]
     fn eval_pos(&mut self, pos: &Position, ply: usize) -> i32 {
+        self.eval_pos_inner::<false>(pos, ply)
+    }
+
+    #[inline]
+    fn eval_pos_leaf(&mut self, pos: &Position, ply: usize) -> i32 {
+        self.eval_pos_inner::<true>(pos, ply)
+    }
+
+    #[inline]
+    fn eval_pos_inner<const LEAF: bool>(&mut self, pos: &Position, ply: usize) -> i32 {
         if let Some(net) = self.eval.as_nnue() {
             let bucket = crate::eval::nnue::output_bucket(pos.occupied().count());
-            let side = pos.side_to_move();
-            let w_is_stm = side == Color::White;
-
-            // Per-perspective lazy accumulator materialization with deferred Finny Table
-            // king-bucket refreshes and fused final-step delta + SCReLU dot product
-            // (state: 0 = needs delta, 1 = valid, 2 = needs refresh).
-            let white_dot = if self.nnue_white_state[ply] == 1 {
-                let w_slot = usize::from(self.nnue_white_slot[ply]);
-                Accumulator::dot_side(&self.nnue_stack[w_slot].white, w_is_stm, bucket, net)
-            } else {
-                let mut k = ply;
-                while self.nnue_white_state[k] == 0 {
-                    k -= 1;
-                }
-                if self.nnue_white_state[k] == 2 {
-                    let dst_slot = usize::from(self.nnue_white_slot[ply]);
-                    let finny = self.finny.as_mut().expect("finny initialized for NNUE");
-                    finny.refresh_side(
-                        &mut self.nnue_stack[dst_slot].white,
-                        pos,
-                        Color::White,
-                        net,
-                    );
-                    self.nnue_white_state[ply] = 1;
-                    Accumulator::dot_side(&self.nnue_stack[dst_slot].white, w_is_stm, bucket, net)
-                } else {
-                    for p in k..ply - 1 {
-                        let src_slot = usize::from(self.nnue_white_slot[p]);
-                        let dst_slot = usize::from(self.nnue_white_slot[p + 1]);
-                        let pm = self.nnue_moves[p + 1];
-                        let delta = if pm.mv.is_none() {
-                            SideDelta::Null
-                        } else {
-                            side_delta_from_parts(
-                                Color::White,
-                                pm.w_king,
-                                pm.us,
-                                pm.attacker,
-                                pm.mv,
-                                pm.victim,
-                            )
-                        };
-                        let (left, right) = self.nnue_stack.split_at_mut(dst_slot);
-                        Accumulator::apply_side_delta(
-                            &mut right[0].white,
-                            &left[src_slot].white,
-                            delta,
-                            net,
-                        );
-                        self.nnue_white_state[p + 1] = 1;
-                    }
-                    let src_slot = usize::from(self.nnue_white_slot[ply - 1]);
-                    let dst_slot = usize::from(self.nnue_white_slot[ply]);
-                    let pm = self.nnue_moves[ply];
-                    let delta = if pm.mv.is_none() {
-                        SideDelta::Null
-                    } else {
-                        side_delta_from_parts(
-                            Color::White,
-                            pm.w_king,
-                            pm.us,
-                            pm.attacker,
-                            pm.mv,
-                            pm.victim,
-                        )
-                    };
-                    let (left, right) = self.nnue_stack.split_at_mut(dst_slot);
-                    let dot = Accumulator::apply_side_delta_and_dot(
-                        &mut right[0].white,
-                        &left[src_slot].white,
-                        delta,
-                        w_is_stm,
-                        bucket,
-                        net,
-                    );
-                    self.nnue_white_state[ply] = 1;
-                    dot
-                }
-            };
-
-            let black_dot = if self.nnue_black_state[ply] == 1 {
-                let b_slot = usize::from(self.nnue_black_slot[ply]);
-                Accumulator::dot_side(&self.nnue_stack[b_slot].black, !w_is_stm, bucket, net)
-            } else {
-                let mut k = ply;
-                while self.nnue_black_state[k] == 0 {
-                    k -= 1;
-                }
-                if self.nnue_black_state[k] == 2 {
-                    let dst_slot = usize::from(self.nnue_black_slot[ply]);
-                    let finny = self.finny.as_mut().expect("finny initialized for NNUE");
-                    finny.refresh_side(
-                        &mut self.nnue_stack[dst_slot].black,
-                        pos,
-                        Color::Black,
-                        net,
-                    );
-                    self.nnue_black_state[ply] = 1;
-                    Accumulator::dot_side(&self.nnue_stack[dst_slot].black, !w_is_stm, bucket, net)
-                } else {
-                    for p in k..ply - 1 {
-                        let src_slot = usize::from(self.nnue_black_slot[p]);
-                        let dst_slot = usize::from(self.nnue_black_slot[p + 1]);
-                        let pm = self.nnue_moves[p + 1];
-                        let delta = if pm.mv.is_none() {
-                            SideDelta::Null
-                        } else {
-                            side_delta_from_parts(
-                                Color::Black,
-                                pm.b_king,
-                                pm.us,
-                                pm.attacker,
-                                pm.mv,
-                                pm.victim,
-                            )
-                        };
-                        let (left, right) = self.nnue_stack.split_at_mut(dst_slot);
-                        Accumulator::apply_side_delta(
-                            &mut right[0].black,
-                            &left[src_slot].black,
-                            delta,
-                            net,
-                        );
-                        self.nnue_black_state[p + 1] = 1;
-                    }
-                    let src_slot = usize::from(self.nnue_black_slot[ply - 1]);
-                    let dst_slot = usize::from(self.nnue_black_slot[ply]);
-                    let pm = self.nnue_moves[ply];
-                    let delta = if pm.mv.is_none() {
-                        SideDelta::Null
-                    } else {
-                        side_delta_from_parts(
-                            Color::Black,
-                            pm.b_king,
-                            pm.us,
-                            pm.attacker,
-                            pm.mv,
-                            pm.victim,
-                        )
-                    };
-                    let (left, right) = self.nnue_stack.split_at_mut(dst_slot);
-                    let dot = Accumulator::apply_side_delta_and_dot(
-                        &mut right[0].black,
-                        &left[src_slot].black,
-                        delta,
-                        !w_is_stm,
-                        bucket,
-                        net,
-                    );
-                    self.nnue_black_state[ply] = 1;
-                    dot
-                }
-            };
-
+            let w_is_stm = pos.side_to_move() == Color::White;
+            let white_dot = self.eval_side::<LEAF>(pos, ply, Color::White, w_is_stm, bucket, net);
+            let black_dot = self.eval_side::<LEAF>(pos, ply, Color::Black, !w_is_stm, bucket, net);
             crate::eval::nnue::scale_eval(
                 Accumulator::finalize_dots(white_dot + black_dot, bucket, net),
                 pos,
@@ -1768,7 +1803,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         let mut best_move = Move::NONE;
         let mut raw_sp_eval = None;
         let stand_pat = if !in_check {
-            let raw_sp = tt_eval.unwrap_or_else(|| self.eval_pos(pos, ply));
+            let raw_sp = tt_eval.unwrap_or_else(|| self.eval_pos_leaf(pos, ply));
             raw_sp_eval = Some(raw_sp);
             let q_corr_keys = CorrKeys {
                 pawn: pos.pawn_hash(),

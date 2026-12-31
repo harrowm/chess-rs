@@ -60,6 +60,38 @@ pub struct CorrKeys {
     pub prev2: ContKey,
 }
 
+/// Pre-sliced per-node quiet-history table views hoisted out of `MovePicker::GenerateQuiets`.
+pub struct QuietHistoryCtx<'a> {
+    butterfly: &'a [[[i16; 4]; 64]; 64],
+    pawn: &'a [i16],
+    cont0: Option<&'a [i16]>,
+    cont1: Option<&'a [i16]>,
+    cont2: Option<&'a [i16]>,
+}
+
+impl QuietHistoryCtx<'_> {
+    /// Scores a single quiet move `(mv, piece)` using hoisted per-node history table slices.
+    #[inline]
+    #[must_use]
+    pub fn score(&self, mv: Move, piece: Piece, threats: Bitboard) -> i32 {
+        let to = mv.to().index();
+        let th = (usize::from(threats.contains(mv.from())) << 1)
+            | usize::from(threats.contains(mv.to()));
+        let pt = piece.index() * 64 + to;
+        let mut s = i32::from(self.butterfly[mv.from().index()][to][th]) + i32::from(self.pawn[pt]);
+        if let Some(c) = self.cont0 {
+            s += i32::from(c[pt]);
+        }
+        if let Some(c) = self.cont1 {
+            s += i32::from(c[pt]);
+        }
+        if let Some(c) = self.cont2 {
+            s += i32::from(c[pt]) / 2;
+        }
+        s
+    }
+}
+
 /// Per-worker move ordering heuristic tables.
 pub struct HistoryTables {
     /// Two killer quiet moves per ply.
@@ -363,6 +395,35 @@ impl HistoryTables {
         self.update_continuation(cont[0], piece, mv.to(), bonus);
         self.update_continuation(cont[1], piece, mv.to(), bonus);
         self.update_continuation(cont[2], piece, mv.to(), bonus / 2);
+    }
+
+    /// Pre-slices butterfly, pawn, and 1/2/4-ply continuation tables once per node for fast
+    /// batch quiet-move scoring in `MovePicker::GenerateQuiets`.
+    #[inline]
+    #[must_use]
+    pub fn quiet_ctx(
+        &self,
+        color: Color,
+        pawn_hash: u64,
+        cont: [ContKey; 3],
+    ) -> QuietHistoryCtx<'_> {
+        let bucket = (pawn_hash as usize) & PAWN_HIST_MASK;
+        let pawn_base = bucket * PAWN_HIST_SLOTS + color.index() * CONT_CURR_SLOTS;
+        let cont_slice = |k: ContKey| -> Option<&[i16]> {
+            if k.is_none() {
+                None
+            } else {
+                let start = usize::from(k.0) * CONT_CURR_SLOTS;
+                Some(&self.continuation[start..start + CONT_CURR_SLOTS])
+            }
+        };
+        QuietHistoryCtx {
+            butterfly: &self.butterfly[color.index()],
+            pawn: &self.pawn_hist[pawn_base..pawn_base + CONT_CURR_SLOTS],
+            cont0: cont_slice(cont[0]),
+            cont1: cont_slice(cont[1]),
+            cont2: cont_slice(cont[2]),
+        }
     }
 
     /// Combined quiet history score (threat-aware butterfly + pawn history + 1/2/4-ply continuation).
