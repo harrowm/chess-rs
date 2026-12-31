@@ -1746,6 +1746,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         let hash = pos.hash();
         let mut tt_move = Move::NONE;
         let mut tt_eval = None;
+        let mut tt_hit_score = None;
         let mut tt_pv = beta - alpha > 1;
         if self.config.use_tt
             && let Some(hit) = self.tt.probe(hash, ply)
@@ -1753,6 +1754,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             tt_move = hit.best_move;
             tt_eval = hit.static_eval;
             tt_pv |= hit.tt_pv;
+            if hit.score.abs() < MATE_BOUND {
+                tt_hit_score = Some((hit.score, hit.bound));
+            }
             match hit.bound {
                 Bound::Exact => return hit.score,
                 Bound::Lower if hit.score >= beta => return hit.score,
@@ -1786,11 +1790,19 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     ContKey::NONE
                 },
             };
-            let sp = (raw_sp
+            let mut sp = (raw_sp
                 + self
                     .heuristics
                     .eval_correction(pos.side_to_move(), q_corr_keys))
             .clamp(-MATE_BOUND + 1, MATE_BOUND - 1);
+            if let Some((score, bound)) = tt_hit_score {
+                match bound {
+                    Bound::Exact => sp = score,
+                    Bound::Lower if score > sp => sp = score,
+                    Bound::Upper if score < sp => sp = score,
+                    _ => {}
+                }
+            }
             if sp >= beta {
                 return sp;
             }
@@ -1837,6 +1849,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             let us = pos.side_to_move();
             let count = scratch.moves.len();
             let mut quiet_evasions = 0usize;
+            let mut q_cap_count = 0usize;
             for i in 0..count {
                 let (mv, _) = pick_next(scratch.moves.as_mut_slice(), &mut scratch.scores, i);
 
@@ -1877,6 +1890,11 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 } else {
                     None
                 };
+                let victim = if mv.is_en_passant() {
+                    Some(Piece::Pawn)
+                } else {
+                    cap_piece
+                };
                 let w_king = pos.king_square(Color::White);
                 let b_king = pos.king_square(Color::Black);
                 let undo = pos.make_move(mv);
@@ -1895,9 +1913,24 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         alpha = score;
                         best_move = mv;
                         if alpha >= beta {
+                            if let Some(v) = victim {
+                                const Q_CAP_BONUS: i32 = 128;
+                                self.heuristics
+                                    .update_capture(attacker, mv.to(), v, Q_CAP_BONUS);
+                                for &(fa, ft, fv) in &scratch.captures_tried[..q_cap_count] {
+                                    self.heuristics.update_capture(fa, ft, fv, -Q_CAP_BONUS);
+                                }
+                            }
                             break;
                         }
                     }
+                }
+
+                if let Some(v) = victim
+                    && q_cap_count < MAX_MOVES
+                {
+                    scratch.captures_tried[q_cap_count] = (attacker, mv.to(), v);
+                    q_cap_count += 1;
                 }
             }
             best_score
