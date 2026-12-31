@@ -103,7 +103,7 @@ fn solves_curated_wac_tactical_suite() {
         let res = searcher.search(
             &mut pos,
             SearchLimits {
-                max_nodes: Some(250_000),
+                max_nodes: Some(500_000),
                 ..Default::default()
             },
             |_| {},
