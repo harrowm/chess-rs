@@ -3,7 +3,7 @@
 ![Tests](badges/tests.svg)
 ![Coverage](badges/coverage.svg)
 
-A highly efficient, clean-room UCI chess engine written in pure safe Rust (`#![forbid(unsafe_code)]`) — calibrated at **`3612 ± 10` CCRL Blitz (1-CPU)** / **`~3730+` (4-CPU Lazy SMP)**.
+A highly efficient, clean-room UCI chess engine written in pure safe Rust (`#![forbid(unsafe_code)]`) — calibrated at **`3626 ± 10` CCRL Blitz (1-CPU)** (`+41.6 ± 10.9 Elo` H2H over `v0.6.0`) / **`~3750+` (4-CPU Lazy SMP)**.
 
 `chess-rs` is a **headless backend chess engine** — it has no built-in graphical board of its own
 and instead communicates over the standard **UCI (Universal Chess Interface)** protocol so you can
@@ -12,9 +12,9 @@ BanksiaGUI, Nibbler, or a Lichess bot.
 
 ## Estimated Playing Strength
 
-- **1-CPU CCRL Blitz Calibration (`v0.6.0`, `Threads = 1`, `Hash = 16 MB`, `8+0.08s`, 3,000 disjoint UHO games across 20 AVX2 runners):**
-  **`3612 ± 10` CCRL Blitz anchored** (`+180.65 ± 9.88 Elo` vs `Stash v37.0` ~3431: `W: 1775, L: 342, D: 883 (73.88%)`, `Ptnml [6, 75, 338, 642, 439]`, `LOS 100.0%`) — powered by the **`8kb HL=768` Gen-9b Pure78 (`357M`, `wdl=0.05`, `sb=200`) SCReLU NNUE**, **Stage 14 pure safe-Rust fused delta+SCReLU & `CheckInfo` NPS speedups** (`+14.2%` AVX2 / `+22.8%` Apple Silicon, `+20.7 Elo`), and **Stage 13H-4 `MovePicker::skip_quiets()` + QSearch evasion ordering** (`+11.9 Elo`).
-- **4-CPU (`Threads = 4`, Lazy SMP):** **~3730+ CCRL Blitz** *(1-CPU calibrates at `3612 ± 10`; Lazy SMP adds `+115–145 Elo` on 4 cores)*
+- **1-CPU CCRL Blitz Calibration (`v0.6.1`, `Threads = 1`, `Hash = 16 MB`, `8+0.08s`, 2,850 disjoint UHO games across 19 AVX2 runners):**
+  **`3626 ± 10` CCRL Blitz anchored** (`+195.27 ± 10.41 Elo` vs `Stash v37.0` ~3431: `W: 1768, L: 316, D: 766 (75.47%)`, `Ptnml [4, 48, 339, 560, 474]`, `LOS 100.0%`) and **`+41.60 ± 10.85 Elo` H2H over `v0.6.0`** (`1,200` UHO games, `55.96%`, `Ptnml [7, 85, 283, 208, 17]`, `LOS 100.0%`, `LLR [0,10]=+7.07 PASS`) — powered by the **`8kb HL=768` Gen-9b Pure78 (`357M`, `wdl=0.05`, `sb=200`) SCReLU NNUE**, **Stage 13H-6 material-phase NNUE eval scaling**, **Stage 13G-3/16 improving ProbCut & uncapped single / capped double+triple singular extensions**, **Stage 13G-6/15 history-adjusted good-capture SEE & QSearch TT stand-pat + capture-history updates**, and **Stage 14 pure safe-Rust fused delta+SCReLU & `CheckInfo` NPS speedups**.
+- **4-CPU (`Threads = 4`, Lazy SMP):** **~3750+ CCRL Blitz** *(1-CPU calibrates at `3626 ± 10` / `+41.6` over `v0.6.0`; Lazy SMP adds `+115–145 Elo` on 4 cores)*
 - Adding a Polyglot opening book (`gm2001.bin`) pushes practical game strength higher still. See [docs/benchmarks.md](docs/benchmarks.md) for the full milestone-by-milestone progression.
 
 ## Playing in En Croissant
@@ -52,15 +52,16 @@ BanksiaGUI, Nibbler, or a Lichess bot.
   capture history with malus), persistent cross-move history tables, residual gravity multi-factor
   static-eval correction history (`CorrHist`: pawn, white/black non-pawn, minor/major, 1-ply & 2-ply
   continuation), check extensions,
-  per-line-capped Singular Extensions (single & double) & Multi-Cut, ProbCut, RFP, razoring, NMP,
-  IIR, cut-node/TT-capture/capture LMR, LMP, LMR-depth futility/history/SEE quiet pruning,
-  clock-neutral node-TM, and **Lazy SMP** multi-threading (`Threads` UCI option).
+  uncapped single & per-line-capped double/triple Singular Extensions & Multi-Cut, improving ProbCut,
+  history-adjusted good-capture SEE, QSearch TT stand-pat refinement & capture-history cutoff updates,
+  RFP, razoring, NMP, IIR, cut-node/TT-capture/capture LMR, LMP, LMR-depth futility/history/SEE
+  quiet pruning, clock-neutral node-TM, and **Lazy SMP** multi-threading (`Threads` UCI option).
 - **Flexible evaluation (`src/eval/`):**
   - Default quantized perspective **`(8×768 -> 768)x2 -> 8` SCReLU NNUE** (`UseNNUE = true`, 8
     horizontally-mirrored king buckets × 8 material-count output buckets, `QB = 128`) with a
     32-entry `[perspective][mirror][king_bucket]` **Finny Table**, 3-state lazy deferred
     incremental accumulators, single-pass fused delta+SCReLU evaluation (`smlal` on ARM64 NEON /
-    `vpmaddwd` on x86-64 AVX2, zero `unsafe`), 50-move urgency decay, an embedded Gen-9b Pure78
+    `vpmaddwd` on x86-64 AVX2, zero `unsafe`), material-phase NNUE eval scaling & 50-move urgency decay, an embedded Gen-9b Pure78
     self-play-trained network ([nnue_default.cnue](src/eval/nnue_default.cnue), `9.03 MiB` `CNUE`
     v3, `5.4 MiB` `.crate`, trained on **357M** globally shuffled Gen-7 + Gen-8 self-play positions
     for 200 superbatches at `wdl = 0.05` with `jw1912/bullet` CUDA), runtime loading (`EvalFile`),
