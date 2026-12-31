@@ -1393,6 +1393,14 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     0
                 };
 
+                let victim = if mv.is_en_passant() {
+                    Some(Piece::Pawn)
+                } else if mv.is_capture() {
+                    pos.piece_on(mv.to()).map(|(_, p)| p)
+                } else {
+                    None
+                };
+
                 let can_prune_candidate =
                     !is_root && !is_pv && !in_check && best_score > -MATE_BOUND;
                 let mut prune_if_not_check = false;
@@ -1438,24 +1446,37 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                                 prune_if_not_check = true;
                             }
                         }
-                    } else if self.config.use_see_pruning
-                        && mv.is_capture()
+                    } else if mv.is_capture()
                         && !mv.is_promotion()
-                        && depth <= SEE_PRUNE_MAX_DEPTH
-                        && !see_ge(pos, mv, -SEE_CAPTURE_MARGIN_PER_DEPTH * i32::from(depth))
+                        && let Some(v) = victim
                     {
-                        // 7b. Main-search SEE capture pruning.
-                        prune_if_not_check = true;
+                        let cap_hist = self.heuristics.capture_score(attacker, mv.to(), v);
+                        // 7b-i. Main-search capture futility pruning.
+                        if self.config.use_futility
+                            && depth <= 5
+                            && static_eval
+                                + SEE_VALUE[v.index()]
+                                + cap_hist / 16
+                                + 180
+                                + 120 * i32::from(depth)
+                                <= alpha
+                        {
+                            prune_if_not_check = true;
+                        }
+                        // 7b-ii. Main-search history-adjusted SEE capture pruning.
+                        if !prune_if_not_check
+                            && self.config.use_see_pruning
+                            && depth <= SEE_PRUNE_MAX_DEPTH
+                            && !see_ge(
+                                pos,
+                                mv,
+                                -SEE_CAPTURE_MARGIN_PER_DEPTH * i32::from(depth) - cap_hist / 32,
+                            )
+                        {
+                            prune_if_not_check = true;
+                        }
                     }
                 }
-
-                let victim = if mv.is_en_passant() {
-                    Some(Piece::Pawn)
-                } else if mv.is_capture() {
-                    pos.piece_on(mv.to()).map(|(_, p)| p)
-                } else {
-                    None
-                };
 
                 // 7c. Singular Extensions + Multi-Cut on promising TT moves (strictly capped per line).
                 let mut extension = 0i8;
