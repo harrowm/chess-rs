@@ -1236,7 +1236,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 }
                 if null_score >= beta && null_score < MATE_BOUND {
                     if depth < 12 || self.min_nmp_ply > 0 {
-                        return beta;
+                        return null_score;
                     }
                     let ver_depth = depth.saturating_sub(r);
                     self.min_nmp_ply = ply + (usize::from(ver_depth) * 3) / 4;
@@ -1247,7 +1247,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         return 0;
                     }
                     if ver_score >= beta {
-                        return beta;
+                        return ver_score;
                     }
                 }
             }
@@ -1360,7 +1360,12 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         } else {
             ContKey::NONE
         };
-        let cont = [prev1, prev2, prev4];
+        let prev6 = if ply >= 6 {
+            self.cont_keys[ply - 6]
+        } else {
+            ContKey::NONE
+        };
+        let cont = [prev1, prev2, prev4, prev6];
 
         let killers = self.heuristics.killers(ply);
         let counter = self.heuristics.countermove(prev_move);
@@ -1546,7 +1551,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 } else {
                     // 8. Late Move Reductions (LMR) for quiet moves and late non-PV captures.
                     let mut reduction = 0i32;
-                    let lmr_min_move = if is_pv { 3 } else { 2 };
+                    let lmr_min_move = if is_pv { 2 } else { 1 };
                     if self.config.use_lmr
                         && depth >= 3
                         && i >= lmr_min_move
