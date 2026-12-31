@@ -1636,20 +1636,31 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         true,
                         true,
                     );
+                    let mut re_depth = new_depth;
                     if s > alpha && reduction > 0 && !self.aborted {
-                        s = -self.pvs(
-                            pos,
-                            new_depth,
-                            ply + 1,
-                            -alpha - 1,
-                            -alpha,
-                            mv,
-                            true,
-                            !cut_node,
-                        );
+                        if best_score.abs() < MATE_BOUND {
+                            let do_deeper = s > best_score + 40 + 2 * i32::from(new_depth);
+                            let do_shallower = s < best_score + i32::from(new_depth);
+                            re_depth = (i32::from(new_depth) + i32::from(do_deeper)
+                                - i32::from(do_shallower))
+                            .clamp(1, (MAX_PLY - 2) as i32)
+                                as u8;
+                        }
+                        if re_depth > reduced_depth {
+                            s = -self.pvs(
+                                pos,
+                                re_depth,
+                                ply + 1,
+                                -alpha - 1,
+                                -alpha,
+                                mv,
+                                true,
+                                !cut_node,
+                            );
+                        }
                     }
                     if s > alpha && s < beta && !self.aborted {
-                        s = -self.pvs(pos, new_depth, ply + 1, -beta, -alpha, mv, true, false);
+                        s = -self.pvs(pos, re_depth, ply + 1, -beta, -alpha, mv, true, false);
                     }
                     s
                 };
