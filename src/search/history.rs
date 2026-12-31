@@ -120,6 +120,8 @@ pub struct HistoryTables {
     cont_corr: Box<[[i16; CONT_PREV_SLOTS]; 2]>,
     /// Two-ply followup continuation correction history indexed by `[us][prev2_color_piece_to]`.
     cont2_corr: Box<[[i16; CONT_PREV_SLOTS]; 2]>,
+    /// 2D continuation correction history indexed by `[prev2_color_piece_to][prev1_piece_to]` (576 KB).
+    cont_corr_2d: Box<[i16]>,
 }
 
 impl std::fmt::Debug for HistoryTables {
@@ -153,6 +155,7 @@ impl HistoryTables {
             major_corr: Box::new([[0i16; CORR_SIZE]; 2]),
             cont_corr: Box::new([[0i16; CONT_PREV_SLOTS]; 2]),
             cont2_corr: Box::new([[0i16; CONT_PREV_SLOTS]; 2]),
+            cont_corr_2d: vec![0i16; CONT_TABLE_LEN].into_boxed_slice(),
         }
     }
 
@@ -194,6 +197,7 @@ impl HistoryTables {
         for side in self.cont2_corr.iter_mut() {
             side.fill(0);
         }
+        self.cont_corr_2d.fill(0);
     }
 
     /// Halves history values and resets ply-indexed killers between moves in a game.
@@ -252,6 +256,9 @@ impl HistoryTables {
             for v in side.iter_mut() {
                 *v /= 2;
             }
+        }
+        for v in self.cont_corr_2d.iter_mut() {
+            *v /= 2;
         }
     }
 
@@ -481,7 +488,22 @@ impl HistoryTables {
         } else {
             i32::from(self.cont2_corr[c][usize::from(keys.prev2.0)])
         };
-        ((pawn * 4 + w_np * 3 + b_np * 3 + minor * 3 + major * 2 + cont1 * 2 + cont2) / (32 * 9))
+        let cont_pair = if !keys.prev1.is_none() && !keys.prev2.is_none() {
+            let idx = usize::from(keys.prev2.0) * CONT_CURR_SLOTS
+                + (usize::from(keys.prev1.0) % CONT_CURR_SLOTS);
+            i32::from(self.cont_corr_2d[idx])
+        } else {
+            0
+        };
+        ((pawn * 4
+            + w_np * 3
+            + b_np * 3
+            + minor * 3
+            + major * 2
+            + cont1 * 2
+            + cont2
+            + cont_pair * 3)
+            / (32 * 10))
             .clamp(-256, 256)
     }
 
@@ -527,6 +549,11 @@ impl HistoryTables {
                 depth,
                 diff,
             );
+            if !keys.prev1.is_none() {
+                let idx = usize::from(keys.prev2.0) * CONT_CURR_SLOTS
+                    + (usize::from(keys.prev1.0) % CONT_CURR_SLOTS);
+                update_corr_entry(&mut self.cont_corr_2d[idx], depth, diff);
+            }
         }
     }
 }
