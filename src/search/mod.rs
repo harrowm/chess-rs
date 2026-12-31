@@ -921,9 +921,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 }
             };
 
-            crate::eval::nnue::apply_fifty_move_decay(
+            crate::eval::nnue::scale_eval(
                 Accumulator::finalize_dots(white_dot + black_dot, bucket, net),
-                pos.halfmove_clock(),
+                pos,
             )
         } else {
             self.eval.evaluate(pos)
