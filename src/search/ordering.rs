@@ -90,6 +90,7 @@ pub struct MovePicker {
     killers: [Move; 2],
     counter: Move,
     special_idx: u8,
+    ply: usize,
     cont: [ContKey; 3],
     threats: Option<Bitboard>,
     pinned: Option<Bitboard>,
@@ -108,6 +109,7 @@ impl MovePicker {
         killers: [Move; 2],
         counter: Move,
         cont: [ContKey; 3],
+        ply: usize,
     ) -> Self {
         Self {
             stage: PickerStage::TtMove,
@@ -116,6 +118,7 @@ impl MovePicker {
             killers,
             counter,
             special_idx: 0,
+            ply,
             cont,
             threats: None,
             pinned: None,
@@ -276,7 +279,7 @@ impl MovePicker {
                     pos.generate_quiets_with_pinned(pinned, &mut scratch.moves);
                     let us = pos.side_to_move();
                     let threats = self.threats(pos);
-                    let qctx = history.quiet_ctx(us, pos.pawn_hash(), self.cont);
+                    let qctx = history.quiet_ctx(us, pos.pawn_hash(), self.cont, self.ply);
                     let mut write = 0usize;
                     let total = scratch.moves.len();
                     for read in 0..total {
@@ -526,6 +529,7 @@ mod tests {
             hist.killers(1),
             Move::NONE,
             [ContKey::NONE; 3],
+            1,
         );
         let mut picked = Vec::new();
         while let Some(pm) = picker.next(&pos, &hist, &mut scratch) {
@@ -548,6 +552,7 @@ mod tests {
             hist.killers(1),
             Move::NONE,
             [ContKey::NONE; 3],
+            1,
         );
         let mut picked_ex = Vec::new();
         while let Some(pm) = picker_ex.next(&pos, &hist, &mut scratch) {
@@ -593,6 +598,7 @@ mod tests {
             hist.killers(1),
             Move::NONE,
             [ContKey::NONE; 3],
+            1,
         );
         let first = picker_skip.next(&pos, &hist, &mut scratch).unwrap().mv;
         assert_eq!(first, tt_mv);

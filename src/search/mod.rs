@@ -1401,7 +1401,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
 
         let killers = self.heuristics.killers(ply);
         let counter = self.heuristics.countermove(prev_move);
-        let mut picker = MovePicker::new(tt_move, excluded, killers, counter, cont);
+        let mut picker = MovePicker::new(tt_move, excluded, killers, counter, cont, ply);
         let mut best_score = -INFINITY;
         let mut best_move = Move::NONE;
         let mut quiet_count = 0usize;
@@ -1681,10 +1681,12 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                                 self.heuristics.update_quiet_all(
                                     us, pawn_hash, mv, attacker, threats, cont, bonus,
                                 );
+                                self.heuristics.update_low_ply(ply, mv, bonus);
                                 for &(failed_q, failed_p) in &scratch.quiets_tried[..quiet_count] {
                                     self.heuristics.update_quiet_all(
                                         us, pawn_hash, failed_q, failed_p, threats, cont, -bonus,
                                     );
+                                    self.heuristics.update_low_ply(ply, failed_q, -bonus);
                                 }
                             } else if let Some(v) = victim {
                                 self.heuristics.update_capture(attacker, mv.to(), v, bonus);

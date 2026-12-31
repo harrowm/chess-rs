@@ -26,6 +26,9 @@ const PAWN_HIST_MASK: usize = PAWN_HIST_BUCKETS - 1;
 const PAWN_HIST_SLOTS: usize = 2 * 6 * 64;
 const PAWN_HIST_LEN: usize = PAWN_HIST_BUCKETS * PAWN_HIST_SLOTS;
 
+/// Number of shallow plies tracked by dedicated low-ply quiet history (`4 * 64 * 64 * 2B = 32 KB`).
+const LOW_PLY_MAX: usize = 4;
+
 /// Compact key `(color, piece, to)` identifying a prior move for 1-ply / 2-ply continuation history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContKey(u16);
@@ -67,6 +70,7 @@ pub struct QuietHistoryCtx<'a> {
     cont0: Option<&'a [i16]>,
     cont1: Option<&'a [i16]>,
     cont2: Option<&'a [i16]>,
+    low_ply: Option<&'a [[i16; 64]; 64]>,
 }
 
 impl QuietHistoryCtx<'_> {
@@ -74,11 +78,12 @@ impl QuietHistoryCtx<'_> {
     #[inline]
     #[must_use]
     pub fn score(&self, mv: Move, piece: Piece, threats: Bitboard) -> i32 {
+        let from = mv.from().index();
         let to = mv.to().index();
         let th = (usize::from(threats.contains(mv.from())) << 1)
             | usize::from(threats.contains(mv.to()));
         let pt = piece.index() * 64 + to;
-        let mut s = i32::from(self.butterfly[mv.from().index()][to][th]) + i32::from(self.pawn[pt]);
+        let mut s = i32::from(self.butterfly[from][to][th]) + i32::from(self.pawn[pt]);
         if let Some(c) = self.cont0 {
             s += i32::from(c[pt]);
         }
@@ -87,6 +92,9 @@ impl QuietHistoryCtx<'_> {
         }
         if let Some(c) = self.cont2 {
             s += i32::from(c[pt]) / 2;
+        }
+        if let Some(lp) = self.low_ply {
+            s += i32::from(lp[from][to]) * 2;
         }
         s
     }
@@ -120,6 +128,8 @@ pub struct HistoryTables {
     cont_corr: Box<[[i16; CONT_PREV_SLOTS]; 2]>,
     /// Two-ply followup continuation correction history indexed by `[us][prev2_color_piece_to]`.
     cont2_corr: Box<[[i16; CONT_PREV_SLOTS]; 2]>,
+    /// Shallow-ply quiet history indexed by `[ply < 4][from][to]` (32 KB).
+    low_ply_hist: Box<[[[i16; 64]; 64]; LOW_PLY_MAX]>,
 }
 
 impl std::fmt::Debug for HistoryTables {
@@ -153,6 +163,7 @@ impl HistoryTables {
             major_corr: Box::new([[0i16; CORR_SIZE]; 2]),
             cont_corr: Box::new([[0i16; CONT_PREV_SLOTS]; 2]),
             cont2_corr: Box::new([[0i16; CONT_PREV_SLOTS]; 2]),
+            low_ply_hist: Box::new([[[0i16; 64]; 64]; LOW_PLY_MAX]),
         }
     }
 
@@ -193,6 +204,11 @@ impl HistoryTables {
         }
         for side in self.cont2_corr.iter_mut() {
             side.fill(0);
+        }
+        for ply_tbl in self.low_ply_hist.iter_mut() {
+            for row in ply_tbl.iter_mut() {
+                row.fill(0);
+            }
         }
     }
 
@@ -251,6 +267,11 @@ impl HistoryTables {
         for side in self.cont2_corr.iter_mut() {
             for v in side.iter_mut() {
                 *v /= 2;
+            }
+        }
+        for ply_tbl in self.low_ply_hist.iter_mut() {
+            for row in ply_tbl.iter_mut() {
+                row.fill(0);
             }
         }
     }
@@ -397,8 +418,19 @@ impl HistoryTables {
         self.update_continuation(cont[2], piece, mv.to(), bonus / 2);
     }
 
-    /// Pre-slices butterfly, pawn, and 1/2/4-ply continuation tables once per node for fast
-    /// batch quiet-move scoring in `MovePicker::GenerateQuiets`.
+    /// Updates shallow-ply quiet history (`ply < 4`) with gravity dampening.
+    #[inline]
+    pub fn update_low_ply(&mut self, ply: usize, mv: Move, bonus: i32) {
+        if ply < LOW_PLY_MAX {
+            apply_gravity(
+                &mut self.low_ply_hist[ply][mv.from().index()][mv.to().index()],
+                bonus,
+            );
+        }
+    }
+
+    /// Pre-slices butterfly, pawn, 1/2/4-ply continuation, and low-ply tables once per node for
+    /// fast batch quiet-move scoring in `MovePicker::GenerateQuiets`.
     #[inline]
     #[must_use]
     pub fn quiet_ctx(
@@ -406,6 +438,7 @@ impl HistoryTables {
         color: Color,
         pawn_hash: u64,
         cont: [ContKey; 3],
+        ply: usize,
     ) -> QuietHistoryCtx<'_> {
         let bucket = (pawn_hash as usize) & PAWN_HIST_MASK;
         let pawn_base = bucket * PAWN_HIST_SLOTS + color.index() * CONT_CURR_SLOTS;
@@ -423,6 +456,7 @@ impl HistoryTables {
             cont0: cont_slice(cont[0]),
             cont1: cont_slice(cont[1]),
             cont2: cont_slice(cont[2]),
+            low_ply: (ply < LOW_PLY_MAX).then(|| &self.low_ply_hist[ply]),
         }
     }
 
