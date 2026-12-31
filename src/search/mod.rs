@@ -1777,26 +1777,32 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             return self.eval_pos(pos, ply);
         }
 
+        let is_pv = beta - alpha > 1;
+        let orig_alpha = alpha;
         let in_check = pos.in_check();
         let hash = pos.hash();
         let mut tt_move = Move::NONE;
         let mut tt_eval = None;
+        let mut tt_hit = false;
         let mut tt_hit_score = None;
-        let mut tt_pv = beta - alpha > 1;
+        let mut tt_pv = is_pv;
         if self.config.use_tt
             && let Some(hit) = self.tt.probe(hash, ply)
         {
+            tt_hit = true;
             tt_move = hit.best_move;
             tt_eval = hit.static_eval;
             tt_pv |= hit.tt_pv;
             if hit.score.abs() < MATE_BOUND {
                 tt_hit_score = Some((hit.score, hit.bound));
             }
-            match hit.bound {
-                Bound::Exact => return hit.score,
-                Bound::Lower if hit.score >= beta => return hit.score,
-                Bound::Upper if hit.score <= alpha => return hit.score,
-                _ => {}
+            if !is_pv {
+                match hit.bound {
+                    Bound::Exact => return hit.score,
+                    Bound::Lower if hit.score >= beta => return hit.score,
+                    Bound::Upper if hit.score <= alpha => return hit.score,
+                    _ => {}
+                }
             }
         }
 
@@ -1839,6 +1845,18 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 }
             }
             if sp >= beta {
+                if self.config.use_tt && !tt_hit && sp.abs() < MATE_BOUND {
+                    self.tt.store(
+                        hash,
+                        ply,
+                        Move::NONE,
+                        sp,
+                        raw_sp_eval,
+                        0,
+                        Bound::Lower,
+                        tt_pv,
+                    );
+                }
                 return sp;
             }
             if sp > alpha {
@@ -1974,6 +1992,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         if self.config.use_tt && !self.aborted && q_result.abs() < MATE_BOUND {
             let bound = if q_result >= beta {
                 Bound::Lower
+            } else if q_result > orig_alpha {
+                Bound::Exact
             } else {
                 Bound::Upper
             };
