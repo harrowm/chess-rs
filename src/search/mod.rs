@@ -1691,6 +1691,34 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             };
         }
 
+        // Reward exact PV best moves that improved alpha without causing a beta cutoff.
+        if !self.aborted
+            && depth >= 2
+            && best_score > orig_alpha
+            && best_score < beta
+            && !best_move.is_none()
+        {
+            let pv_bonus = history_bonus(depth) / 2;
+            let attacker = pos
+                .piece_on(best_move.from())
+                .map_or(Piece::Pawn, |(_, p)| p);
+            if !best_move.is_capture() && !best_move.is_promotion() {
+                let threats = picker.threats(pos);
+                self.heuristics
+                    .update_quiet_all(us, pawn_hash, best_move, attacker, threats, cont, pv_bonus);
+            } else if best_move.is_capture() {
+                let victim = if best_move.is_en_passant() {
+                    Some(Piece::Pawn)
+                } else {
+                    pos.piece_on(best_move.to()).map(|(_, p)| p)
+                };
+                if let Some(v) = victim {
+                    self.heuristics
+                        .update_capture(attacker, best_move.to(), v, pv_bonus);
+                }
+            }
+        }
+
         if self.config.use_tt && excluded.is_none() && !self.aborted {
             let bound = if best_score <= orig_alpha {
                 Bound::Upper

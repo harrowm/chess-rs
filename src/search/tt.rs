@@ -189,17 +189,19 @@ impl TranspositionTable {
 
         let existing_data = slot.data.load(Ordering::Relaxed);
         let mut mv_to_store = best_move;
+        let mut pv_to_store = tt_pv;
         if existing_data != 0 {
             let existing_key = slot.key_xor_data.load(Ordering::Relaxed) ^ existing_data;
-            let (old_mv, _, _, old_depth, _, _old_pv, old_age) = unpack(existing_data);
+            let (old_mv, _, _, old_depth, _, old_pv, old_age) = unpack(existing_data);
             if depth == 0 && old_age == curr_age && old_depth >= 1 {
                 return;
             }
             if existing_key == hash {
-                // Preserve an existing move if this upper-bound store has no best move.
+                // Preserve an existing move and PV flag on same-position updates.
                 if mv_to_store.is_none() {
                     mv_to_store = old_mv;
                 }
+                pv_to_store |= old_pv;
                 if bound != Bound::Exact && depth + 2 < old_depth && old_age == curr_age {
                     return;
                 }
@@ -220,7 +222,7 @@ impl TranspositionTable {
             eval_i16,
             depth,
             bound,
-            tt_pv,
+            pv_to_store,
             curr_age,
         );
         slot.data.store(packed, Ordering::Relaxed);
