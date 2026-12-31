@@ -3,7 +3,7 @@
 ![Tests](badges/tests.svg)
 ![Coverage](badges/coverage.svg)
 
-A highly efficient, clean-room UCI chess engine written in pure safe Rust (`#![forbid(unsafe_code)]`) — rated **`~3593` CCRL Blitz (1-CPU)** / **`~3710+` (4-CPU Lazy SMP)**.
+A highly efficient, clean-room UCI chess engine written in pure safe Rust (`#![forbid(unsafe_code)]`) — calibrated at **`3612 ± 10` CCRL Blitz (1-CPU)** / **`~3730+` (4-CPU Lazy SMP)**.
 
 `chess-rs` is a **headless backend chess engine** — it has no built-in graphical board of its own
 and instead communicates over the standard **UCI (Universal Chess Interface)** protocol so you can
@@ -12,9 +12,9 @@ BanksiaGUI, Nibbler, or a Lichess bot.
 
 ## Estimated Playing Strength
 
-- **1-CPU CCRL Blitz Calibration (`Threads = 1`, `Hash = 16 MB`, `8+0.08s`, 3,024 disjoint UHO games):**
-  **`3573 ± 9` CCRL Blitz anchored** (`+142.48 ± 9.11 Elo` vs `Stash v37.0` ~3431: `W: 1604, L: 429, D: 991 (69.43%)`, `Ptnml [11, 95, 445, 630, 331]`, `LOS 100.0%` after Gen-8 `8kb HL=768 SCReLU` NNUE + Stage 13C `+24%` NPS speedups), plus **`+13.90 ± 10.39 Elo`** (Stage 13E-1 256-bucket Pawn History, `LOS 99.57%`) and **`+6.01 ± 6.45 Elo`** (Stage 13F-1 Minor/Major + 2-Ply Continuation Correction History, `LOS 96.60%`, 3,240 games) → **`~3593` est. 1-CPU CCRL Blitz**
-- **4-CPU (`Threads = 4`, Lazy SMP):** **~3710+ CCRL Blitz** *(1-CPU reaches `~3593`; Lazy SMP adds `+115–145 Elo` on 4 cores)*
+- **1-CPU CCRL Blitz Calibration (`v0.6.0`, `Threads = 1`, `Hash = 16 MB`, `8+0.08s`, 3,000 disjoint UHO games across 20 AVX2 runners):**
+  **`3612 ± 10` CCRL Blitz anchored** (`+180.65 ± 9.88 Elo` vs `Stash v37.0` ~3431: `W: 1775, L: 342, D: 883 (73.88%)`, `Ptnml [6, 75, 338, 642, 439]`, `LOS 100.0%`) — powered by the **`8kb HL=768` Gen-9b Pure78 (`357M`, `wdl=0.05`, `sb=200`) SCReLU NNUE**, **Stage 14 pure safe-Rust fused delta+SCReLU & `CheckInfo` NPS speedups** (`+14.2%` AVX2 / `+22.8%` Apple Silicon, `+20.7 Elo`), and **Stage 13H-4 `MovePicker::skip_quiets()` + QSearch evasion ordering** (`+11.9 Elo`).
+- **4-CPU (`Threads = 4`, Lazy SMP):** **~3730+ CCRL Blitz** *(1-CPU calibrates at `3612 ± 10`; Lazy SMP adds `+115–145 Elo` on 4 cores)*
 - Adding a Polyglot opening book (`gm2001.bin`) pushes practical game strength higher still. See [docs/benchmarks.md](docs/benchmarks.md) for the full milestone-by-milestone progression.
 
 ## Playing in En Croissant
@@ -44,26 +44,28 @@ BanksiaGUI, Nibbler, or a Lichess bot.
   on Kiwipete Perft 5 and **435M NPS** on Startpos Perft 6 in pure safe Rust.
 - **Modern alpha-beta search (`src/search/`):** Principal Variation Search (PVS), tight NNUE
   aspiration windows (`delta = 14`, fail-high depth reduction), lockless 16-byte XOR-verified
-  Transposition Table with 1-bit `tt_pv` tracking and depth-0 quiescence storage, Static Exchange
-  Evaluation (SEE), staged lazy `MovePicker` with LIFO-pooled zero-`memset` `PlyScratch` buffers
-  (TT, lazy-SEE good captures, killers, countermove, butterfly + 1/2/4-ply continuation history
-  with linear depth bonus, capture history with malus), persistent cross-move history tables,
-  residual gravity multi-factor static-eval correction history (`CorrHist`), check extensions,
+  Transposition Table with 1-bit `tt_pv` tracking and depth-0 quiescence storage, early-exit
+  Static Exchange Evaluation (`see_ge`), lazy `CheckInfo` direct/discovered check detection,
+  staged lazy `MovePicker` with `skip_quiets()` LMP cutoff, QSearch check-evasion ordering, and
+  LIFO-pooled zero-`memset` `PlyScratch` buffers (TT, lazy-SEE good captures, killers, countermove,
+  butterfly + 256-bucket pawn history + 1/2/4-ply continuation history with linear depth bonus,
+  capture history with malus), persistent cross-move history tables, residual gravity multi-factor
+  static-eval correction history (`CorrHist`: pawn, white/black non-pawn, minor/major, 1-ply & 2-ply
+  continuation), check extensions,
   per-line-capped Singular Extensions (single & double) & Multi-Cut, ProbCut, RFP, razoring, NMP,
   IIR, cut-node/TT-capture/capture LMR, LMP, LMR-depth futility/history/SEE quiet pruning,
   clock-neutral node-TM, and **Lazy SMP** multi-threading (`Threads` UCI option).
 - **Flexible evaluation (`src/eval/`):**
-  - Default quantized perspective **`(8×768 -> 512)x2 -> 8` SCReLU NNUE** (`UseNNUE = true`, 8
+  - Default quantized perspective **`(8×768 -> 768)x2 -> 8` SCReLU NNUE** (`UseNNUE = true`, 8
     horizontally-mirrored king buckets × 8 material-count output buckets, `QB = 128`) with a
-    32-entry `[perspective][mirror][king_bucket]` **Finny Table** and 3-state lazy deferred
-    incremental accumulators, portable `i16 -> i32` chunked auto-vectorized SCReLU (`smlal` on
-    ARM64 NEON / `vpmaddwd` on x86-64 AVX2, zero `unsafe`), 50-move urgency decay, an embedded
-    Stage 10C self-play-trained network ([nnue_default.cnue](src/eval/nnue_default.cnue),
-    `6.02 MiB` `CNUE` v3, trained on **236.60M** globally shuffled Gen-6 + Gen-7 self-play
-    positions generated across GitHub Actions + CircleCI and trained for 100 superbatches at
-    `wdl = 0.08` with `jw1912/bullet` CUDA on Kaggle Tesla T4 GPU), runtime loading (`EvalFile`),
+    32-entry `[perspective][mirror][king_bucket]` **Finny Table**, 3-state lazy deferred
+    incremental accumulators, single-pass fused delta+SCReLU evaluation (`smlal` on ARM64 NEON /
+    `vpmaddwd` on x86-64 AVX2, zero `unsafe`), 50-move urgency decay, an embedded Gen-9b Pure78
+    self-play-trained network ([nnue_default.cnue](src/eval/nnue_default.cnue), `9.03 MiB` `CNUE`
+    v3, `5.4 MiB` `.crate`, trained on **357M** globally shuffled Gen-7 + Gen-8 self-play positions
+    for 200 superbatches at `wdl = 0.05` with `jw1912/bullet` CUDA), runtime loading (`EvalFile`),
     a pure-Rust multi-threaded **parallel factorized AdamW NNUE trainer** (`chess-rs train-nnue`),
-    a Kaggle GPU CUDA trainer (`kaggle/bullet/`), and sharded CI datagen workflows
+    Kaggle/Colab GPU CUDA trainers (`kaggle/bullet/`), and sharded CI datagen workflows
     ([.github/workflows/train-nnue.yml](.github/workflows/train-nnue.yml),
     [.circleci/config.yml](.circleci/config.yml)).
   - Selectable **Tapered HCE** (`UseNNUE = false`) with jointly 818-parameter Texel-tuned PST+HCE
