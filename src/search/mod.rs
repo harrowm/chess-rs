@@ -1155,11 +1155,15 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         } else {
             tt_eval.unwrap_or_else(|| self.eval_pos(pos, ply))
         };
+        let corr_val = if in_check {
+            0
+        } else {
+            self.heuristics.eval_correction(us, corr_keys)
+        };
         let corrected_eval = if in_check {
             -INFINITY
         } else {
-            (raw_eval + self.heuristics.eval_correction(us, corr_keys))
-                .clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
+            (raw_eval + corr_val).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
         };
         self.static_evals[ply] = corrected_eval;
         let improving = if in_check {
@@ -1171,6 +1175,10 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         } else {
             false
         };
+        let opponent_worsening = !in_check
+            && ply >= 1
+            && self.static_evals[ply - 1] != -INFINITY
+            && corrected_eval + self.static_evals[ply - 1] > 1;
 
         // Refine static eval using a tighter TT bound when available (improves pruning precision).
         let mut static_eval = corrected_eval;
@@ -1188,7 +1196,10 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             // 1. Reverse Futility Pruning (Static Null Move Pruning).
             if self.config.use_rfp && depth <= RFP_MAX_DEPTH {
                 let eff_depth = i32::from(depth) - i32::from(improving);
-                let margin = RFP_MARGIN_PER_DEPTH * eff_depth.max(0) + 25 * i32::from(tt_pv);
+                let margin = RFP_MARGIN_PER_DEPTH * eff_depth.max(0)
+                    + 25 * i32::from(tt_pv)
+                    + corr_val.abs() / 2
+                    - 20 * i32::from(opponent_worsening);
                 if static_eval - margin >= beta {
                     return static_eval;
                 }
@@ -1557,6 +1568,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                             reduction = lmr_reduction(depth, i + 1);
                             if tt_pv {
                                 reduction -= 1;
+                                if matches!(tt_bound, Some(Bound::Upper)) {
+                                    reduction += 1;
+                                }
                             }
                             if !is_pv && !improving {
                                 reduction += 1;
@@ -1570,6 +1584,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                                 reduction += 1;
                             }
                             if is_killer_or_counter {
+                                reduction -= 1;
+                            }
+                            if corr_val.abs() > 80 {
                                 reduction -= 1;
                             }
                             reduction -= quiet_hist / 8192;
