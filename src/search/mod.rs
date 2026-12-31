@@ -28,8 +28,8 @@ use crate::search::params::{
     FUTILITY_BASE, FUTILITY_MAX_DEPTH, FUTILITY_PER_DEPTH, HISTORY_PRUNE_MARGIN,
     HISTORY_PRUNE_MAX_DEPTH, IIR_MIN_DEPTH, LMP_MAX_DEPTH, NMP_MIN_DEPTH, PROBCUT_MARGIN,
     PROBCUT_MIN_DEPTH, RAZOR_MARGIN, RAZOR_MAX_DEPTH, RFP_MARGIN_PER_DEPTH, RFP_MAX_DEPTH,
-    SEE_CAPTURE_MARGIN_PER_DEPTH, SEE_PRUNE_MAX_DEPTH, SEE_QUIET_MARGIN_SQ,
-    SINGULAR_MARGIN_PER_DEPTH, SINGULAR_MIN_DEPTH, lmp_threshold, lmr_reduction,
+    SEE_CAPTURE_MARGIN_PER_DEPTH, SEE_PRUNE_MAX_DEPTH, SEE_QUIET_MARGIN_SQ, SINGULAR_MIN_DEPTH,
+    lmp_threshold, lmr_reduction,
 };
 use crate::search::see::{SEE_VALUE, see_ge};
 use crate::search::tt::{Bound, TranspositionTable};
@@ -1473,8 +1473,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                     && parent_se < 4
                     && ply < MAX_PLY - 8
                 {
-                    let singular_beta = (tt_score - SINGULAR_MARGIN_PER_DEPTH * i32::from(depth))
-                        .max(-MATE_BOUND + 1);
+                    let singular_margin = (1 + i32::from(tt_pv && !is_pv)) * i32::from(depth);
+                    let singular_beta = (tt_score - singular_margin).max(-MATE_BOUND + 1);
                     let singular_depth = (depth - 1) / 2;
                     self.history_hashes.pop();
                     self.excluded_moves[ply] = mv;
