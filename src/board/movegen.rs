@@ -6,7 +6,8 @@
 
 use crate::board::Position;
 use crate::board::attacks::{
-    between, bishop_attacks, king_attacks, knight_attacks, line, pawn_attacks, rook_attacks,
+    between, bishop_attacks, bishop_empty_rays, king_attacks, knight_attacks, line, pawn_attacks,
+    rook_attacks, rook_empty_rays,
 };
 use crate::board::bitboard::Bitboard;
 use crate::board::moves::{Move, MoveList, flag};
@@ -15,6 +16,47 @@ use crate::board::types::{CastlingRights, Color, Piece, Square};
 const GEN_ALL: u8 = 0;
 const GEN_CAPTURES: u8 = 1;
 const GEN_QUIETS: u8 = 2;
+
+#[inline]
+const fn active_pawns_for_mode(
+    mode: u8,
+    us: Color,
+    pawns: Bitboard,
+    empty: Bitboard,
+    promo_rank: Bitboard,
+    cap_mask: Bitboard,
+    check_mask: Bitboard,
+) -> Bitboard {
+    if mode == GEN_CAPTURES {
+        match us {
+            Color::White => Bitboard(
+                (pawns.0 & (cap_mask.south_east().0 | cap_mask.south_west().0))
+                    | (pawns.0 & promo_rank.0 & Bitboard(empty.0 & check_mask.0).south().0),
+            ),
+            Color::Black => Bitboard(
+                (pawns.0 & (cap_mask.north_east().0 | cap_mask.north_west().0))
+                    | (pawns.0 & promo_rank.0 & Bitboard(empty.0 & check_mask.0).north().0),
+            ),
+        }
+    } else if mode == GEN_QUIETS {
+        match us {
+            Color::White => Bitboard(
+                (pawns.0 & empty.south().0)
+                    | (pawns.0
+                        & promo_rank.0
+                        & (cap_mask.south_east().0 | cap_mask.south_west().0)),
+            ),
+            Color::Black => Bitboard(
+                (pawns.0 & empty.north().0)
+                    | (pawns.0
+                        & promo_rank.0
+                        & (cap_mask.north_east().0 | cap_mask.north_west().0)),
+            ),
+        }
+    } else {
+        pawns
+    }
+}
 
 #[inline]
 const fn move_flag<const MODE: u8>(enemy: Bitboard, to: Square) -> u16 {
@@ -64,6 +106,7 @@ impl Position {
 
     /// Returns `true` iff `mv` is a strictly legal move in the current position, without
     /// generating the full move list (used for staged TT / killer / countermove picking).
+    #[inline(never)]
     #[must_use]
     pub fn is_legal(&self, mv: Move) -> bool {
         if mv.is_none() {
@@ -305,6 +348,9 @@ impl Position {
         // 7. Diagonal sliders (bishops + queens).
         let diag_sliders = self.piece_bb(us, Piece::Bishop) | self.piece_bb(us, Piece::Queen);
         for from in diag_sliders {
+            if MODE == GEN_CAPTURES && (bishop_empty_rays(from) & target_mask).is_empty() {
+                continue;
+            }
             let mut targets = bishop_attacks(from, occ) & target_mask;
             if pinned.contains(from) {
                 targets &= line(ksq, from);
@@ -317,6 +363,9 @@ impl Position {
         // 8. Orthogonal sliders (rooks + queens).
         let ortho_sliders = self.piece_bb(us, Piece::Rook) | self.piece_bb(us, Piece::Queen);
         for from in ortho_sliders {
+            if MODE == GEN_CAPTURES && (rook_empty_rays(from) & target_mask).is_empty() {
+                continue;
+            }
             let mut targets = rook_attacks(from, occ) & target_mask;
             if pinned.contains(from) {
                 targets &= line(ksq, from);
@@ -391,8 +440,11 @@ impl Position {
             Color::White => (Bitboard::RANK_7, Bitboard::RANK_2, 8),
             Color::Black => (Bitboard::RANK_2, Bitboard::RANK_7, -8),
         };
+        let cap_mask = enemy & check_mask;
+        let active_pawns =
+            active_pawns_for_mode(MODE, us, pawns, empty, promo_rank, cap_mask, check_mask);
 
-        for from in pawns {
+        for from in active_pawns {
             let pin_mask = if pinned.contains(from) {
                 line(ksq, from)
             } else {

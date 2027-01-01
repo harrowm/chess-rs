@@ -18,8 +18,13 @@ struct MagicEntry {
     offset: usize,
 }
 
-/// Complete precomputed attack tables.
-struct AttackTables {
+const ROOK_TABLE_SIZE: usize = 131_072; // 1 << 17 (>= 102,400)
+const ROOK_TABLE_MASK: usize = ROOK_TABLE_SIZE - 1;
+const BISHOP_TABLE_SIZE: usize = 8_192; // 1 << 13 (>= 5,248)
+const BISHOP_TABLE_MASK: usize = BISHOP_TABLE_SIZE - 1;
+
+/// Compile-time precomputed leaper, ray, geometry, and magic-metadata tables (zero `LazyLock`).
+struct ConstAttackTables {
     pawn: [[Bitboard; 64]; 2],
     knight: [Bitboard; 64],
     king: [Bitboard; 64],
@@ -28,12 +33,17 @@ struct AttackTables {
     rook_empty: [Bitboard; 64],
     bishop_empty: [Bitboard; 64],
     rook_magics: [MagicEntry; 64],
-    rook_attacks: Vec<Bitboard>,
     bishop_magics: [MagicEntry; 64],
-    bishop_attacks: Vec<Bitboard>,
 }
 
-static TABLES: LazyLock<AttackTables> = LazyLock::new(AttackTables::init);
+/// Heap-allocated power-of-two magic slider lookup tables (masked indexing eliminates bounds checks).
+struct MagicSliderTables {
+    rook_attacks: Box<[Bitboard; ROOK_TABLE_SIZE]>,
+    bishop_attacks: Box<[Bitboard; BISHOP_TABLE_SIZE]>,
+}
+
+static CONST_TABLES: ConstAttackTables = ConstAttackTables::init();
+static MAGIC_TABLES: LazyLock<MagicSliderTables> = LazyLock::new(MagicSliderTables::init);
 
 /// Precomputed clean-room collision-free magic multipliers (generated deterministically from
 /// SplitMix64 seed `0x5A17_F00D_CAFE_BEEF`), eliminating ~200ms runtime search on startup.
@@ -172,14 +182,16 @@ const BISHOP_MAGICS: [u64; 64] = [
 ];
 
 /// Reference ray-walk sliding attacks (used to populate and verify Magic Bitboard tables).
-fn sliding_attacks_slow(sq: Square, occ: Bitboard, dirs: &[(i8, i8)]) -> Bitboard {
+const fn sliding_attacks_slow(sq: Square, occ: Bitboard, dirs: &[(i8, i8); 4]) -> Bitboard {
     let mut attacks = 0u64;
-    let f0 = sq.file() as i8;
-    let r0 = sq.rank() as i8;
-    for &(df, dr) in dirs {
+    let f0 = (sq.raw() & 7) as i8;
+    let r0 = (sq.raw() >> 3) as i8;
+    let mut d = 0;
+    while d < 4 {
+        let (df, dr) = dirs[d];
         let mut f = f0 + df;
         let mut r = r0 + dr;
-        while (0..8).contains(&f) && (0..8).contains(&r) {
+        while f >= 0 && f < 8 && r >= 0 && r < 8 {
             let bit = 1u64 << ((r as u8) * 8 + (f as u8));
             attacks |= bit;
             if (occ.0 & bit) != 0 {
@@ -188,43 +200,55 @@ fn sliding_attacks_slow(sq: Square, occ: Bitboard, dirs: &[(i8, i8)]) -> Bitboar
             f += df;
             r += dr;
         }
+        d += 1;
     }
     Bitboard(attacks)
 }
 
 /// Relevant blocker mask for a rook on `sq` (excludes outer board edges along each ray).
-fn rook_mask(sq: Square) -> u64 {
+const fn rook_mask(sq: Square) -> u64 {
     let mut mask = 0u64;
-    let f0 = sq.file();
-    let r0 = sq.rank();
-    for r in (r0 + 1)..7 {
+    let f0 = sq.raw() & 7;
+    let r0 = sq.raw() >> 3;
+    let mut r = r0 + 1;
+    while r < 7 {
         mask |= 1u64 << (r * 8 + f0);
+        r += 1;
     }
-    for r in 1..r0 {
+    let mut r = 1;
+    while r < r0 {
         mask |= 1u64 << (r * 8 + f0);
+        r += 1;
     }
-    for f in (f0 + 1)..7 {
+    let mut f = f0 + 1;
+    while f < 7 {
         mask |= 1u64 << (r0 * 8 + f);
+        f += 1;
     }
-    for f in 1..f0 {
+    let mut f = 1;
+    while f < f0 {
         mask |= 1u64 << (r0 * 8 + f);
+        f += 1;
     }
     mask
 }
 
 /// Relevant blocker mask for a bishop on `sq` (excludes board edges).
-fn bishop_mask(sq: Square) -> u64 {
+const fn bishop_mask(sq: Square) -> u64 {
     let mut mask = 0u64;
-    let f0 = sq.file() as i8;
-    let r0 = sq.rank() as i8;
-    for &(df, dr) in &[(1i8, 1i8), (1, -1), (-1, 1), (-1, -1)] {
+    let f0 = (sq.raw() & 7) as i8;
+    let r0 = (sq.raw() >> 3) as i8;
+    let mut d = 0;
+    while d < 4 {
+        let (df, dr) = BISHOP_DIRS[d];
         let mut f = f0 + df;
         let mut r = r0 + dr;
-        while (1..7).contains(&f) && (1..7).contains(&r) {
+        while f >= 1 && f < 7 && r >= 1 && r < 7 {
             mask |= 1u64 << ((r as u8) * 8 + (f as u8));
             f += df;
             r += dr;
         }
+        d += 1;
     }
     mask
 }
@@ -232,23 +256,21 @@ fn bishop_mask(sq: Square) -> u64 {
 const ROOK_DIRS: [(i8, i8); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 const BISHOP_DIRS: [(i8, i8); 4] = [(1, 1), (1, -1), (-1, 1), (-1, -1)];
 
-/// Builds plain magic table for either rooks or bishops across all 64 squares in one pass.
-fn build_magic_table(is_rook: bool) -> ([MagicEntry; 64], Vec<Bitboard>) {
+const fn build_magic_entries(is_rook: bool) -> [MagicEntry; 64] {
     let mut entries = [MagicEntry {
         mask: 0,
         magic: 0,
         shift: 0,
         offset: 0,
     }; 64];
-    let mut table = Vec::with_capacity(if is_rook { 102_400 } else { 5_248 });
-    let dirs = if is_rook { &ROOK_DIRS } else { &BISHOP_DIRS };
     let magics = if is_rook {
         &ROOK_MAGICS
     } else {
         &BISHOP_MAGICS
     };
-
-    for idx in 0..64u8 {
+    let mut offset = 0usize;
+    let mut idx = 0u8;
+    while idx < 64 {
         let sq = Square::new(idx);
         let mask = if is_rook {
             rook_mask(sq)
@@ -258,114 +280,110 @@ fn build_magic_table(is_rook: bool) -> ([MagicEntry; 64], Vec<Bitboard>) {
         let bits = mask.count_ones();
         let size = 1usize << bits;
         let shift = 64 - bits;
-        let magic = magics[idx as usize];
-        let offset = table.len();
-        table.resize(offset + size, Bitboard::EMPTY);
-
-        let mut sub = 0u64;
-        loop {
-            let slot = (sub.wrapping_mul(magic) >> shift) as usize;
-            table[offset + slot] = sliding_attacks_slow(sq, Bitboard(sub), dirs);
-            sub = sub.wrapping_sub(mask) & mask;
-            if sub == 0 {
-                break;
-            }
-        }
-
         entries[idx as usize] = MagicEntry {
             mask,
-            magic,
+            magic: magics[idx as usize],
             shift,
             offset,
         };
+        offset += size;
+        idx += 1;
     }
-
-    (entries, table)
+    entries
 }
 
-impl AttackTables {
-    fn init() -> Self {
+impl ConstAttackTables {
+    const fn init() -> Self {
         let mut pawn = [[Bitboard::EMPTY; 64]; 2];
         let mut knight = [Bitboard::EMPTY; 64];
         let mut king = [Bitboard::EMPTY; 64];
+        const KNIGHT_DIRS: [(i8, i8); 8] = [
+            (1, 2),
+            (2, 1),
+            (2, -1),
+            (1, -2),
+            (-1, -2),
+            (-2, -1),
+            (-2, 1),
+            (-1, 2),
+        ];
 
-        for idx in 0..64u8 {
-            let sq = Square::new(idx);
-            let bb = sq.bitboard();
-            pawn[Color::White.index()][sq.index()] = bb.north_west() | bb.north_east();
-            pawn[Color::Black.index()][sq.index()] = bb.south_west() | bb.south_east();
+        let mut idx = 0u8;
+        while idx < 64 {
+            let bit = 1u64 << idx;
+            let not_a = Bitboard::NOT_FILE_A.0;
+            let not_h = Bitboard::NOT_FILE_H.0;
+            pawn[0][idx as usize] = Bitboard(((bit & not_a) << 7) | ((bit & not_h) << 9));
+            pawn[1][idx as usize] = Bitboard(((bit & not_a) >> 9) | ((bit & not_h) >> 7));
 
-            let f0 = sq.file() as i8;
-            let r0 = sq.rank() as i8;
+            let f0 = (idx & 7) as i8;
+            let r0 = (idx >> 3) as i8;
             let mut k_bb = 0u64;
-            for &(df, dr) in &[
-                (1, 2),
-                (2, 1),
-                (2, -1),
-                (1, -2),
-                (-1, -2),
-                (-2, -1),
-                (-2, 1),
-                (-1, 2),
-            ] {
-                let f = f0 + df;
-                let r = r0 + dr;
-                if (0..8).contains(&f) && (0..8).contains(&r) {
+            let mut d = 0;
+            while d < 8 {
+                let f = f0 + KNIGHT_DIRS[d].0;
+                let r = r0 + KNIGHT_DIRS[d].1;
+                if f >= 0 && f < 8 && r >= 0 && r < 8 {
                     k_bb |= 1u64 << ((r as u8) * 8 + (f as u8));
                 }
+                d += 1;
             }
-            knight[sq.index()] = Bitboard(k_bb);
+            knight[idx as usize] = Bitboard(k_bb);
 
             let mut king_bb = 0u64;
-            for df in -1i8..=1 {
-                for dr in -1i8..=1 {
-                    if df == 0 && dr == 0 {
-                        continue;
+            let mut df = -1i8;
+            while df <= 1 {
+                let mut dr = -1i8;
+                while dr <= 1 {
+                    if df != 0 || dr != 0 {
+                        let f = f0 + df;
+                        let r = r0 + dr;
+                        if f >= 0 && f < 8 && r >= 0 && r < 8 {
+                            king_bb |= 1u64 << ((r as u8) * 8 + (f as u8));
+                        }
                     }
-                    let f = f0 + df;
-                    let r = r0 + dr;
-                    if (0..8).contains(&f) && (0..8).contains(&r) {
-                        king_bb |= 1u64 << ((r as u8) * 8 + (f as u8));
-                    }
+                    dr += 1;
                 }
+                df += 1;
             }
-            king[sq.index()] = Bitboard(king_bb);
+            king[idx as usize] = Bitboard(king_bb);
+            idx += 1;
         }
-
-        let (rook_magics, rook_attacks) = build_magic_table(true);
-        let (bishop_magics, bishop_attacks) = build_magic_table(false);
 
         let mut between = [[Bitboard::EMPTY; 64]; 64];
         let mut line = [[Bitboard::EMPTY; 64]; 64];
         let mut rook_empty = [Bitboard::EMPTY; 64];
         let mut bishop_empty = [Bitboard::EMPTY; 64];
-        for i in 0..64u8 {
+        let mut i = 0u8;
+        while i < 64 {
             let s1 = Square::new(i);
-            let s1_bb = s1.bitboard();
+            let s1_bb = 1u64 << i;
             let r1 = sliding_attacks_slow(s1, Bitboard::EMPTY, &ROOK_DIRS);
             let b1 = sliding_attacks_slow(s1, Bitboard::EMPTY, &BISHOP_DIRS);
-            rook_empty[s1.index()] = r1;
-            bishop_empty[s1.index()] = b1;
-            for j in 0..64u8 {
-                if i == j {
-                    continue;
+            rook_empty[i as usize] = r1;
+            bishop_empty[i as usize] = b1;
+            let mut j = 0u8;
+            while j < 64 {
+                if i != j {
+                    let s2 = Square::new(j);
+                    let s2_bb = 1u64 << j;
+                    if (r1.0 & s2_bb) != 0 {
+                        let r2 = sliding_attacks_slow(s2, Bitboard::EMPTY, &ROOK_DIRS);
+                        line[i as usize][j as usize] = Bitboard((r1.0 & r2.0) | s1_bb | s2_bb);
+                        let a1 = sliding_attacks_slow(s1, Bitboard(s2_bb), &ROOK_DIRS);
+                        let a2 = sliding_attacks_slow(s2, Bitboard(s1_bb), &ROOK_DIRS);
+                        between[i as usize][j as usize] = Bitboard(a1.0 & a2.0);
+                    } else if (b1.0 & s2_bb) != 0 {
+                        let b2 = sliding_attacks_slow(s2, Bitboard::EMPTY, &BISHOP_DIRS);
+                        line[i as usize][j as usize] = Bitboard((b1.0 & b2.0) | s1_bb | s2_bb);
+                        let a1 = sliding_attacks_slow(s1, Bitboard(s2_bb), &BISHOP_DIRS);
+                        let a2 = sliding_attacks_slow(s2, Bitboard(s1_bb), &BISHOP_DIRS);
+                        between[i as usize][j as usize] = Bitboard(a1.0 & a2.0);
+                    }
                 }
-                let s2 = Square::new(j);
-                let s2_bb = s2.bitboard();
-                if r1.contains(s2) {
-                    let r2 = sliding_attacks_slow(s2, Bitboard::EMPTY, &ROOK_DIRS);
-                    line[s1.index()][s2.index()] = (r1 & r2) | s1_bb | s2_bb;
-                    let a1 = sliding_attacks_slow(s1, s2_bb, &ROOK_DIRS);
-                    let a2 = sliding_attacks_slow(s2, s1_bb, &ROOK_DIRS);
-                    between[s1.index()][s2.index()] = a1 & a2;
-                } else if b1.contains(s2) {
-                    let b2 = sliding_attacks_slow(s2, Bitboard::EMPTY, &BISHOP_DIRS);
-                    line[s1.index()][s2.index()] = (b1 & b2) | s1_bb | s2_bb;
-                    let a1 = sliding_attacks_slow(s1, s2_bb, &BISHOP_DIRS);
-                    let a2 = sliding_attacks_slow(s2, s1_bb, &BISHOP_DIRS);
-                    between[s1.index()][s2.index()] = a1 & a2;
-                }
+                j += 1;
             }
+            i += 1;
         }
 
         Self {
@@ -376,9 +394,47 @@ impl AttackTables {
             line,
             rook_empty,
             bishop_empty,
-            rook_magics,
+            rook_magics: build_magic_entries(true),
+            bishop_magics: build_magic_entries(false),
+        }
+    }
+}
+
+fn fill_magic_table(table: &mut [Bitboard], entries: &[MagicEntry; 64], dirs: &[(i8, i8); 4]) {
+    for (idx, e) in entries.iter().enumerate() {
+        let sq = Square::new(idx as u8);
+        let mut sub = 0u64;
+        loop {
+            let slot = (sub.wrapping_mul(e.magic) >> e.shift) as usize;
+            table[e.offset + slot] = sliding_attacks_slow(sq, Bitboard(sub), dirs);
+            sub = sub.wrapping_sub(e.mask) & e.mask;
+            if sub == 0 {
+                break;
+            }
+        }
+    }
+}
+
+impl MagicSliderTables {
+    fn init() -> Self {
+        let mut rook_attacks: Box<[Bitboard; ROOK_TABLE_SIZE]> =
+            vec![Bitboard::EMPTY; ROOK_TABLE_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .expect("rook table size");
+        let mut bishop_attacks: Box<[Bitboard; BISHOP_TABLE_SIZE]> =
+            vec![Bitboard::EMPTY; BISHOP_TABLE_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .expect("bishop table size");
+        fill_magic_table(&mut rook_attacks[..], &CONST_TABLES.rook_magics, &ROOK_DIRS);
+        fill_magic_table(
+            &mut bishop_attacks[..],
+            &CONST_TABLES.bishop_magics,
+            &BISHOP_DIRS,
+        );
+        Self {
             rook_attacks,
-            bishop_magics,
             bishop_attacks,
         }
     }
@@ -388,53 +444,55 @@ impl AttackTables {
 #[inline]
 #[must_use]
 pub fn rook_empty_rays(sq: Square) -> Bitboard {
-    TABLES.rook_empty[sq.index()]
+    CONST_TABLES.rook_empty[sq.index()]
 }
 
 /// Empty-board bishop ray bitboard from `sq` (L1-resident fast pre-filter for sliders).
 #[inline]
 #[must_use]
 pub fn bishop_empty_rays(sq: Square) -> Bitboard {
-    TABLES.bishop_empty[sq.index()]
+    CONST_TABLES.bishop_empty[sq.index()]
 }
 
 /// Squares attacked by a pawn of `color` standing on `sq`.
 #[inline]
 #[must_use]
 pub fn pawn_attacks(color: Color, sq: Square) -> Bitboard {
-    TABLES.pawn[color.index()][sq.index()]
+    CONST_TABLES.pawn[color.index()][sq.index()]
 }
 
 /// Squares attacked by a knight on `sq`.
 #[inline]
 #[must_use]
 pub fn knight_attacks(sq: Square) -> Bitboard {
-    TABLES.knight[sq.index()]
+    CONST_TABLES.knight[sq.index()]
 }
 
 /// Squares attacked by a king on `sq`.
 #[inline]
 #[must_use]
 pub fn king_attacks(sq: Square) -> Bitboard {
-    TABLES.king[sq.index()]
+    CONST_TABLES.king[sq.index()]
 }
 
 /// Squares attacked by a rook on `sq` given board occupancy `occ`.
 #[inline]
 #[must_use]
 pub fn rook_attacks(sq: Square, occ: Bitboard) -> Bitboard {
-    let e = &TABLES.rook_magics[sq.index()];
-    let idx = ((occ.0 & e.mask).wrapping_mul(e.magic) >> e.shift) as usize;
-    TABLES.rook_attacks[e.offset + idx]
+    let e = &CONST_TABLES.rook_magics[sq.index()];
+    let idx =
+        (e.offset + ((occ.0 & e.mask).wrapping_mul(e.magic) >> e.shift) as usize) & ROOK_TABLE_MASK;
+    MAGIC_TABLES.rook_attacks[idx]
 }
 
 /// Squares attacked by a bishop on `sq` given board occupancy `occ`.
 #[inline]
 #[must_use]
 pub fn bishop_attacks(sq: Square, occ: Bitboard) -> Bitboard {
-    let e = &TABLES.bishop_magics[sq.index()];
-    let idx = ((occ.0 & e.mask).wrapping_mul(e.magic) >> e.shift) as usize;
-    TABLES.bishop_attacks[e.offset + idx]
+    let e = &CONST_TABLES.bishop_magics[sq.index()];
+    let idx = (e.offset + ((occ.0 & e.mask).wrapping_mul(e.magic) >> e.shift) as usize)
+        & BISHOP_TABLE_MASK;
+    MAGIC_TABLES.bishop_attacks[idx]
 }
 
 /// Squares attacked by a queen on `sq` given board occupancy `occ`.
@@ -448,14 +506,14 @@ pub fn queen_attacks(sq: Square, occ: Bitboard) -> Bitboard {
 #[inline]
 #[must_use]
 pub fn between(s1: Square, s2: Square) -> Bitboard {
-    TABLES.between[s1.index()][s2.index()]
+    CONST_TABLES.between[s1.index()][s2.index()]
 }
 
 /// Full ray through `s1` and `s2` (empty if unaligned).
 #[inline]
 #[must_use]
 pub fn line(s1: Square, s2: Square) -> Bitboard {
-    TABLES.line[s1.index()][s2.index()]
+    CONST_TABLES.line[s1.index()][s2.index()]
 }
 
 #[cfg(test)]
@@ -464,6 +522,16 @@ mod tests {
 
     #[test]
     fn leaper_attacks_match_expected_counts() {
+        let runtime = ConstAttackTables::init();
+        assert_eq!(
+            runtime.knight[Square::E4.index()],
+            knight_attacks(Square::E4)
+        );
+        assert_eq!(runtime.king[Square::A1.index()], king_attacks(Square::A1));
+        assert_eq!(
+            runtime.between[Square::A1.index()][Square::D4.index()],
+            between(Square::A1, Square::D4)
+        );
         assert_eq!(knight_attacks(Square::A1).count(), 2);
         assert_eq!(knight_attacks(Square::E4).count(), 8);
         assert_eq!(king_attacks(Square::A1).count(), 3);

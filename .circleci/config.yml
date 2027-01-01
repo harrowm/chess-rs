@@ -60,12 +60,13 @@ jobs:
             - cargo-v1-{{ checksum "Cargo.lock" }}
             - cargo-v1-
       - run:
-          name: Build chess-rs release binary (AVX2) and fetch UHO book
+          name: Build chess-rs release binary (AVX2 + BMI2 + PGO) and fetch UHO book
           command: |
             if ! command -v unzip >/dev/null; then
               apt-get update -qq && apt-get install -y -qq unzip
             fi
-            cargo build --release
+            chmod +x ./scripts/build_pgo.sh
+            RUSTFLAGS="-C target-feature=+avx2,+fma,+bmi1,+bmi2,+popcnt" ./scripts/build_pgo.sh
             ./target/release/chess-rs bench 10
             ./scripts/fetch_uho.sh
       - save_cache:

@@ -54,7 +54,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: "-C target-feature=+avx2"
+  RUSTFLAGS: "-C target-feature=+avx2,+fma,+bmi1,+bmi2,+popcnt"
 
 jobs:
   plan:
@@ -101,13 +101,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
       - uses: Swatinem/rust-cache@v2
         with:
           key: train-nnue-avx2
 
-      - name: Build release binary (AVX2) and fetch UHO opening book
+      - name: Build release binary (AVX2 + PGO) and fetch UHO opening book
         run: |
-          cargo build --release
+          chmod +x ./scripts/build_pgo.sh
+          ./scripts/build_pgo.sh
           ./scripts/fetch_uho.sh
 
       - name: Generate self-play shard (5-min heartbeat)

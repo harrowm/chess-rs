@@ -34,6 +34,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: llvm-tools
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.os }}-${{ matrix.name }}
@@ -44,10 +45,16 @@ jobs:
           RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo test --release --target ${{ matrix.target }}
 
-      - name: Build
+      - name: Build (PGO for native targets)
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
-        run: cargo build --release --target ${{ matrix.target }}
+        run: |
+          if [ "${{ matrix.test }}" = "true" ]; then
+            chmod +x ./scripts/build_pgo.sh
+            ./scripts/build_pgo.sh --target "${{ matrix.target }}"
+          else
+            cargo build --release --target "${{ matrix.target }}"
+          fi
 
       - name: Smoke test the binary
         if: matrix.test
