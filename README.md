@@ -3,7 +3,7 @@
 ![Tests](badges/tests.svg)
 ![Coverage](badges/coverage.svg)
 
-A highly efficient, clean-room UCI chess engine written in pure safe Rust (`#![forbid(unsafe_code)]`) — calibrated at **`3626 ± 10` CCRL Blitz (1-CPU)** (`+41.6 ± 10.9 Elo` H2H over `v0.6.0`) / **`~3750+` (4-CPU Lazy SMP)**.
+A highly efficient, clean-room UCI chess engine written in pure safe Rust (`#![forbid(unsafe_code)]`) — calibrated at **`3636 ± 10` CCRL Blitz (1-CPU)** (`+25.2 ± 11.4 Elo` H2H over `v0.6.1`, `~3650` chained) / **`~3765+` (4-CPU Lazy SMP)**.
 
 `chess-rs` is a **headless backend chess engine** — it has no built-in graphical board of its own
 and instead communicates over the standard **UCI (Universal Chess Interface)** protocol so you can
@@ -12,9 +12,9 @@ BanksiaGUI, Nibbler, or a Lichess bot.
 
 ## Estimated Playing Strength
 
-- **1-CPU CCRL Blitz Calibration (`v0.6.1`, `Threads = 1`, `Hash = 16 MB`, `8+0.08s`, 2,850 disjoint UHO games across 19 AVX2 runners):**
-  **`3626 ± 10` CCRL Blitz anchored** (`+195.27 ± 10.41 Elo` vs `Stash v37.0` ~3431: `W: 1768, L: 316, D: 766 (75.47%)`, `Ptnml [4, 48, 339, 560, 474]`, `LOS 100.0%`) and **`+41.60 ± 10.85 Elo` H2H over `v0.6.0`** (`1,200` UHO games, `55.96%`, `Ptnml [7, 85, 283, 208, 17]`, `LOS 100.0%`, `LLR [0,10]=+7.07 PASS`) — powered by the **`8kb HL=768` Gen-9b Pure78 (`357M`, `wdl=0.05`, `sb=200`) SCReLU NNUE**, **Stage 13H-6 material-phase NNUE eval scaling**, **Stage 13G-3/16 improving ProbCut & uncapped single / capped double+triple singular extensions**, **Stage 13G-6/15 history-adjusted good-capture SEE & QSearch TT stand-pat + capture-history updates**, and **Stage 14 pure safe-Rust fused delta+SCReLU & `CheckInfo` NPS speedups**.
-- **4-CPU (`Threads = 4`, Lazy SMP):** **~3750+ CCRL Blitz** *(1-CPU calibrates at `3626 ± 10` / `+41.6` over `v0.6.0`; Lazy SMP adds `+115–145 Elo` on 4 cores)*
+- **1-CPU CCRL Blitz Calibration (`v0.6.2`, `Threads = 1`, `Hash = 16 MB`, `8+0.08s`, 3,000 disjoint UHO games across 20 AVX2 runners):**
+  **`3636 ± 10` CCRL Blitz anchored** (`+205.04 ± 10.04 Elo` vs `Stash v37.0` ~3431: `W: 1895, L: 305, D: 800 (76.50%)`, `Ptnml [5, 39, 316, 641, 499]`, `LOS 100.0%`) and **`+25.23 ± 11.42 Elo` H2H over `v0.6.1`** (`1,200` UHO games, `53.62%`, `Ptnml [11, 109, 283, 176, 21]`, `LOS 100.0%`, `LLR [0,10]=+3.84 PASS` — `~3650` H2H-chained) — powered by the **`8kb HL=768` Gen-12 Pure Gen-10 (`262.3M` clean 8k-node self-play positions, `wdl=0.08`, `sb=200`) SCReLU NNUE** (`+13.61 ± 8.20 Elo` over `v0.6.1` net across `2,400` games, `LOS 99.94%`, `LLR [0,10]=+3.60 PASS`) and **Stages 17–19b pure safe-Rust NPS speedups (`+8.6%` x86-64 AVX2, `+11%` Apple Silicon, `-64%+` indirect branch mispredicts, bit-exact)**.
+- **4-CPU (`Threads = 4`, Lazy SMP):** **~3765+ CCRL Blitz** *(1-CPU calibrates at `3636 ± 10` anchored / `+25.2` H2H over `v0.6.1`; Lazy SMP adds `+115–145 Elo` on 4 cores)*
 - Adding a Polyglot opening book (`gm2001.bin`) pushes practical game strength higher still. See [docs/benchmarks.md](docs/benchmarks.md) for the full milestone-by-milestone progression.
 
 ## Playing in En Croissant
@@ -61,10 +61,10 @@ BanksiaGUI, Nibbler, or a Lichess bot.
     horizontally-mirrored king buckets × 8 material-count output buckets, `QB = 128`) with a
     32-entry `[perspective][mirror][king_bucket]` **Finny Table**, 3-state lazy deferred
     incremental accumulators, single-pass fused delta+SCReLU evaluation (`smlal` on ARM64 NEON /
-    `vpmaddwd` on x86-64 AVX2, zero `unsafe`), material-phase NNUE eval scaling & 50-move urgency decay, an embedded Gen-9b Pure78
+    `vpmaddwd` on x86-64 AVX2, zero `unsafe`), material-phase NNUE eval scaling & 50-move urgency decay, an embedded Gen-12 Pure Gen-10
     self-play-trained network ([nnue_default.cnue](src/eval/nnue_default.cnue), `9.03 MiB` `CNUE`
-    v3, `5.4 MiB` `.crate`, trained on **357M** globally shuffled Gen-7 + Gen-8 self-play positions
-    for 200 superbatches at `wdl = 0.05` with `jw1912/bullet` CUDA), runtime loading (`EvalFile`),
+    v3, `5.3 MiB` `.crate`, trained on **262.3M** globally shuffled clean 8k-node v2-filtered Gen-10
+    self-play positions for 200 superbatches at `wdl = 0.08` with `jw1912/bullet` CUDA), runtime loading (`EvalFile`),
     a pure-Rust multi-threaded **parallel factorized AdamW NNUE trainer** (`chess-rs train-nnue`),
     Kaggle/Colab GPU CUDA trainers (`kaggle/bullet/`), and sharded CI datagen workflows
     ([.github/workflows/train-nnue.yml](.github/workflows/train-nnue.yml),
