@@ -7,13 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       opponent_tag:
-        description: "Stash git tag (v30.0~3164, v31.0~3218, v32.0~3250, v33.0~3284, v34.0~3326, v35.0~3356, v36.0~3390)"
+        description: "Stash git tag (v30.0~3164, v31.0~3218, v32.0~3250, v33.0~3284, v34.0~3326, v35.0~3356, v36.0~3390, v37.0~3431)"
         required: false
-        default: "v32.0"
+        default: "v37.0"
       opponent_elo:
         description: "Reference CCRL Blitz Elo of opponent_tag (used to print anchored Elo estimate)"
         required: false
-        default: "3250"
+        default: "3431"
       total_games:
         description: "Total fixed games across all shards (Danny Hammer standard: 1000..5000, e.g. 3000)"
         required: false

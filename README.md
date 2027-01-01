@@ -3,7 +3,7 @@
 ![Tests](badges/tests.svg)
 ![Coverage](badges/coverage.svg)
 
-A highly efficient, clean-room UCI chess engine written in pure safe Rust (`#![forbid(unsafe_code)]`) — calibrated at **`3636 ± 10` CCRL Blitz (1-CPU)** (`+25.2 ± 11.4 Elo` H2H over `v0.6.1`, `~3650` chained) / **`~3765+` (4-CPU Lazy SMP)**.
+A highly efficient, clean-room UCI chess engine written in pure safe Rust (`#![forbid(unsafe_code)]`) — calibrated at **`3695 ± 11` CCRL Blitz (1-CPU)** (`+80.45 ± 11.31 Elo` H2H over `v0.6.2`, `~3716` chained) / **`~3825+` (4-CPU Lazy SMP)**.
 
 `chess-rs` is a **headless backend chess engine** — it has no built-in graphical board of its own
 and instead communicates over the standard **UCI (Universal Chess Interface)** protocol so you can
@@ -12,9 +12,9 @@ BanksiaGUI, Nibbler, or a Lichess bot.
 
 ## Estimated Playing Strength
 
-- **1-CPU CCRL Blitz Calibration (`v0.6.2`, `Threads = 1`, `Hash = 16 MB`, `8+0.08s`, 3,000 disjoint UHO games across 20 AVX2 runners):**
-  **`3636 ± 10` CCRL Blitz anchored** (`+205.04 ± 10.04 Elo` vs `Stash v37.0` ~3431: `W: 1895, L: 305, D: 800 (76.50%)`, `Ptnml [5, 39, 316, 641, 499]`, `LOS 100.0%`) and **`+25.23 ± 11.42 Elo` H2H over `v0.6.1`** (`1,200` UHO games, `53.62%`, `Ptnml [11, 109, 283, 176, 21]`, `LOS 100.0%`, `LLR [0,10]=+3.84 PASS` — `~3650` H2H-chained) — powered by the **`8kb HL=768` Gen-12 Pure Gen-10 (`262.3M` clean 8k-node self-play positions, `wdl=0.08`, `sb=200`) SCReLU NNUE** (`+13.61 ± 8.20 Elo` over `v0.6.1` net across `2,400` games, `LOS 99.94%`, `LLR [0,10]=+3.60 PASS`) and **Stages 17–19b pure safe-Rust NPS speedups (`+8.6%` x86-64 AVX2, `+11%` Apple Silicon, `-64%+` indirect branch mispredicts, bit-exact)**.
-- **4-CPU (`Threads = 4`, Lazy SMP):** **~3765+ CCRL Blitz** *(1-CPU calibrates at `3636 ± 10` anchored / `+25.2` H2H over `v0.6.1`; Lazy SMP adds `+115–145 Elo` on 4 cores)*
+- **1-CPU CCRL Blitz Calibration (`v0.6.3`, `Threads = 1`, `Hash = 16 MB`, `8+0.08s`, 3,000 disjoint UHO games across 20 AVX2 runners):**
+  **`3695 ± 11` CCRL Blitz anchored** (`+263.81 ± 10.59 Elo` vs `Stash v37.0` ~3431: `W: 2075, L: 153, D: 772 (82.03%)`, `Ptnml [1, 12, 184, 670, 633]`, `LOS 100.0%`) and **`+80.45 ± 11.31 Elo` H2H over `v0.6.2`** (`1,200` UHO games, `W: 461, L: 188, D: 551 (61.38%)`, `Ptnml [3, 62, 227, 275, 33]`, `LOS 100.0%`, `LLR [0,10]=+13.91 PASS` — `~3716` H2H-chained) — fixing a QSearch delta-pruning & ProbCut SEE unit-scale mismatch against our `EVAL_SCALE=400` **`8kb HL=768` Gen-12 Pure Gen-10 (`262.3M` clean 8k-node self-play positions, `wdl=0.08`, `sb=200`) SCReLU NNUE**.
+- **4-CPU (`Threads = 4`, Lazy SMP):** **~3825+ CCRL Blitz** *(1-CPU calibrates at `3695 ± 11` anchored / `+80.5` H2H over `v0.6.2`; Lazy SMP adds `+115–145 Elo` on 4 cores)*
 - Adding a Polyglot opening book (`gm2001.bin`) pushes practical game strength higher still. See [docs/benchmarks.md](docs/benchmarks.md) for the full milestone-by-milestone progression.
 
 ## Playing in En Croissant
