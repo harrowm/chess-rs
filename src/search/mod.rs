@@ -31,7 +31,7 @@ use crate::search::params::{
     SEE_CAPTURE_MARGIN_PER_DEPTH, SEE_PRUNE_MAX_DEPTH, SEE_QUIET_MARGIN_SQ,
     SINGULAR_MARGIN_PER_DEPTH, SINGULAR_MIN_DEPTH, lmp_threshold, lmr_reduction,
 };
-use crate::search::see::{SEE_VALUE, see_ge};
+use crate::search::see::see_ge;
 use crate::search::tt::{Bound, TranspositionTable};
 
 /// Search score bounds.
@@ -1308,7 +1308,8 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                             &self.heuristics,
                         );
                         let us_pc = pos.side_to_move();
-                        let pc_see_thresh = (pc_beta - static_eval).max(1);
+                        // Convert NNUE centipawn gap (~236 cp/pawn) to SEE_VALUE scale (100 cp/pawn).
+                        let pc_see_thresh = ((pc_beta - static_eval) / 2).max(1);
                         self.history_hashes.push(hash);
 
                         for idx in 0..pc_scratch.moves.len() {
@@ -1890,11 +1891,14 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
 
                 if !in_check {
                     if self.config.use_delta_pruning && !mv.is_promotion() {
+                        // NNUE EVAL_SCALE=400 piece values (~236 cp/pawn) so delta pruning never
+                        // drops equalizing minor/rook/queen captures against SEE_VALUE (100 cp/pawn).
+                        const DELTA_VALUE: [i32; 6] = [280, 750, 780, 1100, 1800, 0];
                         let victim_val = if mv.is_en_passant() {
-                            SEE_VALUE[Piece::Pawn.index()]
+                            DELTA_VALUE[Piece::Pawn.index()]
                         } else {
                             pos.piece_on(mv.to())
-                                .map_or(0, |(_, p)| SEE_VALUE[p.index()])
+                                .map_or(0, |(_, p)| DELTA_VALUE[p.index()])
                         };
                         if stand_pat + victim_val + 200 < alpha {
                             continue;
