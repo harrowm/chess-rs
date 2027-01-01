@@ -44,7 +44,7 @@ pub const KING_BUCKETS: usize = 8;
 pub const INPUT_FEATURES: usize = KING_BUCKETS * BASE_FEATURES;
 
 /// Hidden layer width per perspective (multiple of 256 for overflow-free chunked NEON/AVX2 SCReLU).
-pub const HIDDEN_SIZE: usize = 768;
+pub const HIDDEN_SIZE: usize = 1024;
 
 /// Number of material-count output buckets (`0` = deep endgame 2..=5 pieces .. `7` = opening 30..=32).
 pub const OUTPUT_BUCKETS: usize = 8;
