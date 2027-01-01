@@ -44,7 +44,7 @@ pub const KING_BUCKETS: usize = 8;
 pub const INPUT_FEATURES: usize = KING_BUCKETS * BASE_FEATURES;
 
 /// Hidden layer width per perspective (multiple of 256 for overflow-free chunked NEON/AVX2 SCReLU).
-pub const HIDDEN_SIZE: usize = 768;
+pub const HIDDEN_SIZE: usize = 1024;
 
 /// Small-net hidden layer width per perspective for Stockfish-style Dual-Net evaluation.
 pub const SMALL_HIDDEN_SIZE: usize = 128;
@@ -146,8 +146,11 @@ pub const fn feature_indices_for_kings(
     )
 }
 
-/// Embedded self-play-trained default `(8x768 -> 512)x2 -> 8` SCReLU network (`CNUE` v3).
+/// Embedded self-play-trained default `(8x768 -> 1024)x2 -> 8` SCReLU Big Net (`CNUE` v3).
 const DEFAULT_CNUE_BYTES: &[u8] = include_bytes!("nnue_default.cnue");
+
+/// Embedded self-play-trained default `(8x768 -> 128)x2 -> 8` SCReLU Small Net (`CNUE` v3).
+const DEFAULT_SMALL_CNUE_BYTES: &[u8] = include_bytes!("nnue_small.cnue");
 
 /// Smooth 50-move urgency decay applied once `halfmove_clock > 20` (matching HCE),
 /// encouraging conversion in quiet endgames rather than shuffling toward a 50-move draw.
@@ -204,6 +207,13 @@ pub type SmallNnueNetwork = NnueNet<SMALL_HIDDEN_SIZE>;
 impl Default for NnueNetwork {
     fn default() -> Self {
         Self::from_bytes(DEFAULT_CNUE_BYTES).expect("embedded default CNUE must be valid")
+    }
+}
+
+impl Default for SmallNnueNetwork {
+    fn default() -> Self {
+        Self::from_bytes(DEFAULT_SMALL_CNUE_BYTES)
+            .expect("embedded default small CNUE must be valid")
     }
 }
 
@@ -1283,7 +1293,11 @@ pub struct NnueEvaluator {
 
 impl Default for NnueEvaluator {
     fn default() -> Self {
-        Self::new(NnueNetwork::default())
+        Self::with_small(
+            NnueNetwork::default(),
+            SmallNnueNetwork::default(),
+            DEFAULT_DUAL_NET_THRESHOLD,
+        )
     }
 }
 
