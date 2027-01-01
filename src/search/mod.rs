@@ -1884,7 +1884,6 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
 
             let us = pos.side_to_move();
             let count = scratch.moves.len();
-            let mut quiet_evasions = 0usize;
             let mut q_cap_count = 0usize;
             for i in 0..count {
                 let (mv, _) = pick_next(scratch.moves.as_mut_slice(), &mut scratch.scores, i);
@@ -1905,19 +1904,6 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         }
                     }
                     if self.config.use_see_qsearch && mv.is_capture() && !see_ge(pos, mv, 0) {
-                        continue;
-                    }
-                } else if best_score > -MATE_BOUND {
-                    if !mv.is_capture() && !mv.is_promotion() {
-                        quiet_evasions += 1;
-                        if quiet_evasions > 2 {
-                            continue;
-                        }
-                    } else if self.config.use_see_qsearch
-                        && mv.is_capture()
-                        && !mv.is_promotion()
-                        && !see_ge(pos, mv, 0)
-                    {
                         continue;
                     }
                 }
