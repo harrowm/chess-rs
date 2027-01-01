@@ -71,7 +71,7 @@ impl Default for SearchConfig {
             use_pvs: true,
             use_aspiration: true,
             use_see_qsearch: true,
-            use_delta_pruning: true,
+            use_delta_pruning: false,
             use_check_ext: true,
             use_rfp: true,
             use_razoring: true,
