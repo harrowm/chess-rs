@@ -44,7 +44,7 @@ pub const KING_BUCKETS: usize = 8;
 pub const INPUT_FEATURES: usize = KING_BUCKETS * BASE_FEATURES;
 
 /// Hidden layer width per perspective (multiple of 256 for overflow-free chunked NEON/AVX2 SCReLU).
-pub const HIDDEN_SIZE: usize = 768;
+pub const HIDDEN_SIZE: usize = 1024;
 
 /// Half hidden layer width (`HIDDEN_SIZE / 2`) for Pairwise CReLU (`CNUE` v4).
 pub const HALF_HIDDEN_SIZE: usize = HIDDEN_SIZE / 2;
