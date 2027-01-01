@@ -55,7 +55,7 @@ fi
 
 if [ -z "$LLVM_PROFDATA" ]; then
   echo "[pgo] llvm-profdata unavailable; falling back to standard cargo build --release"
-  RUSTFLAGS="$BASE_FLAGS" cargo build --release "${TARGET_ARGS[@]}"
+  RUSTFLAGS="$BASE_FLAGS" cargo build --release ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"}
   exit 0
 fi
 
@@ -75,7 +75,7 @@ fi
 
 echo "[pgo] step 1/3: building instrumented binary..."
 RUSTFLAGS="${BASE_FLAGS} -C profile-generate=${PGO_NATIVE}" \
-  cargo build --release "${TARGET_ARGS[@]}"
+  cargo build --release ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"}
 
 echo "[pgo] step 2/3: collecting profile on bench ${BENCH_DEPTH}..."
 "${BIN_PATH}${BIN_EXT}" bench "${BENCH_DEPTH}"
@@ -85,4 +85,4 @@ echo "[pgo] merging profile data with ${LLVM_PROFDATA}..."
 
 echo "[pgo] step 3/3: building final PGO release binary..."
 RUSTFLAGS="${BASE_FLAGS} -C profile-use=${PGO_NATIVE}/merged.profdata" \
-  cargo build --release "${TARGET_ARGS[@]}"
+  cargo build --release ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"}
