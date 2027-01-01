@@ -46,7 +46,7 @@ static LMR_TABLE: LazyLock<[[u8; 64]; 64]> = LazyLock::new(|| {
     let mut table = [[0u8; 64]; 64];
     for (d, row) in table.iter_mut().enumerate().skip(1) {
         for (m, cell) in row.iter_mut().enumerate().skip(1) {
-            let r = 0.50 + (d as f64).ln() * (m as f64).ln() / 2.50;
+            let r = 0.75 + (d as f64).ln() * (m as f64).ln() / 2.25;
             *cell = r.clamp(0.0, 12.0) as u8;
         }
     }

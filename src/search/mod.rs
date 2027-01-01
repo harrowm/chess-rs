@@ -1608,7 +1608,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                             if is_killer_or_counter {
                                 reduction -= 1;
                             }
-                            reduction -= quiet_hist / 8192;
+                            reduction -= quiet_hist / 6144;
                             reduction = reduction.clamp(0, i32::from(new_depth.saturating_sub(1)));
                         } else if !is_pv && mv.is_capture() && !mv.is_promotion() {
                             let cap_hist = victim
@@ -1637,16 +1637,25 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                         true,
                     );
                     if s > alpha && reduction > 0 && !self.aborted {
-                        s = -self.pvs(
-                            pos,
-                            new_depth,
-                            ply + 1,
-                            -alpha - 1,
-                            -alpha,
-                            mv,
-                            true,
-                            !cut_node,
-                        );
+                        let do_deeper = best_score > -MATE_BOUND
+                            && s > best_score + 45 + 2 * i32::from(new_depth);
+                        let do_shallower =
+                            best_score > -MATE_BOUND && s < best_score + i32::from(new_depth);
+                        let re_depth =
+                            (i32::from(new_depth) + i32::from(do_deeper) - i32::from(do_shallower))
+                                .clamp(0, (MAX_PLY - 2) as i32) as u8;
+                        if re_depth > reduced_depth {
+                            s = -self.pvs(
+                                pos,
+                                re_depth,
+                                ply + 1,
+                                -alpha - 1,
+                                -alpha,
+                                mv,
+                                true,
+                                !cut_node,
+                            );
+                        }
                     }
                     if s > alpha && s < beta && !self.aborted {
                         s = -self.pvs(pos, new_depth, ply + 1, -beta, -alpha, mv, true, false);
