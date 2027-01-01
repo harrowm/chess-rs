@@ -482,7 +482,7 @@ impl HistoryTables {
             i32::from(self.cont2_corr[c][usize::from(keys.prev2.0)])
         };
         ((pawn * 4 + w_np * 3 + b_np * 3 + minor * 3 + major * 2 + cont1 * 2 + cont2) / (32 * 9))
-            .clamp(-256, 256)
+            .clamp(-448, 448)
     }
 
     /// Updates all multi-factor static-eval correction history tables together.
