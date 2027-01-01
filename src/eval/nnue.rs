@@ -46,6 +46,9 @@ pub const INPUT_FEATURES: usize = KING_BUCKETS * BASE_FEATURES;
 /// Hidden layer width per perspective (multiple of 256 for overflow-free chunked NEON/AVX2 SCReLU).
 pub const HIDDEN_SIZE: usize = 768;
 
+/// Half hidden layer width (`HIDDEN_SIZE / 2`) for Pairwise CReLU (`CNUE` v4).
+pub const HALF_HIDDEN_SIZE: usize = HIDDEN_SIZE / 2;
+
 /// Number of material-count output buckets (`0` = deep endgame 2..=5 pieces .. `7` = opening 30..=32).
 pub const OUTPUT_BUCKETS: usize = 8;
 
@@ -54,9 +57,10 @@ pub const QA: i32 = 255;
 pub const QB: i32 = 128;
 pub const EVAL_SCALE: i32 = 400;
 
-/// Binary file header magic and format version (`CNUE` v3: king buckets + output buckets).
+/// Binary file header magic and format versions (`CNUE` v3 = SCReLU, v4 = Pairwise CReLU).
 const MAGIC: &[u8; 4] = b"CNUE";
 const FORMAT_VERSION: u16 = 3;
+const FORMAT_VERSION_PAIRWISE: u16 = 4;
 
 /// Maps total piece count (`2..=32`) into one of `OUTPUT_BUCKETS` material-phase buckets.
 #[inline]
@@ -183,9 +187,12 @@ pub struct NnueNetwork {
     /// Feature transformer weights `[INPUT_FEATURES][HIDDEN_SIZE]`.
     pub ft_weights: Vec<[i16; HIDDEN_SIZE]>,
     /// True when every output weight satisfies `|w| <= 127`, guaranteeing `c * w` fits in `i16`
-    /// (`255 * 127 = 32,385 < i16::MAX`) and each 256-wide SCReLU chunk fits in `i32`
+    /// (`255 * 127 = 32,385 < i16::MAX`) and each <=256-wide chunk fits in `i32`
     /// (`256 * 255^2 * 127 = 2,114,092,800 < i32::MAX`) for portable NEON/AVX2 auto-vectorization.
     fast_screlu: bool,
+    /// True for `CNUE` v4 Pairwise CReLU (`CReLU(x[i]) * CReLU(x[i + HL/2]) * w[i]`), where
+    /// `out_weights[b][0..HL/2]` are `stm` weights and `out_weights[b][HL/2..HL]` are `nstm`.
+    pairwise: bool,
 }
 
 impl Default for NnueNetwork {
@@ -195,8 +202,7 @@ impl Default for NnueNetwork {
 }
 
 impl NnueNetwork {
-    /// Constructs a network from raw quantized arrays, detecting whether the `i16 -> i32`
-    /// auto-vectorized SCReLU fast path is provably overflow-free.
+    /// Constructs a `CNUE` v3 SCReLU network from raw quantized arrays.
     #[must_use]
     pub fn from_parts(
         ft_weights: Vec<[i16; HIDDEN_SIZE]>,
@@ -204,9 +210,40 @@ impl NnueNetwork {
         out_weights: [[i16; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS],
         out_bias: [i16; OUTPUT_BUCKETS],
     ) -> Self {
+        Self::from_parts_mode(ft_weights, ft_bias, out_weights, out_bias, false)
+    }
+
+    /// Constructs a `CNUE` v4 Pairwise CReLU network from raw quantized arrays
+    /// (`out_weights[b][..HL/2]` = stm, `out_weights[b][HL/2..HL]` = nstm).
+    #[must_use]
+    pub fn from_pairwise_parts(
+        ft_weights: Vec<[i16; HIDDEN_SIZE]>,
+        ft_bias: [i16; HIDDEN_SIZE],
+        out_weights_pw: [[i16; HIDDEN_SIZE]; OUTPUT_BUCKETS],
+        out_bias: [i16; OUTPUT_BUCKETS],
+    ) -> Self {
+        let mut out_weights = [[0i16; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS];
+        for (dst, src) in out_weights.iter_mut().zip(&out_weights_pw) {
+            dst[..HIDDEN_SIZE].copy_from_slice(src);
+        }
+        Self::from_parts_mode(ft_weights, ft_bias, out_weights, out_bias, true)
+    }
+
+    fn from_parts_mode(
+        ft_weights: Vec<[i16; HIDDEN_SIZE]>,
+        ft_bias: [i16; HIDDEN_SIZE],
+        out_weights: [[i16; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS],
+        out_bias: [i16; OUTPUT_BUCKETS],
+        pairwise: bool,
+    ) -> Self {
+        let active_len = if pairwise {
+            HIDDEN_SIZE
+        } else {
+            HIDDEN_SIZE * 2
+        };
         let fast_screlu = out_weights
             .iter()
-            .flatten()
+            .flat_map(|b| &b[..active_len])
             .all(|&w| (-127..=127).contains(&w));
         Self {
             out_weights,
@@ -214,7 +251,15 @@ impl NnueNetwork {
             ft_weights,
             out_bias,
             fast_screlu,
+            pairwise,
         }
+    }
+
+    /// Returns true if this network uses Pairwise CReLU (`CNUE` v4) activation.
+    #[inline]
+    #[must_use]
+    pub const fn is_pairwise(&self) -> bool {
+        self.pairwise
     }
 
     /// Constructs a deterministic, clean-room quantized network aligned with PeSTO piece-square
@@ -273,15 +318,24 @@ impl NnueNetwork {
         )
     }
 
-    /// Serializes network weights into the portable `CNUE` v3 binary format.
+    /// Serializes network weights into the portable `CNUE` v3 (SCReLU) or v4 (Pairwise) format.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let total = 12
-            + (INPUT_FEATURES * HIDDEN_SIZE + HIDDEN_SIZE + OUTPUT_BUCKETS * (HIDDEN_SIZE * 2 + 1))
-                * 2;
+        let l1_in = if self.pairwise {
+            HIDDEN_SIZE
+        } else {
+            HIDDEN_SIZE * 2
+        };
+        let ver = if self.pairwise {
+            FORMAT_VERSION_PAIRWISE
+        } else {
+            FORMAT_VERSION
+        };
+        let total =
+            12 + (INPUT_FEATURES * HIDDEN_SIZE + HIDDEN_SIZE + OUTPUT_BUCKETS * (l1_in + 1)) * 2;
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&ver.to_le_bytes());
         out.extend_from_slice(&(HIDDEN_SIZE as u16).to_le_bytes());
         out.extend_from_slice(&(OUTPUT_BUCKETS as u16).to_le_bytes());
         out.extend_from_slice(&(KING_BUCKETS as u16).to_le_bytes());
@@ -294,7 +348,7 @@ impl NnueNetwork {
             out.extend_from_slice(&b.to_le_bytes());
         }
         for bucket in &self.out_weights {
-            for &w in bucket {
+            for &w in &bucket[..l1_in] {
                 out.extend_from_slice(&w.to_le_bytes());
             }
         }
@@ -304,7 +358,7 @@ impl NnueNetwork {
         out
     }
 
-    /// Deserializes network weights from the `CNUE` v3 binary format.
+    /// Deserializes network weights from the `CNUE` v3 (SCReLU) or v4 (Pairwise CReLU) format.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ChessError> {
         if bytes.len() < 12 {
             return Err(ChessError::InvalidUci(format!(
@@ -316,11 +370,15 @@ impl NnueNetwork {
             return Err(ChessError::InvalidUci("invalid NNUE magic header".into()));
         }
         let ver = u16::from_le_bytes([bytes[4], bytes[5]]);
-        if ver != FORMAT_VERSION {
-            return Err(ChessError::InvalidUci(format!(
-                "unsupported NNUE version {ver} (expected {FORMAT_VERSION})"
-            )));
-        }
+        let pairwise = match ver {
+            FORMAT_VERSION => false,
+            FORMAT_VERSION_PAIRWISE => true,
+            _ => {
+                return Err(ChessError::InvalidUci(format!(
+                    "unsupported NNUE version {ver} (expected {FORMAT_VERSION} or {FORMAT_VERSION_PAIRWISE})"
+                )));
+            }
+        };
         let hl = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
         if hl != HIDDEN_SIZE {
             return Err(ChessError::InvalidUci(format!(
@@ -340,9 +398,13 @@ impl NnueNetwork {
             )));
         }
 
-        let expected_len = 12
-            + (INPUT_FEATURES * HIDDEN_SIZE + HIDDEN_SIZE + OUTPUT_BUCKETS * (HIDDEN_SIZE * 2 + 1))
-                * 2;
+        let l1_in = if pairwise {
+            HIDDEN_SIZE
+        } else {
+            HIDDEN_SIZE * 2
+        };
+        let expected_len =
+            12 + (INPUT_FEATURES * HIDDEN_SIZE + HIDDEN_SIZE + OUTPUT_BUCKETS * (l1_in + 1)) * 2;
         if bytes.len() != expected_len {
             return Err(ChessError::InvalidUci(format!(
                 "invalid NNUE file size: expected {expected_len}, got {}",
@@ -369,7 +431,7 @@ impl NnueNetwork {
         }
         let mut out_weights = [[0i16; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS];
         for bucket in &mut out_weights {
-            for w in bucket.iter_mut() {
+            for w in bucket[..l1_in].iter_mut() {
                 *w = next_i16();
             }
         }
@@ -378,7 +440,13 @@ impl NnueNetwork {
             *b = next_i16();
         }
 
-        Ok(Self::from_parts(ft_weights, ft_bias, out_weights, out_bias))
+        Ok(Self::from_parts_mode(
+            ft_weights,
+            ft_bias,
+            out_weights,
+            out_bias,
+            pairwise,
+        ))
     }
 
     /// Loads network weights from disk.
@@ -763,6 +831,207 @@ fn sub2_add1_screlu_ro_256(
     sum
 }
 
+/// Portable 128-wide `i16 -> i32` Pairwise CReLU dot product (`sum(clamp(lo, 0, QA) * clamp(hi, 0, QA) * w)`).
+///
+/// Each 128-pair chunk is provably overflow-free in `i32` (`128 * 255^2 * 127 = 1,057,046,400 < i32::MAX`)
+/// and divides both `HALF_HIDDEN_SIZE = 384` (`HL=768`) and `512` (`HL=1024`) cleanly.
+#[inline]
+fn pairwise_dot_128(lo: &[i16], hi: &[i16], weights: &[i16]) -> i32 {
+    let lo = &lo[..128];
+    let hi = &hi[..128];
+    let weights = &weights[..128];
+    let mut sum = 0i32;
+    for i in 0..128 {
+        let c1 = lo[i].clamp(0, QA as i16);
+        let c2 = hi[i].clamp(0, QA as i16);
+        let c1w = c1.wrapping_mul(weights[i]);
+        sum += i32::from(c2) * i32::from(c1w);
+    }
+    sum
+}
+
+/// Evaluates a full `HALF_HIDDEN_SIZE` Pairwise CReLU dot product using overflow-free 128-wide chunks.
+#[inline]
+fn pairwise_dot_fast(acc: &[i16; HIDDEN_SIZE], weights: &[i16]) -> i64 {
+    let lo = &acc[..HALF_HIDDEN_SIZE];
+    let hi = &acc[HALF_HIDDEN_SIZE..];
+    let mut sum = 0i64;
+    let mut offset = 0;
+    while offset < HALF_HIDDEN_SIZE {
+        sum += i64::from(pairwise_dot_128(
+            &lo[offset..offset + 128],
+            &hi[offset..offset + 128],
+            &weights[offset..offset + 128],
+        ));
+        offset += 128;
+    }
+    sum
+}
+
+/// Exact `i64` Pairwise CReLU fallback when any output weight exceeds `±127`.
+#[inline]
+fn pairwise_dot_i64(acc: &[i16; HIDDEN_SIZE], weights: &[i16]) -> i64 {
+    let mut sum = 0i64;
+    for i in 0..HALF_HIDDEN_SIZE {
+        let c1 = i32::from(acc[i]).clamp(0, QA);
+        let c2 = i32::from(acc[i + HALF_HIDDEN_SIZE]).clamp(0, QA);
+        sum += i64::from(c1 * c2) * i64::from(weights[i]);
+    }
+    sum
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sub1_add1_pairwise_128(
+    dst_lo: &mut [i16],
+    dst_hi: &mut [i16],
+    src_lo: &[i16],
+    src_hi: &[i16],
+    sub_lo: &[i16],
+    sub_hi: &[i16],
+    add_lo: &[i16],
+    add_hi: &[i16],
+    weights: &[i16],
+) -> i32 {
+    let dst_lo = &mut dst_lo[..128];
+    let dst_hi = &mut dst_hi[..128];
+    let src_lo = &src_lo[..128];
+    let src_hi = &src_hi[..128];
+    let sub_lo = &sub_lo[..128];
+    let sub_hi = &sub_hi[..128];
+    let add_lo = &add_lo[..128];
+    let add_hi = &add_hi[..128];
+    let weights = &weights[..128];
+    let mut sum = 0i32;
+    for i in 0..128 {
+        let v1 = src_lo[i].wrapping_sub(sub_lo[i]).wrapping_add(add_lo[i]);
+        let v2 = src_hi[i].wrapping_sub(sub_hi[i]).wrapping_add(add_hi[i]);
+        dst_lo[i] = v1;
+        dst_hi[i] = v2;
+        let c1 = v1.clamp(0, QA as i16);
+        let c2 = v2.clamp(0, QA as i16);
+        let c1w = c1.wrapping_mul(weights[i]);
+        sum += i32::from(c2) * i32::from(c1w);
+    }
+    sum
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sub2_add1_pairwise_128(
+    dst_lo: &mut [i16],
+    dst_hi: &mut [i16],
+    src_lo: &[i16],
+    src_hi: &[i16],
+    sub1_lo: &[i16],
+    sub1_hi: &[i16],
+    sub2_lo: &[i16],
+    sub2_hi: &[i16],
+    add_lo: &[i16],
+    add_hi: &[i16],
+    weights: &[i16],
+) -> i32 {
+    let dst_lo = &mut dst_lo[..128];
+    let dst_hi = &mut dst_hi[..128];
+    let src_lo = &src_lo[..128];
+    let src_hi = &src_hi[..128];
+    let sub1_lo = &sub1_lo[..128];
+    let sub1_hi = &sub1_hi[..128];
+    let sub2_lo = &sub2_lo[..128];
+    let sub2_hi = &sub2_hi[..128];
+    let add_lo = &add_lo[..128];
+    let add_hi = &add_hi[..128];
+    let weights = &weights[..128];
+    let mut sum = 0i32;
+    for i in 0..128 {
+        let v1 = src_lo[i]
+            .wrapping_sub(sub1_lo[i])
+            .wrapping_sub(sub2_lo[i])
+            .wrapping_add(add_lo[i]);
+        let v2 = src_hi[i]
+            .wrapping_sub(sub1_hi[i])
+            .wrapping_sub(sub2_hi[i])
+            .wrapping_add(add_hi[i]);
+        dst_lo[i] = v1;
+        dst_hi[i] = v2;
+        let c1 = v1.clamp(0, QA as i16);
+        let c2 = v2.clamp(0, QA as i16);
+        let c1w = c1.wrapping_mul(weights[i]);
+        sum += i32::from(c2) * i32::from(c1w);
+    }
+    sum
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sub1_add1_pairwise_ro_128(
+    src_lo: &[i16],
+    src_hi: &[i16],
+    sub_lo: &[i16],
+    sub_hi: &[i16],
+    add_lo: &[i16],
+    add_hi: &[i16],
+    weights: &[i16],
+) -> i32 {
+    let src_lo = &src_lo[..128];
+    let src_hi = &src_hi[..128];
+    let sub_lo = &sub_lo[..128];
+    let sub_hi = &sub_hi[..128];
+    let add_lo = &add_lo[..128];
+    let add_hi = &add_hi[..128];
+    let weights = &weights[..128];
+    let mut sum = 0i32;
+    for i in 0..128 {
+        let v1 = src_lo[i].wrapping_sub(sub_lo[i]).wrapping_add(add_lo[i]);
+        let v2 = src_hi[i].wrapping_sub(sub_hi[i]).wrapping_add(add_hi[i]);
+        let c1 = v1.clamp(0, QA as i16);
+        let c2 = v2.clamp(0, QA as i16);
+        let c1w = c1.wrapping_mul(weights[i]);
+        sum += i32::from(c2) * i32::from(c1w);
+    }
+    sum
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sub2_add1_pairwise_ro_128(
+    src_lo: &[i16],
+    src_hi: &[i16],
+    sub1_lo: &[i16],
+    sub1_hi: &[i16],
+    sub2_lo: &[i16],
+    sub2_hi: &[i16],
+    add_lo: &[i16],
+    add_hi: &[i16],
+    weights: &[i16],
+) -> i32 {
+    let src_lo = &src_lo[..128];
+    let src_hi = &src_hi[..128];
+    let sub1_lo = &sub1_lo[..128];
+    let sub1_hi = &sub1_hi[..128];
+    let sub2_lo = &sub2_lo[..128];
+    let sub2_hi = &sub2_hi[..128];
+    let add_lo = &add_lo[..128];
+    let add_hi = &add_hi[..128];
+    let weights = &weights[..128];
+    let mut sum = 0i32;
+    for i in 0..128 {
+        let v1 = src_lo[i]
+            .wrapping_sub(sub1_lo[i])
+            .wrapping_sub(sub2_lo[i])
+            .wrapping_add(add_lo[i]);
+        let v2 = src_hi[i]
+            .wrapping_sub(sub1_hi[i])
+            .wrapping_sub(sub2_hi[i])
+            .wrapping_add(add_hi[i]);
+        let c1 = v1.clamp(0, QA as i16);
+        let c2 = v2.clamp(0, QA as i16);
+        let c1w = c1.wrapping_mul(weights[i]);
+        sum += i32::from(c2) * i32::from(c1w);
+    }
+    sum
+}
+
 impl Accumulator {
     /// Returns an all-zero accumulator (used to pre-allocate the per-ply search stack).
     #[must_use]
@@ -882,7 +1151,7 @@ impl Accumulator {
         Self::evaluate_sides(&self.white, &self.black, side, bucket, net)
     }
 
-    /// Evaluates the SCReLU output head from independent `white` and `black` accumulators.
+    /// Evaluates the SCReLU or Pairwise CReLU output head from independent `white` and `black` accumulators.
     #[must_use]
     pub fn evaluate_sides(
         white: &[i16; HIDDEN_SIZE],
@@ -898,7 +1167,15 @@ impl Accumulator {
         let b = bucket.min(OUTPUT_BUCKETS - 1);
         let ow = &net.out_weights[b];
 
-        let acc_sum: i64 = if net.fast_screlu {
+        let acc_sum: i64 = if net.pairwise {
+            if net.fast_screlu {
+                pairwise_dot_fast(stm, &ow[..HALF_HIDDEN_SIZE])
+                    + pairwise_dot_fast(nstm, &ow[HALF_HIDDEN_SIZE..HIDDEN_SIZE])
+            } else {
+                pairwise_dot_i64(stm, &ow[..HALF_HIDDEN_SIZE])
+                    + pairwise_dot_i64(nstm, &ow[HALF_HIDDEN_SIZE..HIDDEN_SIZE])
+            }
+        } else if net.fast_screlu {
             screlu_dot_fast(stm, &ow[..HIDDEN_SIZE]) + screlu_dot_fast(nstm, &ow[HIDDEN_SIZE..])
         } else {
             screlu_dot_i64(stm, &ow[..HIDDEN_SIZE]) + screlu_dot_i64(nstm, &ow[HIDDEN_SIZE..])
@@ -919,20 +1196,33 @@ impl Accumulator {
     ) -> i64 {
         let b = bucket.min(OUTPUT_BUCKETS - 1);
         let ow = &net.out_weights[b];
-        let w = if is_stm {
-            &ow[..HIDDEN_SIZE]
+        if net.pairwise {
+            let w = if is_stm {
+                &ow[..HALF_HIDDEN_SIZE]
+            } else {
+                &ow[HALF_HIDDEN_SIZE..HIDDEN_SIZE]
+            };
+            if net.fast_screlu {
+                pairwise_dot_fast(acc, w)
+            } else {
+                pairwise_dot_i64(acc, w)
+            }
         } else {
-            &ow[HIDDEN_SIZE..]
-        };
-        if net.fast_screlu {
-            screlu_dot_fast(acc, w)
-        } else {
-            screlu_dot_i64(acc, w)
+            let w = if is_stm {
+                &ow[..HIDDEN_SIZE]
+            } else {
+                &ow[HIDDEN_SIZE..]
+            };
+            if net.fast_screlu {
+                screlu_dot_fast(acc, w)
+            } else {
+                screlu_dot_i64(acc, w)
+            }
         }
     }
 
-    /// Fuses a single-ply `SideDelta` materialization (`dst = src + delta`) with its SCReLU dot
-    /// product in one pass so `dst` values stay hot in SIMD registers without a second read pass.
+    /// Fuses a single-ply `SideDelta` materialization (`dst = src + delta`) with its SCReLU or
+    /// Pairwise CReLU dot product in one pass so `dst` values stay hot in SIMD registers.
     #[inline(never)]
     #[must_use]
     pub fn apply_side_delta_and_dot(
@@ -949,57 +1239,120 @@ impl Accumulator {
         }
         let b = bucket.min(OUTPUT_BUCKETS - 1);
         let ow = &net.out_weights[b];
-        let w = if is_stm {
-            &ow[..HIDDEN_SIZE]
+        if net.pairwise {
+            let w = if is_stm {
+                &ow[..HALF_HIDDEN_SIZE]
+            } else {
+                &ow[HALF_HIDDEN_SIZE..HIDDEN_SIZE]
+            };
+            match delta {
+                SideDelta::Sub1Add1 { sub, add } => {
+                    let s = &net.ft_weights[usize::from(sub)];
+                    let a = &net.ft_weights[usize::from(add)];
+                    let (dst_lo, dst_hi) = dst.split_at_mut(HALF_HIDDEN_SIZE);
+                    let mut sum = 0i64;
+                    let mut offset = 0;
+                    while offset < HALF_HIDDEN_SIZE {
+                        let hi = offset + HALF_HIDDEN_SIZE;
+                        sum += i64::from(sub1_add1_pairwise_128(
+                            &mut dst_lo[offset..offset + 128],
+                            &mut dst_hi[offset..offset + 128],
+                            &src[offset..offset + 128],
+                            &src[hi..hi + 128],
+                            &s[offset..offset + 128],
+                            &s[hi..hi + 128],
+                            &a[offset..offset + 128],
+                            &a[hi..hi + 128],
+                            &w[offset..offset + 128],
+                        ));
+                        offset += 128;
+                    }
+                    sum
+                }
+                SideDelta::Sub2Add1 { sub1, sub2, add } => {
+                    let s1 = &net.ft_weights[usize::from(sub1)];
+                    let s2 = &net.ft_weights[usize::from(sub2)];
+                    let a = &net.ft_weights[usize::from(add)];
+                    let (dst_lo, dst_hi) = dst.split_at_mut(HALF_HIDDEN_SIZE);
+                    let mut sum = 0i64;
+                    let mut offset = 0;
+                    while offset < HALF_HIDDEN_SIZE {
+                        let hi = offset + HALF_HIDDEN_SIZE;
+                        sum += i64::from(sub2_add1_pairwise_128(
+                            &mut dst_lo[offset..offset + 128],
+                            &mut dst_hi[offset..offset + 128],
+                            &src[offset..offset + 128],
+                            &src[hi..hi + 128],
+                            &s1[offset..offset + 128],
+                            &s1[hi..hi + 128],
+                            &s2[offset..offset + 128],
+                            &s2[hi..hi + 128],
+                            &a[offset..offset + 128],
+                            &a[hi..hi + 128],
+                            &w[offset..offset + 128],
+                        ));
+                        offset += 128;
+                    }
+                    sum
+                }
+                _ => {
+                    Self::apply_side_delta(dst, src, delta, net);
+                    pairwise_dot_fast(dst, w)
+                }
+            }
         } else {
-            &ow[HIDDEN_SIZE..]
-        };
-        match delta {
-            SideDelta::Sub1Add1 { sub, add } => {
-                let s = &net.ft_weights[usize::from(sub)];
-                let a = &net.ft_weights[usize::from(add)];
-                let mut sum = 0i64;
-                let mut offset = 0;
-                while offset < HIDDEN_SIZE {
-                    sum += i64::from(sub1_add1_screlu_256(
-                        &mut dst[offset..offset + 256],
-                        &src[offset..offset + 256],
-                        &s[offset..offset + 256],
-                        &a[offset..offset + 256],
-                        &w[offset..offset + 256],
-                    ));
-                    offset += 256;
+            let w = if is_stm {
+                &ow[..HIDDEN_SIZE]
+            } else {
+                &ow[HIDDEN_SIZE..]
+            };
+            match delta {
+                SideDelta::Sub1Add1 { sub, add } => {
+                    let s = &net.ft_weights[usize::from(sub)];
+                    let a = &net.ft_weights[usize::from(add)];
+                    let mut sum = 0i64;
+                    let mut offset = 0;
+                    while offset < HIDDEN_SIZE {
+                        sum += i64::from(sub1_add1_screlu_256(
+                            &mut dst[offset..offset + 256],
+                            &src[offset..offset + 256],
+                            &s[offset..offset + 256],
+                            &a[offset..offset + 256],
+                            &w[offset..offset + 256],
+                        ));
+                        offset += 256;
+                    }
+                    sum
                 }
-                sum
-            }
-            SideDelta::Sub2Add1 { sub1, sub2, add } => {
-                let s1 = &net.ft_weights[usize::from(sub1)];
-                let s2 = &net.ft_weights[usize::from(sub2)];
-                let a = &net.ft_weights[usize::from(add)];
-                let mut sum = 0i64;
-                let mut offset = 0;
-                while offset < HIDDEN_SIZE {
-                    sum += i64::from(sub2_add1_screlu_256(
-                        &mut dst[offset..offset + 256],
-                        &src[offset..offset + 256],
-                        &s1[offset..offset + 256],
-                        &s2[offset..offset + 256],
-                        &a[offset..offset + 256],
-                        &w[offset..offset + 256],
-                    ));
-                    offset += 256;
+                SideDelta::Sub2Add1 { sub1, sub2, add } => {
+                    let s1 = &net.ft_weights[usize::from(sub1)];
+                    let s2 = &net.ft_weights[usize::from(sub2)];
+                    let a = &net.ft_weights[usize::from(add)];
+                    let mut sum = 0i64;
+                    let mut offset = 0;
+                    while offset < HIDDEN_SIZE {
+                        sum += i64::from(sub2_add1_screlu_256(
+                            &mut dst[offset..offset + 256],
+                            &src[offset..offset + 256],
+                            &s1[offset..offset + 256],
+                            &s2[offset..offset + 256],
+                            &a[offset..offset + 256],
+                            &w[offset..offset + 256],
+                        ));
+                        offset += 256;
+                    }
+                    sum
                 }
-                sum
-            }
-            _ => {
-                Self::apply_side_delta(dst, src, delta, net);
-                screlu_dot_fast(dst, w)
+                _ => {
+                    Self::apply_side_delta(dst, src, delta, net);
+                    screlu_dot_fast(dst, w)
+                }
             }
         }
     }
 
-    /// Evaluates a single-ply `SideDelta` + SCReLU dot product without writing `dst` back to
-    /// memory (used at QSearch leaves where most nodes stand-pat cut off without child moves).
+    /// Evaluates a single-ply `SideDelta` + SCReLU/Pairwise dot product without writing `dst`
+    /// back to memory (used at QSearch leaves where most nodes stand-pat cut off).
     #[inline(never)]
     #[must_use]
     pub fn delta_and_dot_readonly(
@@ -1014,47 +1367,101 @@ impl Accumulator {
         }
         let b = bucket.min(OUTPUT_BUCKETS - 1);
         let ow = &net.out_weights[b];
-        let w = if is_stm {
-            &ow[..HIDDEN_SIZE]
-        } else {
-            &ow[HIDDEN_SIZE..]
-        };
-        if let SideDelta::Sub1Add1 { sub, add } = delta {
-            let s = &net.ft_weights[usize::from(sub)];
-            let a = &net.ft_weights[usize::from(add)];
-            let mut sum = 0i64;
-            let mut offset = 0;
-            while offset < HIDDEN_SIZE {
-                sum += i64::from(sub1_add1_screlu_ro_256(
-                    &src[offset..offset + 256],
-                    &s[offset..offset + 256],
-                    &a[offset..offset + 256],
-                    &w[offset..offset + 256],
-                ));
-                offset += 256;
+        if net.pairwise {
+            let w = if is_stm {
+                &ow[..HALF_HIDDEN_SIZE]
+            } else {
+                &ow[HALF_HIDDEN_SIZE..HIDDEN_SIZE]
+            };
+            if let SideDelta::Sub1Add1 { sub, add } = delta {
+                let s = &net.ft_weights[usize::from(sub)];
+                let a = &net.ft_weights[usize::from(add)];
+                let mut sum = 0i64;
+                let mut offset = 0;
+                while offset < HALF_HIDDEN_SIZE {
+                    let hi = offset + HALF_HIDDEN_SIZE;
+                    sum += i64::from(sub1_add1_pairwise_ro_128(
+                        &src[offset..offset + 128],
+                        &src[hi..hi + 128],
+                        &s[offset..offset + 128],
+                        &s[hi..hi + 128],
+                        &a[offset..offset + 128],
+                        &a[hi..hi + 128],
+                        &w[offset..offset + 128],
+                    ));
+                    offset += 128;
+                }
+                Some(sum)
+            } else if let SideDelta::Sub2Add1 { sub1, sub2, add } = delta {
+                let s1 = &net.ft_weights[usize::from(sub1)];
+                let s2 = &net.ft_weights[usize::from(sub2)];
+                let a = &net.ft_weights[usize::from(add)];
+                let mut sum = 0i64;
+                let mut offset = 0;
+                while offset < HALF_HIDDEN_SIZE {
+                    let hi = offset + HALF_HIDDEN_SIZE;
+                    sum += i64::from(sub2_add1_pairwise_ro_128(
+                        &src[offset..offset + 128],
+                        &src[hi..hi + 128],
+                        &s1[offset..offset + 128],
+                        &s1[hi..hi + 128],
+                        &s2[offset..offset + 128],
+                        &s2[hi..hi + 128],
+                        &a[offset..offset + 128],
+                        &a[hi..hi + 128],
+                        &w[offset..offset + 128],
+                    ));
+                    offset += 128;
+                }
+                Some(sum)
+            } else if matches!(delta, SideDelta::Null) {
+                Some(pairwise_dot_fast(src, w))
+            } else {
+                None
             }
-            Some(sum)
-        } else if let SideDelta::Sub2Add1 { sub1, sub2, add } = delta {
-            let s1 = &net.ft_weights[usize::from(sub1)];
-            let s2 = &net.ft_weights[usize::from(sub2)];
-            let a = &net.ft_weights[usize::from(add)];
-            let mut sum = 0i64;
-            let mut offset = 0;
-            while offset < HIDDEN_SIZE {
-                sum += i64::from(sub2_add1_screlu_ro_256(
-                    &src[offset..offset + 256],
-                    &s1[offset..offset + 256],
-                    &s2[offset..offset + 256],
-                    &a[offset..offset + 256],
-                    &w[offset..offset + 256],
-                ));
-                offset += 256;
-            }
-            Some(sum)
-        } else if matches!(delta, SideDelta::Null) {
-            Some(screlu_dot_fast(src, w))
         } else {
-            None
+            let w = if is_stm {
+                &ow[..HIDDEN_SIZE]
+            } else {
+                &ow[HIDDEN_SIZE..]
+            };
+            if let SideDelta::Sub1Add1 { sub, add } = delta {
+                let s = &net.ft_weights[usize::from(sub)];
+                let a = &net.ft_weights[usize::from(add)];
+                let mut sum = 0i64;
+                let mut offset = 0;
+                while offset < HIDDEN_SIZE {
+                    sum += i64::from(sub1_add1_screlu_ro_256(
+                        &src[offset..offset + 256],
+                        &s[offset..offset + 256],
+                        &a[offset..offset + 256],
+                        &w[offset..offset + 256],
+                    ));
+                    offset += 256;
+                }
+                Some(sum)
+            } else if let SideDelta::Sub2Add1 { sub1, sub2, add } = delta {
+                let s1 = &net.ft_weights[usize::from(sub1)];
+                let s2 = &net.ft_weights[usize::from(sub2)];
+                let a = &net.ft_weights[usize::from(add)];
+                let mut sum = 0i64;
+                let mut offset = 0;
+                while offset < HIDDEN_SIZE {
+                    sum += i64::from(sub2_add1_screlu_ro_256(
+                        &src[offset..offset + 256],
+                        &s1[offset..offset + 256],
+                        &s2[offset..offset + 256],
+                        &a[offset..offset + 256],
+                        &w[offset..offset + 256],
+                    ));
+                    offset += 256;
+                }
+                Some(sum)
+            } else if matches!(delta, SideDelta::Null) {
+                Some(screlu_dot_fast(src, w))
+            } else {
+                None
+            }
         }
     }
 
@@ -1520,6 +1927,100 @@ mod tests {
         assert_eq!(
             Accumulator::delta_and_dot_readonly(&src.white, SideDelta::Null, true, 0, &fast_net),
             Some(Accumulator::dot_side(&src.white, true, 0, &fast_net))
+        );
+    }
+
+    #[test]
+    fn pairwise_cnue_v4_round_trip_and_fused_dot_parity() {
+        let base = NnueNetwork::default();
+        let mut pw_out = [[0i16; HIDDEN_SIZE]; OUTPUT_BUCKETS];
+        for (b, row) in pw_out.iter_mut().enumerate() {
+            for (j, w) in row.iter_mut().enumerate() {
+                *w = (((b * 13 + j * 7) % 121) as i16) - 60;
+            }
+        }
+        let pw_fast = NnueNetwork::from_pairwise_parts(
+            base.ft_weights.clone(),
+            base.ft_bias,
+            pw_out,
+            base.out_bias,
+        );
+        assert!(pw_fast.is_pairwise());
+        assert!(pw_fast.fast_screlu);
+
+        let bytes = pw_fast.to_bytes();
+        let decoded = NnueNetwork::from_bytes(&bytes).expect("valid CNUE v4 bytes");
+        assert_eq!(decoded, pw_fast);
+        assert!(decoded.is_pairwise());
+
+        let mut slow_out = pw_out;
+        slow_out[0][0] = 200; // forces exact i64 pairwise fallback
+        let pw_slow = NnueNetwork::from_pairwise_parts(
+            base.ft_weights.clone(),
+            base.ft_bias,
+            slow_out,
+            base.out_bias,
+        );
+        assert!(!pw_slow.fast_screlu);
+
+        let pos = Position::from_fen(
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        )
+        .unwrap();
+        for uci in ["e2a6", "e1g1", "c3b1"] {
+            let mv = pos.parse_uci_move(uci).unwrap();
+            let us = pos.side_to_move();
+            let (_, attacker) = pos.piece_on(mv.from()).unwrap();
+            let victim = if mv.is_capture() && !mv.is_en_passant() {
+                pos.piece_on(mv.to()).map(|(_, p)| p)
+            } else {
+                None
+            };
+            let w_king = pos.king_square(Color::White);
+            let b_king = pos.king_square(Color::Black);
+            let mut next = pos.clone();
+            let _ = next.make_move(mv);
+            let bucket = output_bucket(next.occupied().count());
+
+            for net in [&pw_fast, &pw_slow] {
+                let src = Accumulator::refresh(&pos, net);
+                let mut dst_w = [0i16; HIDDEN_SIZE];
+                let mut dst_b = [0i16; HIDDEN_SIZE];
+                let dw = side_delta_from_parts(Color::White, w_king, us, attacker, mv, victim);
+                let db = side_delta_from_parts(Color::Black, b_king, us, attacker, mv, victim);
+                let w_dot = Accumulator::apply_side_delta_and_dot(
+                    &mut dst_w, &src.white, dw, false, bucket, net,
+                );
+                let b_dot = Accumulator::apply_side_delta_and_dot(
+                    &mut dst_b, &src.black, db, true, bucket, net,
+                );
+                let fused_cp = Accumulator::finalize_dots(w_dot + b_dot, bucket, net);
+
+                let mut ref_w = [0i16; HIDDEN_SIZE];
+                let mut ref_b = [0i16; HIDDEN_SIZE];
+                Accumulator::apply_side_delta(&mut ref_w, &src.white, dw, net);
+                Accumulator::apply_side_delta(&mut ref_b, &src.black, db, net);
+                let sep_cp = Accumulator::evaluate_sides(&ref_w, &ref_b, Color::Black, bucket, net);
+                assert_eq!(dst_w, ref_w);
+                assert_eq!(dst_b, ref_b);
+                assert_eq!(fused_cp, sep_cp, "pairwise fused mismatch on {uci}");
+
+                if let Some(ro_w) =
+                    Accumulator::delta_and_dot_readonly(&src.white, dw, false, bucket, net)
+                {
+                    assert_eq!(ro_w, w_dot);
+                }
+                if let Some(ro_b) =
+                    Accumulator::delta_and_dot_readonly(&src.black, db, true, bucket, net)
+                {
+                    assert_eq!(ro_b, b_dot);
+                }
+            }
+        }
+        let src = Accumulator::refresh(&pos, &pw_fast);
+        assert_eq!(
+            Accumulator::delta_and_dot_readonly(&src.white, SideDelta::Null, true, 0, &pw_fast),
+            Some(Accumulator::dot_side(&src.white, true, 0, &pw_fast))
         );
     }
 }
