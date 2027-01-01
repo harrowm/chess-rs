@@ -4,11 +4,11 @@ use std::sync::LazyLock;
 
 /// Reverse Futility Pruning (static null move) parameters.
 pub const RFP_MAX_DEPTH: u8 = 6;
-pub const RFP_MARGIN_PER_DEPTH: i32 = 90;
+pub const RFP_MARGIN_PER_DEPTH: i32 = 120;
 
 /// Razoring margins indexed by depth `0..=1`.
 pub const RAZOR_MAX_DEPTH: u8 = 1;
-pub const RAZOR_MARGIN: [i32; 2] = [0, 350];
+pub const RAZOR_MARGIN: [i32; 2] = [0, 480];
 
 /// Null Move Pruning minimum depth.
 pub const NMP_MIN_DEPTH: u8 = 3;
@@ -18,8 +18,8 @@ pub const IIR_MIN_DEPTH: u8 = 4;
 
 /// Futility pruning parameters for quiet moves.
 pub const FUTILITY_MAX_DEPTH: u8 = 5;
-pub const FUTILITY_BASE: i32 = 100;
-pub const FUTILITY_PER_DEPTH: i32 = 110;
+pub const FUTILITY_BASE: i32 = 140;
+pub const FUTILITY_PER_DEPTH: i32 = 140;
 
 /// Main-search SEE pruning parameters (captures & quiet moves).
 pub const SEE_PRUNE_MAX_DEPTH: u8 = 4;
@@ -35,7 +35,7 @@ pub const SINGULAR_MARGIN_PER_DEPTH: i32 = 2;
 
 /// ProbCut minimum depth and beta margin (centipawns).
 pub const PROBCUT_MIN_DEPTH: u8 = 5;
-pub const PROBCUT_MARGIN: i32 = 200;
+pub const PROBCUT_MARGIN: i32 = 240;
 
 /// History leaf pruning thresholds for quiet moves at shallow depths.
 pub const HISTORY_PRUNE_MAX_DEPTH: u8 = 3;

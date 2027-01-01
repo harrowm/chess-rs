@@ -1250,7 +1250,7 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 && static_eval >= beta
                 && pos.has_non_pawn_material(us)
             {
-                let r = 3 + (depth / 4) + ((static_eval - beta) / 180).clamp(0, 3) as u8;
+                let r = 3 + (depth / 4) + ((static_eval - beta) / 240).clamp(0, 3) as u8;
                 let null_depth = depth.saturating_sub(1 + r);
                 self.cont_keys[ply] = ContKey::NONE;
                 self.push_nnue_null(ply);
