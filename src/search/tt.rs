@@ -1,7 +1,8 @@
-//! Lockless 16-byte transposition table using XOR key verification.
+//! Lockless 4-way 64-byte cache-line-aligned transposition table using XOR key verification.
 //!
-//! Each entry consists of two `AtomicU64` words (`key ^ data` and `data`), providing safe,
-//! lock-free reads and writes across Lazy SMP threads with `#![forbid(unsafe_code)]`.
+//! Each 64-byte cache line holds 4 lock-free 16-byte slots (`key ^ data` and `data`), providing
+//! safe, lock-free reads and writes across Lazy SMP threads with `#![forbid(unsafe_code)]`,
+//! zero extra cache misses per probe, and 4-way depth/age replacement.
 //! Mate scores are normalized relative to root ply on store and restored on probe.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -11,6 +12,9 @@ use crate::search::MATE_BOUND;
 
 /// Sentinel static-eval value meaning "not stored".
 pub const NO_EVAL: i16 = i16::MIN;
+
+/// Number of 16-byte entries per 64-byte cache-line cluster (`4 * 16 = 64 bytes`).
+const CLUSTER_SIZE: usize = 4;
 
 /// Score bound stored in a transposition table entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,17 +64,30 @@ impl AtomicEntry {
     }
 }
 
-/// Fixed-size power-of-two lockless transposition table.
+/// Four 16-byte lockless atomic entries packed into one 64-byte cache line.
+#[repr(C, align(64))]
+struct TtCluster {
+    entries: [AtomicEntry; CLUSTER_SIZE],
+}
+
+impl TtCluster {
+    fn new() -> Self {
+        Self {
+            entries: std::array::from_fn(|_| AtomicEntry::new()),
+        }
+    }
+}
+
+/// Fixed-size 4-way clustered lockless transposition table.
 pub struct TranspositionTable {
-    entries: Vec<AtomicEntry>,
-    mask: usize,
+    clusters: Vec<TtCluster>,
     generation: AtomicU8,
 }
 
 impl std::fmt::Debug for TranspositionTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TranspositionTable")
-            .field("entries", &self.entries.len())
+            .field("entries", &self.len())
             .field("generation", &self.generation.load(Ordering::Relaxed))
             .finish()
     }
@@ -81,43 +98,42 @@ impl TranspositionTable {
     #[must_use]
     pub fn with_mb(mb: usize) -> Self {
         let bytes = mb.max(1) * 1024 * 1024;
-        let raw_entries = (bytes / 16).max(1024);
-        let count = if raw_entries.is_power_of_two() {
-            raw_entries
-        } else {
-            raw_entries.next_power_of_two() >> 1
-        }
-        .max(1024);
-        Self::with_entries(count)
+        let cluster_count = (bytes / (16 * CLUSTER_SIZE)).max(256);
+        Self::with_entries(cluster_count * CLUSTER_SIZE)
     }
 
-    /// Allocates a table with an exact power-of-two entry count (minimum 16).
+    /// Allocates a table with at least `count` total entries (rounded up to a multiple of 4,
+    /// minimum 16 entries / 4 clusters).
     #[must_use]
     pub fn with_entries(count: usize) -> Self {
-        let n = count.max(16).next_power_of_two();
-        let mut entries = Vec::with_capacity(n);
-        for _ in 0..n {
-            entries.push(AtomicEntry::new());
+        let n_clusters = count.max(16).div_ceil(CLUSTER_SIZE);
+        let mut clusters = Vec::with_capacity(n_clusters);
+        for _ in 0..n_clusters {
+            clusters.push(TtCluster::new());
         }
         Self {
-            entries,
-            mask: n - 1,
+            clusters,
             generation: AtomicU8::new(0),
         }
+    }
+
+    #[inline]
+    fn cluster_index(&self, hash: u64) -> usize {
+        ((u128::from(hash) * (self.clusters.len() as u128)) >> 64) as usize
     }
 
     /// Number of 16-byte slots in the table.
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.clusters.len() * CLUSTER_SIZE
     }
 
     /// Always false (minimum table size is 16 entries).
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.clusters.is_empty()
     }
 
     /// Advances the 5-bit search generation counter (called once per root search).
@@ -130,47 +146,53 @@ impl TranspositionTable {
 
     /// Zeroes all entries and resets the generation counter.
     pub fn clear(&self) {
-        for slot in &self.entries {
-            slot.key_xor_data.store(0, Ordering::Relaxed);
-            slot.data.store(0, Ordering::Relaxed);
+        for cluster in &self.clusters {
+            for slot in &cluster.entries {
+                slot.key_xor_data.store(0, Ordering::Relaxed);
+                slot.data.store(0, Ordering::Relaxed);
+            }
         }
         self.generation.store(0, Ordering::Relaxed);
     }
 
-    /// Probes the table for `hash`, adjusting mate scores for `ply`.
+    /// Probes the 4-way cluster for `hash`, adjusting mate scores for `ply`.
     #[inline]
     #[must_use]
     pub fn probe(&self, hash: u64, ply: usize) -> Option<TtHit> {
-        let slot = &self.entries[(hash as usize) & self.mask];
-        let data = slot.data.load(Ordering::Relaxed);
-        if data == 0 {
-            return None;
+        let cluster = &self.clusters[self.cluster_index(hash)];
+        for slot in &cluster.entries {
+            let data = slot.data.load(Ordering::Relaxed);
+            if data == 0 {
+                continue;
+            }
+            let key = slot.key_xor_data.load(Ordering::Relaxed) ^ data;
+            if key != hash {
+                continue;
+            }
+            let (mv, raw_score, raw_eval, depth, bound, tt_pv, _age) = unpack(data);
+            if bound == Bound::None {
+                return None;
+            }
+            let score = score_from_tt(i32::from(raw_score), ply);
+            let static_eval = if raw_eval == NO_EVAL {
+                None
+            } else {
+                Some(i32::from(raw_eval))
+            };
+            return Some(TtHit {
+                best_move: mv,
+                score,
+                static_eval,
+                depth,
+                bound,
+                tt_pv,
+            });
         }
-        let key = slot.key_xor_data.load(Ordering::Relaxed) ^ data;
-        if key != hash {
-            return None;
-        }
-        let (mv, raw_score, raw_eval, depth, bound, tt_pv, _age) = unpack(data);
-        if bound == Bound::None {
-            return None;
-        }
-        let score = score_from_tt(i32::from(raw_score), ply);
-        let static_eval = if raw_eval == NO_EVAL {
-            None
-        } else {
-            Some(i32::from(raw_eval))
-        };
-        Some(TtHit {
-            best_move: mv,
-            score,
-            static_eval,
-            depth,
-            bound,
-            tt_pv,
-        })
+        None
     }
 
-    /// Stores a search result using depth + generation + exact-bound replacement.
+    /// Stores a search result into the 4-way cluster using exact-key update or lowest-priority
+    /// (`depth - 8 * age_delta + 2 * exact`) victim eviction.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn store(
@@ -184,27 +206,40 @@ impl TranspositionTable {
         bound: Bound,
         tt_pv: bool,
     ) {
-        let slot = &self.entries[(hash as usize) & self.mask];
+        let cluster = &self.clusters[self.cluster_index(hash)];
         let curr_age = self.generation.load(Ordering::Relaxed) & 0x1F;
 
-        let existing_data = slot.data.load(Ordering::Relaxed);
+        let mut victim_idx = 0usize;
+        let mut victim_priority = i32::MAX;
         let mut mv_to_store = best_move;
-        if existing_data != 0 {
-            let existing_key = slot.key_xor_data.load(Ordering::Relaxed) ^ existing_data;
-            let (old_mv, _, _, old_depth, _, _old_pv, old_age) = unpack(existing_data);
-            if depth == 0 && old_age == curr_age && old_depth >= 1 {
-                return;
+
+        for (i, slot) in cluster.entries.iter().enumerate() {
+            let existing_data = slot.data.load(Ordering::Relaxed);
+            if existing_data == 0 {
+                victim_idx = i;
+                break;
             }
+            let existing_key = slot.key_xor_data.load(Ordering::Relaxed) ^ existing_data;
+            let (old_mv, _, _, old_depth, old_bound, _old_pv, old_age) = unpack(existing_data);
             if existing_key == hash {
-                // Preserve an existing move if this upper-bound store has no best move.
                 if mv_to_store.is_none() {
                     mv_to_store = old_mv;
                 }
-                if bound != Bound::Exact && depth + 2 < old_depth && old_age == curr_age {
+                if bound != Bound::Exact
+                    && old_age == curr_age
+                    && (depth == 0 && old_depth >= 1 || depth + 2 < old_depth)
+                {
                     return;
                 }
-            } else if old_age == curr_age && old_depth > depth + 1 && bound != Bound::Exact {
-                return;
+                victim_idx = i;
+                break;
+            }
+            let age_diff = i32::from(curr_age.wrapping_sub(old_age) & 0x1F);
+            let priority =
+                i32::from(old_depth) - 8 * age_diff + 2 * i32::from(old_bound == Bound::Exact);
+            if priority < victim_priority {
+                victim_priority = priority;
+                victim_idx = i;
             }
         }
 
@@ -223,6 +258,7 @@ impl TranspositionTable {
             tt_pv,
             curr_age,
         );
+        let slot = &cluster.entries[victim_idx];
         slot.data.store(packed, Ordering::Relaxed);
         slot.key_xor_data.store(hash ^ packed, Ordering::Relaxed);
     }
@@ -231,18 +267,21 @@ impl TranspositionTable {
     #[must_use]
     pub fn hashfull(&self) -> u32 {
         let curr_age = self.generation.load(Ordering::Relaxed) & 0x1F;
-        let sample = self.entries.len().min(1000);
+        let sample_clusters = self.clusters.len().min(250);
+        let sample_entries = sample_clusters * CLUSTER_SIZE;
         let mut used = 0u32;
-        for slot in &self.entries[..sample] {
-            let data = slot.data.load(Ordering::Relaxed);
-            if data != 0 {
-                let (_, _, _, _, bound, _, age) = unpack(data);
-                if bound != Bound::None && age == curr_age {
-                    used += 1;
+        for cluster in &self.clusters[..sample_clusters] {
+            for slot in &cluster.entries {
+                let data = slot.data.load(Ordering::Relaxed);
+                if data != 0 {
+                    let (_, _, _, _, bound, _, age) = unpack(data);
+                    if bound != Bound::None && age == curr_age {
+                        used += 1;
+                    }
                 }
             }
         }
-        (used * 1000) / sample as u32
+        (used * 1000) / sample_entries as u32
     }
 }
 
