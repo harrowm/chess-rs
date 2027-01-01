@@ -629,13 +629,17 @@ fn sub2_add2(
 /// without any `unsafe` or CPU-specific intrinsics.
 #[inline]
 fn screlu_dot_256(acc: &[i16], weights: &[i16]) -> i32 {
-    let mut sum = 0i32;
-    for (&x, &w) in acc[..256].iter().zip(&weights[..256]) {
-        let c = x.clamp(0, QA as i16);
-        let cw = c.wrapping_mul(w);
-        sum += i32::from(c) * i32::from(cw);
+    let (a0, a1) = acc[..256].split_at(128);
+    let (w0, w1) = weights[..256].split_at(128);
+    let mut sum0 = 0i32;
+    let mut sum1 = 0i32;
+    for i in 0..128 {
+        let c0 = a0[i].clamp(0, QA as i16);
+        sum0 += i32::from(c0) * i32::from(c0.wrapping_mul(w0[i]));
+        let c1 = a1[i].clamp(0, QA as i16);
+        sum1 += i32::from(c1) * i32::from(c1.wrapping_mul(w1[i]));
     }
-    sum
+    sum0 + sum1
 }
 
 /// Evaluates a full `HIDDEN_SIZE` SCReLU dot product by summing provably overflow-free
@@ -673,20 +677,25 @@ fn sub1_add1_screlu_256(
     add: &[i16],
     weights: &[i16],
 ) -> i32 {
-    let dst = &mut dst[..256];
-    let src = &src[..256];
-    let sub = &sub[..256];
-    let add = &add[..256];
-    let weights = &weights[..256];
-    let mut sum = 0i32;
-    for i in 0..256 {
-        let v = src[i].wrapping_sub(sub[i]).wrapping_add(add[i]);
-        dst[i] = v;
-        let c = v.clamp(0, QA as i16);
-        let cw = c.wrapping_mul(weights[i]);
-        sum += i32::from(c) * i32::from(cw);
+    let (d0, d1) = dst[..256].split_at_mut(128);
+    let (s0, s1) = src[..256].split_at(128);
+    let (b0, b1) = sub[..256].split_at(128);
+    let (a0, a1) = add[..256].split_at(128);
+    let (w0, w1) = weights[..256].split_at(128);
+    let mut sum0 = 0i32;
+    let mut sum1 = 0i32;
+    for i in 0..128 {
+        let v0 = s0[i].wrapping_sub(b0[i]).wrapping_add(a0[i]);
+        d0[i] = v0;
+        let c0 = v0.clamp(0, QA as i16);
+        sum0 += i32::from(c0) * i32::from(c0.wrapping_mul(w0[i]));
+
+        let v1 = s1[i].wrapping_sub(b1[i]).wrapping_add(a1[i]);
+        d1[i] = v1;
+        let c1 = v1.clamp(0, QA as i16);
+        sum1 += i32::from(c1) * i32::from(c1.wrapping_mul(w1[i]));
     }
-    sum
+    sum0 + sum1
 }
 
 #[inline]
@@ -698,42 +707,54 @@ fn sub2_add1_screlu_256(
     add: &[i16],
     weights: &[i16],
 ) -> i32 {
-    let dst = &mut dst[..256];
-    let src = &src[..256];
-    let sub1 = &sub1[..256];
-    let sub2 = &sub2[..256];
-    let add = &add[..256];
-    let weights = &weights[..256];
-    let mut sum = 0i32;
-    for i in 0..256 {
-        let v = src[i]
-            .wrapping_sub(sub1[i])
-            .wrapping_sub(sub2[i])
-            .wrapping_add(add[i]);
-        dst[i] = v;
-        let c = v.clamp(0, QA as i16);
-        let cw = c.wrapping_mul(weights[i]);
-        sum += i32::from(c) * i32::from(cw);
+    let (d0, d1) = dst[..256].split_at_mut(128);
+    let (s0, s1) = src[..256].split_at(128);
+    let (b10, b11) = sub1[..256].split_at(128);
+    let (b20, b21) = sub2[..256].split_at(128);
+    let (a0, a1) = add[..256].split_at(128);
+    let (w0, w1) = weights[..256].split_at(128);
+    let mut sum0 = 0i32;
+    let mut sum1 = 0i32;
+    for i in 0..128 {
+        let v0 = s0[i]
+            .wrapping_sub(b10[i])
+            .wrapping_sub(b20[i])
+            .wrapping_add(a0[i]);
+        d0[i] = v0;
+        let c0 = v0.clamp(0, QA as i16);
+        sum0 += i32::from(c0) * i32::from(c0.wrapping_mul(w0[i]));
+
+        let v1 = s1[i]
+            .wrapping_sub(b11[i])
+            .wrapping_sub(b21[i])
+            .wrapping_add(a1[i]);
+        d1[i] = v1;
+        let c1 = v1.clamp(0, QA as i16);
+        sum1 += i32::from(c1) * i32::from(c1.wrapping_mul(w1[i]));
     }
-    sum
+    sum0 + sum1
 }
 
 /// Write-free fused `Sub1Add1` + SCReLU dot product for leaf (QSearch) evaluations where `dst`
 /// is not written back to `nnue_stack`, avoiding 1.5 KB of L1D store traffic per perspective.
 #[inline]
 fn sub1_add1_screlu_ro_256(src: &[i16], sub: &[i16], add: &[i16], weights: &[i16]) -> i32 {
-    let src = &src[..256];
-    let sub = &sub[..256];
-    let add = &add[..256];
-    let weights = &weights[..256];
-    let mut sum = 0i32;
-    for i in 0..256 {
-        let v = src[i].wrapping_sub(sub[i]).wrapping_add(add[i]);
-        let c = v.clamp(0, QA as i16);
-        let cw = c.wrapping_mul(weights[i]);
-        sum += i32::from(c) * i32::from(cw);
+    let (s0, s1) = src[..256].split_at(128);
+    let (b0, b1) = sub[..256].split_at(128);
+    let (a0, a1) = add[..256].split_at(128);
+    let (w0, w1) = weights[..256].split_at(128);
+    let mut sum0 = 0i32;
+    let mut sum1 = 0i32;
+    for i in 0..128 {
+        let v0 = s0[i].wrapping_sub(b0[i]).wrapping_add(a0[i]);
+        let c0 = v0.clamp(0, QA as i16);
+        sum0 += i32::from(c0) * i32::from(c0.wrapping_mul(w0[i]));
+
+        let v1 = s1[i].wrapping_sub(b1[i]).wrapping_add(a1[i]);
+        let c1 = v1.clamp(0, QA as i16);
+        sum1 += i32::from(c1) * i32::from(c1.wrapping_mul(w1[i]));
     }
-    sum
+    sum0 + sum1
 }
 
 /// Write-free fused `Sub2Add1` + SCReLU dot product for leaf (QSearch) capture evaluations.
@@ -745,22 +766,29 @@ fn sub2_add1_screlu_ro_256(
     add: &[i16],
     weights: &[i16],
 ) -> i32 {
-    let src = &src[..256];
-    let sub1 = &sub1[..256];
-    let sub2 = &sub2[..256];
-    let add = &add[..256];
-    let weights = &weights[..256];
-    let mut sum = 0i32;
-    for i in 0..256 {
-        let v = src[i]
-            .wrapping_sub(sub1[i])
-            .wrapping_sub(sub2[i])
-            .wrapping_add(add[i]);
-        let c = v.clamp(0, QA as i16);
-        let cw = c.wrapping_mul(weights[i]);
-        sum += i32::from(c) * i32::from(cw);
+    let (s0, s1) = src[..256].split_at(128);
+    let (b10, b11) = sub1[..256].split_at(128);
+    let (b20, b21) = sub2[..256].split_at(128);
+    let (a0, a1) = add[..256].split_at(128);
+    let (w0, w1) = weights[..256].split_at(128);
+    let mut sum0 = 0i32;
+    let mut sum1 = 0i32;
+    for i in 0..128 {
+        let v0 = s0[i]
+            .wrapping_sub(b10[i])
+            .wrapping_sub(b20[i])
+            .wrapping_add(a0[i]);
+        let c0 = v0.clamp(0, QA as i16);
+        sum0 += i32::from(c0) * i32::from(c0.wrapping_mul(w0[i]));
+
+        let v1 = s1[i]
+            .wrapping_sub(b11[i])
+            .wrapping_sub(b21[i])
+            .wrapping_add(a1[i]);
+        let c1 = v1.clamp(0, QA as i16);
+        sum1 += i32::from(c1) * i32::from(c1.wrapping_mul(w1[i]));
     }
-    sum
+    sum0 + sum1
 }
 
 impl Accumulator {
