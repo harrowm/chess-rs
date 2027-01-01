@@ -178,10 +178,22 @@ impl UciSession {
             }
             Ok(OptionUpdate::UseNnue(flag)) => self.engine.use_nnue = flag,
             Ok(OptionUpdate::EvalFile(path)) if !path.is_empty() && path != "<empty>" => {
-                match crate::eval::nnue::NnueEvaluator::from_file(std::path::Path::new(&path)) {
-                    Ok(nnue) => self.engine.nnue = nnue,
+                match crate::eval::nnue::NnueNetwork::from_file(std::path::Path::new(&path)) {
+                    Ok(net) => self.engine.nnue.set_network(net),
                     Err(e) => writeln!(out, "info string {e}")?,
                 }
+            }
+            Ok(OptionUpdate::EvalFileSmall(path)) if path.is_empty() || path == "<empty>" => {
+                self.engine.nnue.set_small(None);
+            }
+            Ok(OptionUpdate::EvalFileSmall(path)) => {
+                match crate::eval::nnue::SmallNnueNetwork::from_file(std::path::Path::new(&path)) {
+                    Ok(small) => self.engine.nnue.set_small(Some(small)),
+                    Err(e) => writeln!(out, "info string {e}")?,
+                }
+            }
+            Ok(OptionUpdate::DualNetThreshold(t)) => {
+                self.engine.nnue.set_dual_net_threshold(t);
             }
             Ok(OptionUpdate::SyzygyPath(path)) => {
                 let (ok, max_pieces) = self.engine.set_syzygy_path(std::path::Path::new(&path));
@@ -411,6 +423,14 @@ mod tests {
             crate::eval::nnue::NnueNetwork::default().to_bytes(),
         )
         .unwrap();
+        let tmp_small = std::env::temp_dir().join("chess_rs_uci_test_small.cnue");
+        let small_net = crate::eval::nnue::SmallNnueNetwork::from_parts(
+            vec![[0i16; crate::eval::nnue::SMALL_HIDDEN_SIZE]; crate::eval::nnue::INPUT_FEATURES],
+            [0i16; crate::eval::nnue::SMALL_HIDDEN_SIZE],
+            [[[0i16; crate::eval::nnue::SMALL_HIDDEN_SIZE]; 2]; crate::eval::nnue::OUTPUT_BUCKETS],
+            [0i16; crate::eval::nnue::OUTPUT_BUCKETS],
+        );
+        std::fs::write(&tmp_small, small_net.to_bytes()).unwrap();
         let script = format!(
             "\
 uci
@@ -429,6 +449,10 @@ setoption name UseNNUE value true
 setoption name UseNNUE value false
 setoption name EvalFile value /nonexistent/model.cnue
 setoption name EvalFile value {}
+setoption name EvalFileSmall value /nonexistent/small.cnue
+setoption name EvalFileSmall value {}
+setoption name DualNetThreshold value 200
+setoption name EvalFileSmall value <empty>
 setoption name SyzygyPath value /tmp
 setoption name SyzygyPath value /nonexistent_syzygy_dir
 setoption name SyzygyProbeDepth value 2
@@ -450,12 +474,14 @@ stop
 ponderhit
 quit
 ",
-            tmp_nnue.display()
+            tmp_nnue.display(),
+            tmp_small.display()
         );
         let mut session = UciSession::new();
         let mut out = Vec::new();
         session.run(Cursor::new(script), &mut out).unwrap();
         let _ = std::fs::remove_file(&tmp_nnue);
+        let _ = std::fs::remove_file(&tmp_small);
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("id name chess-rs"));
         assert!(text.contains("option name Ponder type check default false"));

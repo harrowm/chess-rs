@@ -1,8 +1,9 @@
 //! Typed UCI engine options (`Hash`, `Threads`, `Move Overhead`, `Ponder`, `UCI_ShowWDL`,
-//! `OwnBook`, `BookFile`, `UseNNUE`, `EvalFile`, `SyzygyPath`, `SyzygyProbeDepth`,
-//! `UCI_Chess960`, `Clear Hash`).
+//! `OwnBook`, `BookFile`, `UseNNUE`, `EvalFile`, `EvalFileSmall`, `DualNetThreshold`,
+//! `SyzygyPath`, `SyzygyProbeDepth`, `UCI_Chess960`, `Clear Hash`).
 
 use crate::ChessError;
+use crate::eval::nnue::DEFAULT_DUAL_NET_THRESHOLD;
 
 /// Default, minimum, and maximum bounds for UCI options.
 pub const DEFAULT_HASH_MB: usize = 16;
@@ -15,6 +16,8 @@ pub const MAX_THREADS: usize = 64;
 
 pub const DEFAULT_MOVE_OVERHEAD_MS: u64 = 10;
 pub const MAX_MOVE_OVERHEAD_MS: u64 = 5000;
+
+pub const MAX_DUAL_NET_THRESHOLD: i32 = 2000;
 
 pub const DEFAULT_SYZYGY_PROBE_DEPTH: u8 = 1;
 pub const MAX_SYZYGY_PROBE_DEPTH: u8 = 100;
@@ -31,6 +34,8 @@ pub struct UciOptions {
     pub book_file: String,
     pub use_nnue: bool,
     pub eval_file: String,
+    pub eval_file_small: String,
+    pub dual_net_threshold: i32,
     pub syzygy_path: String,
     pub syzygy_probe_depth: u8,
 }
@@ -47,6 +52,8 @@ impl Default for UciOptions {
             book_file: String::new(),
             use_nnue: true,
             eval_file: String::new(),
+            eval_file_small: String::new(),
+            dual_net_threshold: DEFAULT_DUAL_NET_THRESHOLD,
             syzygy_path: String::new(),
             syzygy_probe_depth: DEFAULT_SYZYGY_PROBE_DEPTH,
         }
@@ -73,6 +80,10 @@ impl UciOptions {
             "option name BookFile type string default <empty>".to_string(),
             "option name UseNNUE type check default true".to_string(),
             "option name EvalFile type string default <empty>".to_string(),
+            "option name EvalFileSmall type string default <empty>".to_string(),
+            format!(
+                "option name DualNetThreshold type spin default {DEFAULT_DUAL_NET_THRESHOLD} min 0 max {MAX_DUAL_NET_THRESHOLD}"
+            ),
             "option name SyzygyPath type string default <empty>".to_string(),
             format!(
                 "option name SyzygyProbeDepth type spin default {DEFAULT_SYZYGY_PROBE_DEPTH} min 1 max {MAX_SYZYGY_PROBE_DEPTH}"
@@ -156,6 +167,26 @@ impl UciOptions {
                 self.eval_file = path.clone();
                 Ok(OptionUpdate::EvalFile(path))
             }
+            "evalfilesmall" => {
+                let path = value.unwrap_or("").to_string();
+                self.eval_file_small = path.clone();
+                Ok(OptionUpdate::EvalFileSmall(path))
+            }
+            "dualnetthreshold" => {
+                let raw = value.ok_or_else(|| {
+                    ChessError::InvalidUci("missing DualNetThreshold value".into())
+                })?;
+                let parsed: i32 = raw.parse().map_err(|_| {
+                    ChessError::InvalidUci(format!("invalid DualNetThreshold '{raw}'"))
+                })?;
+                if !(0..=MAX_DUAL_NET_THRESHOLD).contains(&parsed) {
+                    return Err(ChessError::InvalidUci(format!(
+                        "DualNetThreshold {parsed} out of range 0..={MAX_DUAL_NET_THRESHOLD}"
+                    )));
+                }
+                self.dual_net_threshold = parsed;
+                Ok(OptionUpdate::DualNetThreshold(parsed))
+            }
             "syzygypath" => {
                 let path = value.unwrap_or("").to_string();
                 self.syzygy_path = path.clone();
@@ -209,6 +240,8 @@ pub enum OptionUpdate {
     BookFile(String),
     UseNnue(bool),
     EvalFile(String),
+    EvalFileSmall(String),
+    DualNetThreshold(i32),
     SyzygyPath(String),
     SyzygyProbeDepth(u8),
     UciChess960(bool),
@@ -222,7 +255,7 @@ mod tests {
     #[test]
     fn validates_and_applies_options() {
         let mut opts = UciOptions::default();
-        assert_eq!(UciOptions::uci_declarations().len(), 12);
+        assert_eq!(UciOptions::uci_declarations().len(), 14);
         assert_eq!(
             opts.set("Hash", Some("64")).unwrap(),
             OptionUpdate::Hash(64)
@@ -268,6 +301,15 @@ mod tests {
             OptionUpdate::EvalFile("net.cnue".into())
         );
         assert_eq!(
+            opts.set("EvalFileSmall", Some("small.cnue")).unwrap(),
+            OptionUpdate::EvalFileSmall("small.cnue".into())
+        );
+        assert_eq!(
+            opts.set("DualNetThreshold", Some("300")).unwrap(),
+            OptionUpdate::DualNetThreshold(300)
+        );
+        assert_eq!(opts.dual_net_threshold, 300);
+        assert_eq!(
             opts.set("SyzygyPath", Some("/tmp")).unwrap(),
             OptionUpdate::SyzygyPath("/tmp".into())
         );
@@ -298,6 +340,10 @@ mod tests {
         assert!(opts.set("UCI_ShowWDL", Some("1")).is_err());
         assert!(opts.set("SyzygyProbeDepth", Some("0")).is_err());
         assert!(opts.set("SyzygyProbeDepth", Some("abc")).is_err());
+        assert!(opts.set("DualNetThreshold", Some("-1")).is_err());
+        assert!(opts.set("DualNetThreshold", Some("9999")).is_err());
+        assert!(opts.set("DualNetThreshold", Some("abc")).is_err());
+        assert!(opts.set("DualNetThreshold", None).is_err());
         assert!(opts.set("SyzygyProbeDepth", None).is_err());
         assert!(opts.set("UseNNUE", Some("maybe")).is_err());
         assert!(opts.set("UseNNUE", None).is_err());

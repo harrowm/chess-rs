@@ -301,10 +301,13 @@ impl FloatNnue {
         for (d, &s) in ft_bias.iter_mut().zip(&self.ft_bias) {
             *d = (s.clamp(-1.98, 1.98) * qa).round() as i16;
         }
-        let mut out_weights = [[0i16; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS];
+        let mut out_weights = [[[0i16; HIDDEN_SIZE]; 2]; OUTPUT_BUCKETS];
         for (dst_b, src_b) in out_weights.iter_mut().zip(&self.out_weights) {
-            for (d, &s) in dst_b.iter_mut().zip(src_b) {
+            for (d, &s) in dst_b[0].iter_mut().zip(&src_b[..HIDDEN_SIZE]) {
                 // Keep |w| <= 127 so QA * |w| = 255 * 127 = 32,385 <= i16::MAX for SIMD i16 SCReLU.
+                *d = (s * qb).round().clamp(-127.0, 127.0) as i16;
+            }
+            for (d, &s) in dst_b[1].iter_mut().zip(&src_b[HIDDEN_SIZE..]) {
                 *d = (s * qb).round().clamp(-127.0, 127.0) as i16;
             }
         }
@@ -345,9 +348,9 @@ pub fn quantized_mse(net: &NnueNetwork, samples: &[NnueSample]) -> f32 {
         let mut acc_sum: i64 = 0;
         for j in 0..HIDDEN_SIZE {
             let v1 = i32::from(stm[j]).clamp(0, QA);
-            acc_sum += i64::from(v1 * v1) * i64::from(ow[j]);
+            acc_sum += i64::from(v1 * v1) * i64::from(ow[0][j]);
             let v2 = i32::from(nstm[j]).clamp(0, QA);
-            acc_sum += i64::from(v2 * v2) * i64::from(ow[HIDDEN_SIZE + j]);
+            acc_sum += i64::from(v2 * v2) * i64::from(ow[1][j]);
         }
         let scaled = acc_sum / i64::from(QA) + i64::from(net.out_bias[b]) * i64::from(QA);
         let cp = ((scaled * i64::from(EVAL_SCALE)) / (i64::from(QA) * i64::from(QB))) as f32;

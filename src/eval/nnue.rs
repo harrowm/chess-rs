@@ -46,6 +46,13 @@ pub const INPUT_FEATURES: usize = KING_BUCKETS * BASE_FEATURES;
 /// Hidden layer width per perspective (multiple of 256 for overflow-free chunked NEON/AVX2 SCReLU).
 pub const HIDDEN_SIZE: usize = 768;
 
+/// Small-net hidden layer width per perspective for Stockfish-style Dual-Net evaluation.
+pub const SMALL_HIDDEN_SIZE: usize = 128;
+
+/// Default centipawn threshold above which the fast Small Net returns directly without invoking
+/// the wider Big Net (`|small_raw| >= threshold`).
+pub const DEFAULT_DUAL_NET_THRESHOLD: i32 = 240;
+
 /// Number of material-count output buckets (`0` = deep endgame 2..=5 pieces .. `7` = opening 30..=32).
 pub const OUTPUT_BUCKETS: usize = 8;
 
@@ -170,23 +177,29 @@ pub(crate) fn scale_eval(score: i32, pos: &Position) -> i32 {
     apply_fifty_move_decay(scaled, pos.halfmove_clock())
 }
 
-/// Quantized NNUE weights (`(8x768 -> 768)x2 -> 8`), 64-byte aligned for SIMD loads.
+/// Quantized NNUE weights (`(8x768 -> HL)x2 -> 8`), 64-byte aligned for SIMD loads.
 #[repr(C, align(64))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NnueNetwork {
-    /// Output weights `[OUTPUT_BUCKETS][2 * HIDDEN_SIZE]` (`[0..HL]` = stm, `[HL..2*HL]` = nstm).
-    pub out_weights: [[i16; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS],
-    /// Feature transformer bias `[HIDDEN_SIZE]`.
-    pub ft_bias: [i16; HIDDEN_SIZE],
+pub struct NnueNet<const HL: usize> {
+    /// Output weights `[OUTPUT_BUCKETS][2][HL]` (`[0]` = stm, `[1]` = nstm).
+    pub out_weights: [[[i16; HL]; 2]; OUTPUT_BUCKETS],
+    /// Feature transformer bias `[HL]`.
+    pub ft_bias: [i16; HL],
     /// Output biases `[OUTPUT_BUCKETS]`.
     pub out_bias: [i16; OUTPUT_BUCKETS],
-    /// Feature transformer weights `[INPUT_FEATURES][HIDDEN_SIZE]`.
-    pub ft_weights: Vec<[i16; HIDDEN_SIZE]>,
+    /// Feature transformer weights `[INPUT_FEATURES][HL]`.
+    pub ft_weights: Vec<[i16; HL]>,
     /// True when every output weight satisfies `|w| <= 127`, guaranteeing `c * w` fits in `i16`
-    /// (`255 * 127 = 32,385 < i16::MAX`) and each 256-wide SCReLU chunk fits in `i32`
+    /// (`255 * 127 = 32,385 < i16::MAX`) and each <=256-wide SCReLU chunk fits in `i32`
     /// (`256 * 255^2 * 127 = 2,114,092,800 < i32::MAX`) for portable NEON/AVX2 auto-vectorization.
     fast_screlu: bool,
 }
+
+/// Primary (Big) quantized NNUE network type.
+pub type NnueNetwork = NnueNet<HIDDEN_SIZE>;
+
+/// Fast Small quantized NNUE network type (`HL = 128`) for Dual-Net evaluation.
+pub type SmallNnueNetwork = NnueNet<SMALL_HIDDEN_SIZE>;
 
 impl Default for NnueNetwork {
     fn default() -> Self {
@@ -194,18 +207,19 @@ impl Default for NnueNetwork {
     }
 }
 
-impl NnueNetwork {
+impl<const HL: usize> NnueNet<HL> {
     /// Constructs a network from raw quantized arrays, detecting whether the `i16 -> i32`
     /// auto-vectorized SCReLU fast path is provably overflow-free.
     #[must_use]
     pub fn from_parts(
-        ft_weights: Vec<[i16; HIDDEN_SIZE]>,
-        ft_bias: [i16; HIDDEN_SIZE],
-        out_weights: [[i16; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS],
+        ft_weights: Vec<[i16; HL]>,
+        ft_bias: [i16; HL],
+        out_weights: [[[i16; HL]; 2]; OUTPUT_BUCKETS],
         out_bias: [i16; OUTPUT_BUCKETS],
     ) -> Self {
         let fast_screlu = out_weights
             .iter()
+            .flatten()
             .flatten()
             .all(|&w| (-127..=127).contains(&w));
         Self {
@@ -221,19 +235,19 @@ impl NnueNetwork {
     /// values across all king and output buckets (strictly color-symmetric fallback).
     #[must_use]
     pub fn from_pesto_distilled() -> Self {
-        let mut ft_weights = vec![[0i16; HIDDEN_SIZE]; INPUT_FEATURES];
-        let mut ft_bias = [0i16; HIDDEN_SIZE];
-        let mut single_out = [0i16; HIDDEN_SIZE * 2];
+        let mut ft_weights = vec![[0i16; HL]; INPUT_FEATURES];
+        let mut ft_bias = [0i16; HL];
+        let mut single_out = [[0i16; HL]; 2];
 
         let center_bias: i16 = 128;
         ft_bias[..16].fill(center_bias);
         for c in 0..8 {
-            single_out[c] = 16;
-            single_out[HIDDEN_SIZE + c] = -16;
+            single_out[0][c] = 16;
+            single_out[1][c] = -16;
         }
         for c in 8..16 {
-            single_out[c] = -16;
-            single_out[HIDDEN_SIZE + c] = 16;
+            single_out[0][c] = -16;
+            single_out[1][c] = 16;
         }
 
         for kb in 0..KING_BUCKETS {
@@ -276,13 +290,11 @@ impl NnueNetwork {
     /// Serializes network weights into the portable `CNUE` v3 binary format.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let total = 12
-            + (INPUT_FEATURES * HIDDEN_SIZE + HIDDEN_SIZE + OUTPUT_BUCKETS * (HIDDEN_SIZE * 2 + 1))
-                * 2;
+        let total = 12 + (INPUT_FEATURES * HL + HL + OUTPUT_BUCKETS * (HL * 2 + 1)) * 2;
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-        out.extend_from_slice(&(HIDDEN_SIZE as u16).to_le_bytes());
+        out.extend_from_slice(&(HL as u16).to_le_bytes());
         out.extend_from_slice(&(OUTPUT_BUCKETS as u16).to_le_bytes());
         out.extend_from_slice(&(KING_BUCKETS as u16).to_le_bytes());
         for row in &self.ft_weights {
@@ -294,8 +306,10 @@ impl NnueNetwork {
             out.extend_from_slice(&b.to_le_bytes());
         }
         for bucket in &self.out_weights {
-            for &w in bucket {
-                out.extend_from_slice(&w.to_le_bytes());
+            for half in bucket {
+                for &w in half {
+                    out.extend_from_slice(&w.to_le_bytes());
+                }
             }
         }
         for &b in &self.out_bias {
@@ -322,9 +336,9 @@ impl NnueNetwork {
             )));
         }
         let hl = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
-        if hl != HIDDEN_SIZE {
+        if hl != HL {
             return Err(ChessError::InvalidUci(format!(
-                "NNUE hidden size mismatch: expected {HIDDEN_SIZE}, got {hl}"
+                "NNUE hidden size mismatch: expected {HL}, got {hl}"
             )));
         }
         let ob = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
@@ -340,9 +354,7 @@ impl NnueNetwork {
             )));
         }
 
-        let expected_len = 12
-            + (INPUT_FEATURES * HIDDEN_SIZE + HIDDEN_SIZE + OUTPUT_BUCKETS * (HIDDEN_SIZE * 2 + 1))
-                * 2;
+        let expected_len = 12 + (INPUT_FEATURES * HL + HL + OUTPUT_BUCKETS * (HL * 2 + 1)) * 2;
         if bytes.len() != expected_len {
             return Err(ChessError::InvalidUci(format!(
                 "invalid NNUE file size: expected {expected_len}, got {}",
@@ -357,20 +369,22 @@ impl NnueNetwork {
             v
         };
 
-        let mut ft_weights = vec![[0i16; HIDDEN_SIZE]; INPUT_FEATURES];
+        let mut ft_weights = vec![[0i16; HL]; INPUT_FEATURES];
         for row in &mut ft_weights {
             for w in row.iter_mut() {
                 *w = next_i16();
             }
         }
-        let mut ft_bias = [0i16; HIDDEN_SIZE];
+        let mut ft_bias = [0i16; HL];
         for b in &mut ft_bias {
             *b = next_i16();
         }
-        let mut out_weights = [[0i16; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS];
+        let mut out_weights = [[[0i16; HL]; 2]; OUTPUT_BUCKETS];
         for bucket in &mut out_weights {
-            for w in bucket.iter_mut() {
-                *w = next_i16();
+            for half in bucket.iter_mut() {
+                for w in half.iter_mut() {
+                    *w = next_i16();
+                }
             }
         }
         let mut out_bias = [0i16; OUTPUT_BUCKETS];
@@ -392,10 +406,16 @@ impl NnueNetwork {
 /// Dual-perspective hidden-layer accumulator updated incrementally on moves (64-byte aligned).
 #[repr(align(64))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Accumulator {
-    pub white: [i16; HIDDEN_SIZE],
-    pub black: [i16; HIDDEN_SIZE],
+pub struct Acc<const HL: usize> {
+    pub white: [i16; HL],
+    pub black: [i16; HL],
 }
+
+/// Primary (Big) accumulator type.
+pub type Accumulator = Acc<HIDDEN_SIZE>;
+
+/// Small-net accumulator type (`HL = 128`).
+pub type SmallAccumulator = Acc<SMALL_HIDDEN_SIZE>;
 
 /// Compact single-perspective feature delta recorded before `make_move` so `Searcher` can defer
 /// accumulator updates per perspective until `eval_pos` is actually reached.
@@ -575,26 +595,26 @@ fn build_side_delta(
 /// Keeping these as plain fixed-length `0..HIDDEN_SIZE` loops lets LLVM auto-vectorize to NEON
 /// `ldp`/`sub.8h`/`add.8h`/`stp` on ARM64 and AVX2 `vpaddw`/`vpsubw` on x86-64 with zero `unsafe`.
 #[inline]
-fn sub1_add1(
-    dst: &mut [i16; HIDDEN_SIZE],
-    src: &[i16; HIDDEN_SIZE],
-    sub: &[i16; HIDDEN_SIZE],
-    add: &[i16; HIDDEN_SIZE],
+fn sub1_add1<const HL: usize>(
+    dst: &mut [i16; HL],
+    src: &[i16; HL],
+    sub: &[i16; HL],
+    add: &[i16; HL],
 ) {
-    for i in 0..HIDDEN_SIZE {
+    for i in 0..HL {
         dst[i] = src[i].wrapping_sub(sub[i]).wrapping_add(add[i]);
     }
 }
 
 #[inline]
-fn sub2_add1(
-    dst: &mut [i16; HIDDEN_SIZE],
-    src: &[i16; HIDDEN_SIZE],
-    sub1: &[i16; HIDDEN_SIZE],
-    sub2: &[i16; HIDDEN_SIZE],
-    add: &[i16; HIDDEN_SIZE],
+fn sub2_add1<const HL: usize>(
+    dst: &mut [i16; HL],
+    src: &[i16; HL],
+    sub1: &[i16; HL],
+    sub2: &[i16; HL],
+    add: &[i16; HL],
 ) {
-    for i in 0..HIDDEN_SIZE {
+    for i in 0..HL {
         dst[i] = src[i]
             .wrapping_sub(sub1[i])
             .wrapping_sub(sub2[i])
@@ -603,15 +623,15 @@ fn sub2_add1(
 }
 
 #[inline]
-fn sub2_add2(
-    dst: &mut [i16; HIDDEN_SIZE],
-    src: &[i16; HIDDEN_SIZE],
-    sub1: &[i16; HIDDEN_SIZE],
-    sub2: &[i16; HIDDEN_SIZE],
-    add1: &[i16; HIDDEN_SIZE],
-    add2: &[i16; HIDDEN_SIZE],
+fn sub2_add2<const HL: usize>(
+    dst: &mut [i16; HL],
+    src: &[i16; HL],
+    sub1: &[i16; HL],
+    sub2: &[i16; HL],
+    add1: &[i16; HL],
+    add2: &[i16; HL],
 ) {
-    for i in 0..HIDDEN_SIZE {
+    for i in 0..HL {
         dst[i] = src[i]
             .wrapping_sub(sub1[i])
             .wrapping_sub(sub2[i])
@@ -620,17 +640,16 @@ fn sub2_add2(
     }
 }
 
-/// Portable 256-wide `i16 -> i32` SCReLU dot product (`sum(clamp(x, 0, QA)^2 * w)`).
+/// Portable `N`-wide (`N <= 256`) `i16 -> i32` SCReLU dot product (`sum(clamp(x, 0, QA)^2 * w)`).
 ///
-/// Splitting the 512-wide layer into two 256-wide chunks guarantees each `i32` accumulator cannot
-/// overflow (`256 * 255^2 * 127 = 2,114,092,800 < i32::MAX`) while letting LLVM auto-vectorize
-/// directly to 4x-unrolled NEON `smax.8h`/`smin.8h`/`mul.8h`/`smlal.4s`/`smlal2.4s` on ARM64 and
-/// AVX2 `vpmullw`/`vpmaddwd` on x86-64 (`RUSTFLAGS="-C target-cpu=native"` or `-C target-feature=+avx2`)
-/// without any `unsafe` or CPU-specific intrinsics.
+/// Using chunks `N <= 256` guarantees each `i32` accumulator cannot overflow
+/// (`256 * 255^2 * 127 = 2,114,092,800 < i32::MAX`) while letting LLVM auto-vectorize directly
+/// to NEON `smax.8h`/`smin.8h`/`mul.8h`/`smlal.4s` on ARM64 and AVX2 `vpmullw`/`vpmaddwd` on
+/// x86-64 without any `unsafe` or CPU-specific intrinsics.
 #[inline]
-fn screlu_dot_256(acc: &[i16], weights: &[i16]) -> i32 {
+fn screlu_dot_chunk<const N: usize>(acc: &[i16], weights: &[i16]) -> i32 {
     let mut sum = 0i32;
-    for (&x, &w) in acc[..256].iter().zip(&weights[..256]) {
+    for (&x, &w) in acc[..N].iter().zip(&weights[..N]) {
         let c = x.clamp(0, QA as i16);
         let cw = c.wrapping_mul(w);
         sum += i32::from(c) * i32::from(cw);
@@ -638,14 +657,16 @@ fn screlu_dot_256(acc: &[i16], weights: &[i16]) -> i32 {
     sum
 }
 
-/// Evaluates a full `HIDDEN_SIZE` SCReLU dot product by summing provably overflow-free
-/// 256-element `i32` chunks into `i64`.
+/// Evaluates a full `HL` SCReLU dot product by summing provably overflow-free `i32` chunks into `i64`.
 #[inline]
-fn screlu_dot_fast(acc: &[i16; HIDDEN_SIZE], weights: &[i16]) -> i64 {
+fn screlu_dot_fast<const HL: usize>(acc: &[i16; HL], weights: &[i16; HL]) -> i64 {
+    if HL == 128 {
+        return i64::from(screlu_dot_chunk::<128>(acc, weights));
+    }
     let mut sum = 0i64;
     let mut offset = 0;
-    while offset < HIDDEN_SIZE {
-        sum += i64::from(screlu_dot_256(
+    while offset < HL {
+        sum += i64::from(screlu_dot_chunk::<256>(
             &acc[offset..offset + 256],
             &weights[offset..offset + 256],
         ));
@@ -656,9 +677,9 @@ fn screlu_dot_fast(acc: &[i16; HIDDEN_SIZE], weights: &[i16]) -> i64 {
 
 /// Exact `i64` fallback for external `.cnue` files whose output weights exceed `±127`.
 #[inline]
-fn screlu_dot_i64(acc: &[i16; HIDDEN_SIZE], weights: &[i16]) -> i64 {
+fn screlu_dot_i64<const HL: usize>(acc: &[i16; HL], weights: &[i16; HL]) -> i64 {
     let mut sum = 0i64;
-    for (&x, &w) in acc.iter().zip(&weights[..HIDDEN_SIZE]) {
+    for (&x, &w) in acc.iter().zip(weights.iter()) {
         let c = i32::from(x).clamp(0, QA);
         sum += i64::from(c * c) * i64::from(w);
     }
@@ -666,20 +687,20 @@ fn screlu_dot_i64(acc: &[i16; HIDDEN_SIZE], weights: &[i16]) -> i64 {
 }
 
 #[inline]
-fn sub1_add1_screlu_256(
+fn sub1_add1_screlu_chunk<const N: usize>(
     dst: &mut [i16],
     src: &[i16],
     sub: &[i16],
     add: &[i16],
     weights: &[i16],
 ) -> i32 {
-    let dst = &mut dst[..256];
-    let src = &src[..256];
-    let sub = &sub[..256];
-    let add = &add[..256];
-    let weights = &weights[..256];
+    let dst = &mut dst[..N];
+    let src = &src[..N];
+    let sub = &sub[..N];
+    let add = &add[..N];
+    let weights = &weights[..N];
     let mut sum = 0i32;
-    for i in 0..256 {
+    for i in 0..N {
         let v = src[i].wrapping_sub(sub[i]).wrapping_add(add[i]);
         dst[i] = v;
         let c = v.clamp(0, QA as i16);
@@ -690,7 +711,7 @@ fn sub1_add1_screlu_256(
 }
 
 #[inline]
-fn sub2_add1_screlu_256(
+fn sub2_add1_screlu_chunk<const N: usize>(
     dst: &mut [i16],
     src: &[i16],
     sub1: &[i16],
@@ -698,14 +719,14 @@ fn sub2_add1_screlu_256(
     add: &[i16],
     weights: &[i16],
 ) -> i32 {
-    let dst = &mut dst[..256];
-    let src = &src[..256];
-    let sub1 = &sub1[..256];
-    let sub2 = &sub2[..256];
-    let add = &add[..256];
-    let weights = &weights[..256];
+    let dst = &mut dst[..N];
+    let src = &src[..N];
+    let sub1 = &sub1[..N];
+    let sub2 = &sub2[..N];
+    let add = &add[..N];
+    let weights = &weights[..N];
     let mut sum = 0i32;
-    for i in 0..256 {
+    for i in 0..N {
         let v = src[i]
             .wrapping_sub(sub1[i])
             .wrapping_sub(sub2[i])
@@ -719,15 +740,20 @@ fn sub2_add1_screlu_256(
 }
 
 /// Write-free fused `Sub1Add1` + SCReLU dot product for leaf (QSearch) evaluations where `dst`
-/// is not written back to `nnue_stack`, avoiding 1.5 KB of L1D store traffic per perspective.
+/// is not written back to `nnue_stack`, avoiding L1D store traffic per perspective.
 #[inline]
-fn sub1_add1_screlu_ro_256(src: &[i16], sub: &[i16], add: &[i16], weights: &[i16]) -> i32 {
-    let src = &src[..256];
-    let sub = &sub[..256];
-    let add = &add[..256];
-    let weights = &weights[..256];
+fn sub1_add1_screlu_ro_chunk<const N: usize>(
+    src: &[i16],
+    sub: &[i16],
+    add: &[i16],
+    weights: &[i16],
+) -> i32 {
+    let src = &src[..N];
+    let sub = &sub[..N];
+    let add = &add[..N];
+    let weights = &weights[..N];
     let mut sum = 0i32;
-    for i in 0..256 {
+    for i in 0..N {
         let v = src[i].wrapping_sub(sub[i]).wrapping_add(add[i]);
         let c = v.clamp(0, QA as i16);
         let cw = c.wrapping_mul(weights[i]);
@@ -738,20 +764,20 @@ fn sub1_add1_screlu_ro_256(src: &[i16], sub: &[i16], add: &[i16], weights: &[i16
 
 /// Write-free fused `Sub2Add1` + SCReLU dot product for leaf (QSearch) capture evaluations.
 #[inline]
-fn sub2_add1_screlu_ro_256(
+fn sub2_add1_screlu_ro_chunk<const N: usize>(
     src: &[i16],
     sub1: &[i16],
     sub2: &[i16],
     add: &[i16],
     weights: &[i16],
 ) -> i32 {
-    let src = &src[..256];
-    let sub1 = &sub1[..256];
-    let sub2 = &sub2[..256];
-    let add = &add[..256];
-    let weights = &weights[..256];
+    let src = &src[..N];
+    let sub1 = &sub1[..N];
+    let sub2 = &sub2[..N];
+    let add = &add[..N];
+    let weights = &weights[..N];
     let mut sum = 0i32;
-    for i in 0..256 {
+    for i in 0..N {
         let v = src[i]
             .wrapping_sub(sub1[i])
             .wrapping_sub(sub2[i])
@@ -763,18 +789,18 @@ fn sub2_add1_screlu_ro_256(
     sum
 }
 
-impl Accumulator {
+impl<const HL: usize> Acc<HL> {
     /// Returns an all-zero accumulator (used to pre-allocate the per-ply search stack).
     #[must_use]
     pub const fn zeroed() -> Self {
         Self {
-            white: [0; HIDDEN_SIZE],
-            black: [0; HIDDEN_SIZE],
+            white: [0; HL],
+            black: [0; HL],
         }
     }
 
     /// Computes a single perspective accumulator (`White` or `Black`) from scratch for `pos`.
-    pub fn refresh_side(&mut self, pos: &Position, perspective: Color, net: &NnueNetwork) {
+    pub fn refresh_side(&mut self, pos: &Position, perspective: Color, net: &NnueNet<HL>) {
         let (bucket, mirror) = king_bucket_and_mirror(perspective, pos.king_square(perspective));
         let dst = match perspective {
             Color::White => &mut self.white,
@@ -786,7 +812,7 @@ impl Accumulator {
                 for sq in pos.piece_bb(color, piece) {
                     let idx = perspective_feature(perspective, bucket, mirror, color, piece, sq);
                     let row = &net.ft_weights[idx];
-                    for i in 0..HIDDEN_SIZE {
+                    for i in 0..HL {
                         dst[i] = dst[i].wrapping_add(row[i]);
                     }
                 }
@@ -796,7 +822,7 @@ impl Accumulator {
 
     /// Computes both perspective accumulators from scratch for `pos`.
     #[must_use]
-    pub fn refresh(pos: &Position, net: &NnueNetwork) -> Self {
+    pub fn refresh(pos: &Position, net: &NnueNet<HL>) -> Self {
         let mut acc = Self::zeroed();
         acc.refresh_side(pos, Color::White, net);
         acc.refresh_side(pos, Color::Black, net);
@@ -806,10 +832,10 @@ impl Accumulator {
     /// Materializes one perspective (`dst`) from `src` by applying a `SideDelta` in a single pass.
     #[inline(never)]
     pub fn apply_side_delta(
-        dst: &mut [i16; HIDDEN_SIZE],
-        src: &[i16; HIDDEN_SIZE],
+        dst: &mut [i16; HL],
+        src: &[i16; HL],
         delta: SideDelta,
-        net: &NnueNetwork,
+        net: &NnueNet<HL>,
     ) {
         if let SideDelta::Sub1Add1 { sub, add } = delta {
             sub1_add1(
@@ -847,7 +873,7 @@ impl Accumulator {
     }
 
     /// Computes `self` directly from `src` for legal move `mv` about to be played on `pos`.
-    pub fn apply_move_from(&mut self, src: &Self, pos: &Position, mv: Move, net: &NnueNetwork) {
+    pub fn apply_move_from(&mut self, src: &Self, pos: &Position, mv: Move, net: &NnueNet<HL>) {
         let delta = NnueMoveDelta::from_move(pos, mv);
         if delta.refresh_white || delta.refresh_black {
             let mut next_pos = pos.clone();
@@ -869,7 +895,7 @@ impl Accumulator {
     }
 
     /// Incrementally updates `self` in place for legal move `mv` about to be played on `pos`.
-    pub fn apply_move(&mut self, pos: &Position, mv: Move, net: &NnueNetwork) {
+    pub fn apply_move(&mut self, pos: &Position, mv: Move, net: &NnueNet<HL>) {
         let prev = self.clone();
         self.apply_move_from(&prev, pos, mv, net);
     }
@@ -878,18 +904,18 @@ impl Accumulator {
     /// `side_to_move`'s perspective (centipawns).
     #[inline]
     #[must_use]
-    pub fn evaluate_bucket(&self, side: Color, bucket: usize, net: &NnueNetwork) -> i32 {
+    pub fn evaluate_bucket(&self, side: Color, bucket: usize, net: &NnueNet<HL>) -> i32 {
         Self::evaluate_sides(&self.white, &self.black, side, bucket, net)
     }
 
     /// Evaluates the SCReLU output head from independent `white` and `black` accumulators.
     #[must_use]
     pub fn evaluate_sides(
-        white: &[i16; HIDDEN_SIZE],
-        black: &[i16; HIDDEN_SIZE],
+        white: &[i16; HL],
+        black: &[i16; HL],
         side: Color,
         bucket: usize,
-        net: &NnueNetwork,
+        net: &NnueNet<HL>,
     ) -> i32 {
         let (stm, nstm) = match side {
             Color::White => (white, black),
@@ -899,31 +925,21 @@ impl Accumulator {
         let ow = &net.out_weights[b];
 
         let acc_sum: i64 = if net.fast_screlu {
-            screlu_dot_fast(stm, &ow[..HIDDEN_SIZE]) + screlu_dot_fast(nstm, &ow[HIDDEN_SIZE..])
+            screlu_dot_fast(stm, &ow[0]) + screlu_dot_fast(nstm, &ow[1])
         } else {
-            screlu_dot_i64(stm, &ow[..HIDDEN_SIZE]) + screlu_dot_i64(nstm, &ow[HIDDEN_SIZE..])
+            screlu_dot_i64(stm, &ow[0]) + screlu_dot_i64(nstm, &ow[1])
         };
 
         let scaled = acc_sum / i64::from(QA) + i64::from(net.out_bias[b]) * i64::from(QA);
         ((scaled * i64::from(EVAL_SCALE)) / (i64::from(QA) * i64::from(QB))) as i32
     }
 
-    /// Evaluates one perspective dot product against `out_weights[bucket]` slice (`stm` or `nstm`).
+    /// Evaluates one perspective dot product against `out_weights[bucket]` (`stm` or `nstm`).
     #[inline]
     #[must_use]
-    pub fn dot_side(
-        acc: &[i16; HIDDEN_SIZE],
-        is_stm: bool,
-        bucket: usize,
-        net: &NnueNetwork,
-    ) -> i64 {
+    pub fn dot_side(acc: &[i16; HL], is_stm: bool, bucket: usize, net: &NnueNet<HL>) -> i64 {
         let b = bucket.min(OUTPUT_BUCKETS - 1);
-        let ow = &net.out_weights[b];
-        let w = if is_stm {
-            &ow[..HIDDEN_SIZE]
-        } else {
-            &ow[HIDDEN_SIZE..]
-        };
+        let w = &net.out_weights[b][usize::from(!is_stm)];
         if net.fast_screlu {
             screlu_dot_fast(acc, w)
         } else {
@@ -936,32 +952,30 @@ impl Accumulator {
     #[inline(never)]
     #[must_use]
     pub fn apply_side_delta_and_dot(
-        dst: &mut [i16; HIDDEN_SIZE],
-        src: &[i16; HIDDEN_SIZE],
+        dst: &mut [i16; HL],
+        src: &[i16; HL],
         delta: SideDelta,
         is_stm: bool,
         bucket: usize,
-        net: &NnueNetwork,
+        net: &NnueNet<HL>,
     ) -> i64 {
         if !net.fast_screlu {
             Self::apply_side_delta(dst, src, delta, net);
             return Self::dot_side(dst, is_stm, bucket, net);
         }
         let b = bucket.min(OUTPUT_BUCKETS - 1);
-        let ow = &net.out_weights[b];
-        let w = if is_stm {
-            &ow[..HIDDEN_SIZE]
-        } else {
-            &ow[HIDDEN_SIZE..]
-        };
+        let w = &net.out_weights[b][usize::from(!is_stm)];
         match delta {
             SideDelta::Sub1Add1 { sub, add } => {
                 let s = &net.ft_weights[usize::from(sub)];
                 let a = &net.ft_weights[usize::from(add)];
+                if HL == 128 {
+                    return i64::from(sub1_add1_screlu_chunk::<128>(dst, src, s, a, w));
+                }
                 let mut sum = 0i64;
                 let mut offset = 0;
-                while offset < HIDDEN_SIZE {
-                    sum += i64::from(sub1_add1_screlu_256(
+                while offset < HL {
+                    sum += i64::from(sub1_add1_screlu_chunk::<256>(
                         &mut dst[offset..offset + 256],
                         &src[offset..offset + 256],
                         &s[offset..offset + 256],
@@ -976,10 +990,13 @@ impl Accumulator {
                 let s1 = &net.ft_weights[usize::from(sub1)];
                 let s2 = &net.ft_weights[usize::from(sub2)];
                 let a = &net.ft_weights[usize::from(add)];
+                if HL == 128 {
+                    return i64::from(sub2_add1_screlu_chunk::<128>(dst, src, s1, s2, a, w));
+                }
                 let mut sum = 0i64;
                 let mut offset = 0;
-                while offset < HIDDEN_SIZE {
-                    sum += i64::from(sub2_add1_screlu_256(
+                while offset < HL {
+                    sum += i64::from(sub2_add1_screlu_chunk::<256>(
                         &mut dst[offset..offset + 256],
                         &src[offset..offset + 256],
                         &s1[offset..offset + 256],
@@ -1003,29 +1020,27 @@ impl Accumulator {
     #[inline(never)]
     #[must_use]
     pub fn delta_and_dot_readonly(
-        src: &[i16; HIDDEN_SIZE],
+        src: &[i16; HL],
         delta: SideDelta,
         is_stm: bool,
         bucket: usize,
-        net: &NnueNetwork,
+        net: &NnueNet<HL>,
     ) -> Option<i64> {
         if !net.fast_screlu {
             return None;
         }
         let b = bucket.min(OUTPUT_BUCKETS - 1);
-        let ow = &net.out_weights[b];
-        let w = if is_stm {
-            &ow[..HIDDEN_SIZE]
-        } else {
-            &ow[HIDDEN_SIZE..]
-        };
+        let w = &net.out_weights[b][usize::from(!is_stm)];
         if let SideDelta::Sub1Add1 { sub, add } = delta {
             let s = &net.ft_weights[usize::from(sub)];
             let a = &net.ft_weights[usize::from(add)];
+            if HL == 128 {
+                return Some(i64::from(sub1_add1_screlu_ro_chunk::<128>(src, s, a, w)));
+            }
             let mut sum = 0i64;
             let mut offset = 0;
-            while offset < HIDDEN_SIZE {
-                sum += i64::from(sub1_add1_screlu_ro_256(
+            while offset < HL {
+                sum += i64::from(sub1_add1_screlu_ro_chunk::<256>(
                     &src[offset..offset + 256],
                     &s[offset..offset + 256],
                     &a[offset..offset + 256],
@@ -1038,10 +1053,15 @@ impl Accumulator {
             let s1 = &net.ft_weights[usize::from(sub1)];
             let s2 = &net.ft_weights[usize::from(sub2)];
             let a = &net.ft_weights[usize::from(add)];
+            if HL == 128 {
+                return Some(i64::from(sub2_add1_screlu_ro_chunk::<128>(
+                    src, s1, s2, a, w,
+                )));
+            }
             let mut sum = 0i64;
             let mut offset = 0;
-            while offset < HIDDEN_SIZE {
-                sum += i64::from(sub2_add1_screlu_ro_256(
+            while offset < HL {
+                sum += i64::from(sub2_add1_screlu_ro_chunk::<256>(
                     &src[offset..offset + 256],
                     &s1[offset..offset + 256],
                     &s2[offset..offset + 256],
@@ -1061,7 +1081,7 @@ impl Accumulator {
     /// Converts summed `(white_dot + black_dot)` into centipawns for `bucket`.
     #[inline]
     #[must_use]
-    pub fn finalize_dots(acc_sum: i64, bucket: usize, net: &NnueNetwork) -> i32 {
+    pub fn finalize_dots(acc_sum: i64, bucket: usize, net: &NnueNet<HL>) -> i32 {
         let b = bucket.min(OUTPUT_BUCKETS - 1);
         let scaled = acc_sum / i64::from(QA) + i64::from(net.out_bias[b]) * i64::from(QA);
         ((scaled * i64::from(EVAL_SCALE)) / (i64::from(QA) * i64::from(QB))) as i32
@@ -1069,7 +1089,7 @@ impl Accumulator {
 
     /// Evaluates the SCReLU output head using bucket `0` (convenience wrapper).
     #[must_use]
-    pub fn evaluate(&self, side: Color, net: &NnueNetwork) -> i32 {
+    pub fn evaluate(&self, side: Color, net: &NnueNet<HL>) -> i32 {
         self.evaluate_bucket(side, 0, net)
     }
 }
@@ -1077,8 +1097,8 @@ impl Accumulator {
 /// Single cached `(perspective, mirror, king_bucket)` accumulator state for Finny Table refreshes.
 #[repr(align(64))]
 #[derive(Clone)]
-struct FinnyEntry {
-    acc: [i16; HIDDEN_SIZE],
+struct FinnyEntry<const HL: usize> {
+    acc: [i16; HL],
     pieces: [Bitboard; 6],
     colors: [Bitboard; 2],
 }
@@ -1087,15 +1107,21 @@ struct FinnyEntry {
 ///
 /// On king-bucket or horizontal-mirror transitions, computes only the symmetric-difference
 /// pieces against the last cached position in that bucket instead of rebuilding all 20–32 pieces
-/// from `ft_bias`. Bit-for-bit identical to [`Accumulator::refresh_side`].
-pub struct FinnyTable {
-    entries: Box<[[[FinnyEntry; KING_BUCKETS]; 2]; 2]>,
+/// from `ft_bias`. Bit-for-bit identical to [`Acc::refresh_side`].
+pub struct Finny<const HL: usize> {
+    entries: Box<[[[FinnyEntry<HL>; KING_BUCKETS]; 2]; 2]>,
 }
 
-impl FinnyTable {
+/// Primary (Big) Finny Table type.
+pub type FinnyTable = Finny<HIDDEN_SIZE>;
+
+/// Small-net Finny Table type (`HL = 128`).
+pub type SmallFinnyTable = Finny<SMALL_HIDDEN_SIZE>;
+
+impl<const HL: usize> Finny<HL> {
     /// Initializes all 32 bucket entries to an empty board with `net.ft_bias`.
     #[must_use]
-    pub fn new(net: &NnueNetwork) -> Self {
+    pub fn new(net: &NnueNet<HL>) -> Self {
         let empty = FinnyEntry {
             acc: net.ft_bias,
             pieces: [Bitboard::EMPTY; 6],
@@ -1113,10 +1139,10 @@ impl FinnyTable {
     #[inline(never)]
     pub fn refresh_side(
         &mut self,
-        dst: &mut [i16; HIDDEN_SIZE],
+        dst: &mut [i16; HL],
         pos: &Position,
         perspective: Color,
-        net: &NnueNetwork,
+        net: &NnueNet<HL>,
     ) {
         let (bucket, mirror) = king_bucket_and_mirror(perspective, pos.king_square(perspective));
         let entry = &mut self.entries[perspective.index()][usize::from(mirror)][bucket];
@@ -1147,7 +1173,7 @@ impl FinnyTable {
         let acc = &mut entry.acc;
         let mut a = 0usize;
         let mut s = 0usize;
-        // Fuse up to 4 adds + 4 subs per pass over `acc[0..HIDDEN_SIZE]` to cut memory traffic.
+        // Fuse up to 4 adds + 4 subs per pass over `acc[0..HL]` to cut memory traffic.
         while a + 4 <= n_add && s + 4 <= n_sub {
             let a0 = &net.ft_weights[usize::from(adds[a])];
             let a1 = &net.ft_weights[usize::from(adds[a + 1])];
@@ -1157,7 +1183,7 @@ impl FinnyTable {
             let s1 = &net.ft_weights[usize::from(subs[s + 1])];
             let s2 = &net.ft_weights[usize::from(subs[s + 2])];
             let s3 = &net.ft_weights[usize::from(subs[s + 3])];
-            for i in 0..HIDDEN_SIZE {
+            for i in 0..HL {
                 acc[i] = acc[i]
                     .wrapping_add(a0[i])
                     .wrapping_add(a1[i])
@@ -1176,7 +1202,7 @@ impl FinnyTable {
             let a1 = &net.ft_weights[usize::from(adds[a + 1])];
             let s0 = &net.ft_weights[usize::from(subs[s])];
             let s1 = &net.ft_weights[usize::from(subs[s + 1])];
-            for i in 0..HIDDEN_SIZE {
+            for i in 0..HL {
                 acc[i] = acc[i]
                     .wrapping_add(a0[i])
                     .wrapping_add(a1[i])
@@ -1189,7 +1215,7 @@ impl FinnyTable {
         while a < n_add && s < n_sub {
             let add_row = &net.ft_weights[usize::from(adds[a])];
             let sub_row = &net.ft_weights[usize::from(subs[s])];
-            for i in 0..HIDDEN_SIZE {
+            for i in 0..HL {
                 acc[i] = acc[i].wrapping_sub(sub_row[i]).wrapping_add(add_row[i]);
             }
             a += 1;
@@ -1200,7 +1226,7 @@ impl FinnyTable {
             let a1 = &net.ft_weights[usize::from(adds[a + 1])];
             let a2 = &net.ft_weights[usize::from(adds[a + 2])];
             let a3 = &net.ft_weights[usize::from(adds[a + 3])];
-            for i in 0..HIDDEN_SIZE {
+            for i in 0..HL {
                 acc[i] = acc[i]
                     .wrapping_add(a0[i])
                     .wrapping_add(a1[i])
@@ -1211,7 +1237,7 @@ impl FinnyTable {
         }
         while a < n_add {
             let add_row = &net.ft_weights[usize::from(adds[a])];
-            for i in 0..HIDDEN_SIZE {
+            for i in 0..HL {
                 acc[i] = acc[i].wrapping_add(add_row[i]);
             }
             a += 1;
@@ -1221,7 +1247,7 @@ impl FinnyTable {
             let s1 = &net.ft_weights[usize::from(subs[s + 1])];
             let s2 = &net.ft_weights[usize::from(subs[s + 2])];
             let s3 = &net.ft_weights[usize::from(subs[s + 3])];
-            for i in 0..HIDDEN_SIZE {
+            for i in 0..HL {
                 acc[i] = acc[i]
                     .wrapping_sub(s0[i])
                     .wrapping_sub(s1[i])
@@ -1232,7 +1258,7 @@ impl FinnyTable {
         }
         while s < n_sub {
             let sub_row = &net.ft_weights[usize::from(subs[s])];
-            for i in 0..HIDDEN_SIZE {
+            for i in 0..HL {
                 acc[i] = acc[i].wrapping_sub(sub_row[i]);
             }
             s += 1;
@@ -1247,36 +1273,89 @@ impl FinnyTable {
     }
 }
 
-/// `Evaluator` wrapper around an `NnueNetwork`.
-#[derive(Debug, Clone, Default)]
+/// `Evaluator` wrapper around a primary (Big) `NnueNetwork`, with optional Dual-Net Small Net.
+#[derive(Debug, Clone)]
 pub struct NnueEvaluator {
     network: NnueNetwork,
+    small: Option<SmallNnueNetwork>,
+    dual_threshold: i32,
+}
+
+impl Default for NnueEvaluator {
+    fn default() -> Self {
+        Self::new(NnueNetwork::default())
+    }
 }
 
 impl NnueEvaluator {
-    /// Wraps a loaded or constructed `NnueNetwork`.
+    /// Wraps a loaded or constructed primary `NnueNetwork` (single-net mode).
     #[must_use]
     pub fn new(network: NnueNetwork) -> Self {
-        Self { network }
+        Self {
+            network,
+            small: None,
+            dual_threshold: DEFAULT_DUAL_NET_THRESHOLD,
+        }
     }
 
-    /// Loads an `NnueEvaluator` from a `.cnue` file on disk.
+    /// Constructs a Stockfish-style Dual-Net evaluator pairing a fast Small Net (`HL = 128`)
+    /// with a wide Big Net (`HL = HIDDEN_SIZE`). Positions with `|small_raw| >= threshold`
+    /// return the Small Net score directly without touching the Big Net.
+    #[must_use]
+    pub fn with_small(network: NnueNetwork, small: SmallNnueNetwork, dual_threshold: i32) -> Self {
+        Self {
+            network,
+            small: Some(small),
+            dual_threshold,
+        }
+    }
+
+    /// Loads a primary `NnueEvaluator` from a `.cnue` file on disk.
     pub fn from_file(path: &Path) -> Result<Self, ChessError> {
         Ok(Self::new(NnueNetwork::from_file(path)?))
     }
 
-    /// Exposes underlying network weights.
+    /// Exposes underlying primary network weights.
     #[must_use]
     pub fn network(&self) -> &NnueNetwork {
         &self.network
+    }
+
+    /// Replaces the primary (Big) network while preserving any attached Small Net & threshold.
+    pub fn set_network(&mut self, network: NnueNetwork) {
+        self.network = network;
+    }
+
+    /// Attaches or clears the optional Dual-Net Small Net (`HL = 128`).
+    pub fn set_small(&mut self, small: Option<SmallNnueNetwork>) {
+        self.small = small;
+    }
+
+    /// Sets the Dual-Net routing threshold in raw centipawns (`|small_raw| >= threshold` skips
+    /// the Big Net).
+    pub fn set_dual_net_threshold(&mut self, threshold: i32) {
+        self.dual_threshold = threshold.max(0);
+    }
+
+    /// Exposes optional Small Net and routing threshold when Dual-Net mode is active.
+    #[must_use]
+    pub fn small_network(&self) -> Option<(&SmallNnueNetwork, i32)> {
+        self.small.as_ref().map(|s| (s, self.dual_threshold))
     }
 }
 
 impl Evaluator for NnueEvaluator {
     #[inline]
     fn evaluate(&self, pos: &Position) -> i32 {
-        let acc = Accumulator::refresh(pos, &self.network);
         let bucket = output_bucket(pos.occupied().count());
+        if let Some(small) = &self.small {
+            let sacc = SmallAccumulator::refresh(pos, small);
+            let sraw = sacc.evaluate_bucket(pos.side_to_move(), bucket, small);
+            if sraw.abs() >= self.dual_threshold {
+                return scale_eval(sraw, pos);
+            }
+        }
+        let acc = Accumulator::refresh(pos, &self.network);
         scale_eval(
             acc.evaluate_bucket(pos.side_to_move(), bucket, &self.network),
             pos,
@@ -1286,6 +1365,11 @@ impl Evaluator for NnueEvaluator {
     #[inline]
     fn as_nnue(&self) -> Option<&NnueNetwork> {
         Some(&self.network)
+    }
+
+    #[inline]
+    fn as_small_nnue(&self) -> Option<(&SmallNnueNetwork, i32)> {
+        self.small.as_ref().map(|s| (s, self.dual_threshold))
     }
 }
 
@@ -1386,14 +1470,11 @@ mod tests {
         )
         .unwrap();
         let acc = Accumulator::refresh(&pos, &net);
-        let fast = screlu_dot_fast(&acc.white, &net.out_weights[0][..HIDDEN_SIZE]);
-        assert_eq!(
-            fast,
-            screlu_dot_i64(&acc.white, &net.out_weights[0][..HIDDEN_SIZE])
-        );
+        let fast = screlu_dot_fast(&acc.white, &net.out_weights[0][0]);
+        assert_eq!(fast, screlu_dot_i64(&acc.white, &net.out_weights[0][0]));
 
         let mut wide = net.clone();
-        wide.out_weights[0][0] = 200;
+        wide.out_weights[0][0][0] = 200;
         let wide = NnueNetwork::from_parts(
             wide.ft_weights,
             wide.ft_bias,
@@ -1453,7 +1534,7 @@ mod tests {
     fn fused_delta_and_dot_matches_separate_delta_and_evaluate() {
         let fast_net = NnueNetwork::default();
         let mut slow_out = fast_net.out_weights;
-        slow_out[0][0] = 200; // forces `fast_screlu = false` fallback path
+        slow_out[0][0][0] = 200; // forces `fast_screlu = false` fallback path
         let slow_net = NnueNetwork::from_parts(
             fast_net.ft_weights.clone(),
             fast_net.ft_bias,
@@ -1521,5 +1602,143 @@ mod tests {
             Accumulator::delta_and_dot_readonly(&src.white, SideDelta::Null, true, 0, &fast_net),
             Some(Accumulator::dot_side(&src.white, true, 0, &fast_net))
         );
+    }
+
+    #[test]
+    fn small_nnue_and_dual_net_routing_parity() {
+        // Construct a non-trivial HL=128 SmallNnueNetwork whose outputs scale linearly with material.
+        let mut ft_weights = vec![[0i16; SMALL_HIDDEN_SIZE]; INPUT_FEATURES];
+        let mut ft_bias = [0i16; SMALL_HIDDEN_SIZE];
+        for (i, b) in ft_bias.iter_mut().enumerate() {
+            *b = ((i % 7) as i16) * 2;
+        }
+        for (idx, row) in ft_weights.iter_mut().enumerate() {
+            let local = idx % BASE_FEATURES;
+            let rel_color = local / 384;
+            let piece_idx = (local % 384) / 64;
+            let mag = match piece_idx {
+                0 => 10,
+                1 => 30,
+                2 => 32,
+                3 => 50,
+                4 => 90,
+                _ => 5,
+            };
+            let val = if rel_color == 0 { mag } else { 0 };
+            for (j, cell) in row.iter_mut().enumerate() {
+                *cell = if j % 2 == 0 { val } else { val / 2 };
+            }
+        }
+        let mut out_weights = [[[0i16; SMALL_HIDDEN_SIZE]; 2]; OUTPUT_BUCKETS];
+        for ow in &mut out_weights {
+            for j in 0..SMALL_HIDDEN_SIZE {
+                ow[0][j] = 12;
+                ow[1][j] = -12;
+            }
+        }
+        let out_bias = [0i16; OUTPUT_BUCKETS];
+        let small = SmallNnueNetwork::from_parts(ft_weights, ft_bias, out_weights, out_bias);
+        assert!(small.fast_screlu);
+
+        // Round-trip serialization for HL=128.
+        let bytes = small.to_bytes();
+        let decoded = SmallNnueNetwork::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.ft_bias, small.ft_bias);
+        assert_eq!(decoded.out_weights, small.out_weights);
+
+        // Verify HL=128 FinnyTable, fused delta+dot, and readonly delta+dot parity.
+        let pos = Position::from_fen(
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        )
+        .unwrap();
+        let mut finny = SmallFinnyTable::new(&small);
+        let expected = SmallAccumulator::refresh(&pos, &small);
+        let mut fw = [0i16; SMALL_HIDDEN_SIZE];
+        let mut fb = [0i16; SMALL_HIDDEN_SIZE];
+        finny.refresh_side(&mut fw, &pos, Color::White, &small);
+        finny.refresh_side(&mut fb, &pos, Color::Black, &small);
+        assert_eq!(fw, expected.white);
+        assert_eq!(fb, expected.black);
+
+        for uci in ["e2a6", "e1g1", "c3b1"] {
+            let mv = pos.parse_uci_move(uci).unwrap();
+            let us = pos.side_to_move();
+            let (_, attacker) = pos.piece_on(mv.from()).unwrap();
+            let victim = if mv.is_capture() && !mv.is_en_passant() {
+                pos.piece_on(mv.to()).map(|(_, p)| p)
+            } else {
+                None
+            };
+            let dw = side_delta_from_parts(
+                Color::White,
+                pos.king_square(Color::White),
+                us,
+                attacker,
+                mv,
+                victim,
+            );
+            let mut next = pos.clone();
+            let _ = next.make_move(mv);
+            let bucket = output_bucket(next.occupied().count());
+            let mut dst_w = [0i16; SMALL_HIDDEN_SIZE];
+            let fused = SmallAccumulator::apply_side_delta_and_dot(
+                &mut dst_w,
+                &expected.white,
+                dw,
+                false,
+                bucket,
+                &small,
+            );
+            let mut ref_w = [0i16; SMALL_HIDDEN_SIZE];
+            SmallAccumulator::apply_side_delta(&mut ref_w, &expected.white, dw, &small);
+            assert_eq!(dst_w, ref_w);
+            assert_eq!(
+                fused,
+                SmallAccumulator::dot_side(&ref_w, false, bucket, &small)
+            );
+            if let Some(ro) =
+                SmallAccumulator::delta_and_dot_readonly(&expected.white, dw, false, bucket, &small)
+            {
+                assert_eq!(ro, fused);
+            }
+        }
+
+        // Verify Dual-Net routing thresholds and setters on NnueEvaluator.
+        let big = NnueNetwork::default();
+        let big_only = NnueEvaluator::new(big.clone());
+        let mut dual = NnueEvaluator::with_small(big.clone(), small.clone(), 0);
+        assert!(dual.small_network().is_some());
+        let start = Position::startpos();
+        let queen_up = Position::from_fen("4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1").unwrap();
+        let small_only_start = scale_eval(
+            SmallAccumulator::refresh(&start, &small).evaluate_bucket(
+                Color::White,
+                output_bucket(start.occupied().count()),
+                &small,
+            ),
+            &start,
+        );
+        let small_only_q = scale_eval(
+            SmallAccumulator::refresh(&queen_up, &small).evaluate_bucket(
+                Color::White,
+                output_bucket(queen_up.occupied().count()),
+                &small,
+            ),
+            &queen_up,
+        );
+        // threshold = 0 -> always small net.
+        assert_eq!(dual.evaluate(&start), small_only_start);
+        assert_eq!(dual.evaluate(&queen_up), small_only_q);
+        // threshold = 10_000 -> always big net.
+        dual.set_dual_net_threshold(10_000);
+        assert_eq!(dual.evaluate(&start), big_only.evaluate(&start));
+        assert_eq!(dual.evaluate(&queen_up), big_only.evaluate(&queen_up));
+        // Mid threshold -> startpos (~0 cp) uses Big Net, queen_up (large cp) uses Small Net.
+        dual.set_dual_net_threshold(100);
+        assert_eq!(dual.evaluate(&start), big_only.evaluate(&start));
+        assert_eq!(dual.evaluate(&queen_up), small_only_q);
+        dual.set_network(big);
+        dual.set_small(None);
+        assert!(dual.small_network().is_none());
     }
 }

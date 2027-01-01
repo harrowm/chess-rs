@@ -139,6 +139,13 @@ pub trait Evaluator: Send + Sync {
     fn as_nnue(&self) -> Option<&crate::eval::nnue::NnueNetwork> {
         None
     }
+
+    /// Returns the optional Small NNUE network (`HL = 128`) and centipawn routing threshold when
+    /// Dual-Net evaluation is enabled.
+    #[inline]
+    fn as_small_nnue(&self) -> Option<(&crate::eval::nnue::SmallNnueNetwork, i32)> {
+        None
+    }
 }
 
 #[cfg(test)]

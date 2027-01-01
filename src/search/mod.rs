@@ -18,7 +18,8 @@ use crate::board::types::{Color, Piece, Square};
 use crate::engine::tablebase::{EndgameTablebase, Wdl};
 use crate::eval::Evaluator;
 use crate::eval::nnue::{
-    Accumulator, FinnyTable, SideDelta, king_bucket_and_mirror, side_delta_from_parts,
+    Acc, Finny, HIDDEN_SIZE, NnueNet, SMALL_HIDDEN_SIZE, SideDelta, king_bucket_and_mirror,
+    side_delta_from_parts,
 };
 use crate::search::history::{ContKey, CorrKeys, HistoryTables, history_bonus};
 use crate::search::ordering::{
@@ -334,6 +335,247 @@ fn pending_delta(perspective: Color, pm: PendingNnueMove) -> SideDelta {
     }
 }
 
+/// Lazy per-ply accumulator stack + Finny Table for a single NNUE width (`HL`), shared by
+/// both the primary (Big) net and optional Stockfish-style Dual-Net Small Net (`HL = 128`).
+struct LazyNnueStack<const HL: usize> {
+    stack: Vec<Acc<HL>>,
+    white_state: [u8; MAX_PLY],
+    black_state: [u8; MAX_PLY],
+    white_slot: [u8; MAX_PLY],
+    black_slot: [u8; MAX_PLY],
+    finny: Finny<HL>,
+}
+
+impl<const HL: usize> LazyNnueStack<HL> {
+    fn new(net: &NnueNet<HL>) -> Self {
+        Self {
+            stack: vec![Acc::zeroed(); MAX_PLY],
+            white_state: [0; MAX_PLY],
+            black_state: [0; MAX_PLY],
+            white_slot: std::array::from_fn(|i| i as u8),
+            black_slot: std::array::from_fn(|i| i as u8),
+            finny: Finny::new(net),
+        }
+    }
+
+    fn init_root(&mut self, pos: &Position, net: &NnueNet<HL>) {
+        self.finny
+            .refresh_side(&mut self.stack[0].white, pos, Color::White, net);
+        self.finny
+            .refresh_side(&mut self.stack[0].black, pos, Color::Black, net);
+        self.white_state[0] = 1;
+        self.black_state[0] = 1;
+        self.white_slot[0] = 0;
+        self.black_slot[0] = 0;
+    }
+
+    #[inline]
+    fn push_move(&mut self, next: usize, w_state: u8, b_state: u8) {
+        self.white_slot[next] = next as u8;
+        self.black_slot[next] = next as u8;
+        self.white_state[next] = w_state;
+        self.black_state[next] = b_state;
+    }
+
+    #[inline]
+    fn push_null(&mut self, ply: usize) {
+        let next = ply + 1;
+        if self.white_state[ply] == 1 {
+            self.white_slot[next] = self.white_slot[ply];
+            self.white_state[next] = 1;
+        } else {
+            self.white_slot[next] = next as u8;
+            self.white_state[next] = 0;
+        }
+        if self.black_state[ply] == 1 {
+            self.black_slot[next] = self.black_slot[ply];
+            self.black_state[next] = 1;
+        } else {
+            self.black_slot[next] = next as u8;
+            self.black_state[next] = 0;
+        }
+    }
+
+    #[inline]
+    fn side_acc(acc: &Acc<HL>, perspective: Color) -> &[i16; HL] {
+        match perspective {
+            Color::White => &acc.white,
+            Color::Black => &acc.black,
+        }
+    }
+
+    #[inline]
+    fn side_acc_mut(acc: &mut Acc<HL>, perspective: Color) -> &mut [i16; HL] {
+        match perspective {
+            Color::White => &mut acc.white,
+            Color::Black => &mut acc.black,
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_side_slow(
+        &mut self,
+        moves: &[PendingNnueMove; MAX_PLY],
+        pos: &Position,
+        ply: usize,
+        perspective: Color,
+        is_stm: bool,
+        bucket: usize,
+        net: &NnueNet<HL>,
+    ) -> i64 {
+        let (states, slots) = match perspective {
+            Color::White => (&mut self.white_state, &self.white_slot),
+            Color::Black => (&mut self.black_state, &self.black_slot),
+        };
+        let mut k = ply;
+        while states[k] == 0 {
+            k -= 1;
+        }
+        if states[k] == 2 {
+            let dst_slot = usize::from(slots[ply]);
+            self.finny.refresh_side(
+                Self::side_acc_mut(&mut self.stack[dst_slot], perspective),
+                pos,
+                perspective,
+                net,
+            );
+            states[ply] = 1;
+            return Acc::dot_side(
+                Self::side_acc(&self.stack[dst_slot], perspective),
+                is_stm,
+                bucket,
+                net,
+            );
+        }
+        for p in k..ply - 1 {
+            let src_slot = usize::from(slots[p]);
+            let dst_slot = usize::from(slots[p + 1]);
+            let delta = pending_delta(perspective, moves[p + 1]);
+            let (left, right) = self.stack.split_at_mut(dst_slot);
+            Acc::apply_side_delta(
+                Self::side_acc_mut(&mut right[0], perspective),
+                Self::side_acc(&left[src_slot], perspective),
+                delta,
+                net,
+            );
+            states[p + 1] = 1;
+        }
+        let src_slot = usize::from(slots[ply - 1]);
+        let dst_slot = usize::from(slots[ply]);
+        let delta = pending_delta(perspective, moves[ply]);
+        let (left, right) = self.stack.split_at_mut(dst_slot);
+        let dot = Acc::apply_side_delta_and_dot(
+            Self::side_acc_mut(&mut right[0], perspective),
+            Self::side_acc(&left[src_slot], perspective),
+            delta,
+            is_stm,
+            bucket,
+            net,
+        );
+        states[ply] = 1;
+        dot
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_side<const LEAF: bool>(
+        &mut self,
+        moves: &[PendingNnueMove; MAX_PLY],
+        pos: &Position,
+        ply: usize,
+        perspective: Color,
+        is_stm: bool,
+        bucket: usize,
+        net: &NnueNet<HL>,
+    ) -> i64 {
+        let (state_ply, slot_ply, state_prev, slot_prev) = match perspective {
+            Color::White => (
+                self.white_state[ply],
+                usize::from(self.white_slot[ply]),
+                if ply > 0 {
+                    self.white_state[ply - 1]
+                } else {
+                    0
+                },
+                if ply > 0 {
+                    usize::from(self.white_slot[ply - 1])
+                } else {
+                    0
+                },
+            ),
+            Color::Black => (
+                self.black_state[ply],
+                usize::from(self.black_slot[ply]),
+                if ply > 0 {
+                    self.black_state[ply - 1]
+                } else {
+                    0
+                },
+                if ply > 0 {
+                    usize::from(self.black_slot[ply - 1])
+                } else {
+                    0
+                },
+            ),
+        };
+        if state_ply == 1 {
+            return Acc::dot_side(
+                Self::side_acc(&self.stack[slot_ply], perspective),
+                is_stm,
+                bucket,
+                net,
+            );
+        }
+        if state_ply == 0 && state_prev == 1 {
+            let delta = pending_delta(perspective, moves[ply]);
+            if LEAF
+                && let Some(dot) = Acc::delta_and_dot_readonly(
+                    Self::side_acc(&self.stack[slot_prev], perspective),
+                    delta,
+                    is_stm,
+                    bucket,
+                    net,
+                )
+            {
+                return dot;
+            }
+            let (left, right) = self.stack.split_at_mut(slot_ply);
+            let dot = Acc::apply_side_delta_and_dot(
+                Self::side_acc_mut(&mut right[0], perspective),
+                Self::side_acc(&left[slot_prev], perspective),
+                delta,
+                is_stm,
+                bucket,
+                net,
+            );
+            match perspective {
+                Color::White => self.white_state[ply] = 1,
+                Color::Black => self.black_state[ply] = 1,
+            }
+            return dot;
+        }
+        self.eval_side_slow(moves, pos, ply, perspective, is_stm, bucket, net)
+    }
+
+    #[inline]
+    fn eval_raw<const LEAF: bool>(
+        &mut self,
+        moves: &[PendingNnueMove; MAX_PLY],
+        pos: &Position,
+        ply: usize,
+        w_is_stm: bool,
+        bucket: usize,
+        net: &NnueNet<HL>,
+    ) -> i32 {
+        let white_dot =
+            self.eval_side::<LEAF>(moves, pos, ply, Color::White, w_is_stm, bucket, net);
+        let black_dot =
+            self.eval_side::<LEAF>(moves, pos, ply, Color::Black, !w_is_stm, bucket, net);
+        Acc::finalize_dots(white_dot + black_dot, bucket, net)
+    }
+}
+
 /// Stateful PVS + TT + SEE + selectivity searcher.
 pub struct Searcher<'a, E: Evaluator> {
     eval: &'a E,
@@ -359,13 +601,9 @@ pub struct Searcher<'a, E: Evaluator> {
     excluded_moves: [Move; MAX_PLY],
     se_counts: [u8; MAX_PLY],
     min_nmp_ply: usize,
-    nnue_stack: Vec<Accumulator>,
     nnue_moves: [PendingNnueMove; MAX_PLY],
-    nnue_white_state: [u8; MAX_PLY],
-    nnue_black_state: [u8; MAX_PLY],
-    nnue_white_slot: [u8; MAX_PLY],
-    nnue_black_slot: [u8; MAX_PLY],
-    finny: Option<FinnyTable>,
+    nnue_big: Option<LazyNnueStack<HIDDEN_SIZE>>,
+    nnue_small: Option<Box<LazyNnueStack<SMALL_HIDDEN_SIZE>>>,
     root_nodes: Box<[u64; 4096]>,
     // Intentionally boxed so `pop()`/`push()` moves an 8-byte pointer instead of 3.5 KB.
     #[allow(clippy::vec_box)]
@@ -416,14 +654,10 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         heuristics: HistoryTables,
         heuristics_dirty: bool,
     ) -> Self {
-        let (nnue_stack, finny) = if let Some(net) = eval.as_nnue() {
-            (
-                vec![Accumulator::zeroed(); MAX_PLY],
-                Some(FinnyTable::new(net)),
-            )
-        } else {
-            (Vec::new(), None)
-        };
+        let nnue_big = eval.as_nnue().map(LazyNnueStack::new);
+        let nnue_small = eval
+            .as_small_nnue()
+            .map(|(small, _)| Box::new(LazyNnueStack::new(small)));
         let mut history_hashes = Vec::with_capacity(game_history.len() + MAX_PLY + 8);
         history_hashes.extend_from_slice(game_history);
         Self {
@@ -450,13 +684,9 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
             excluded_moves: [Move::NONE; MAX_PLY],
             se_counts: [0; MAX_PLY],
             min_nmp_ply: 0,
-            nnue_stack,
             nnue_moves: [PendingNnueMove::NULL; MAX_PLY],
-            nnue_white_state: [0; MAX_PLY],
-            nnue_black_state: [0; MAX_PLY],
-            nnue_white_slot: std::array::from_fn(|i| i as u8),
-            nnue_black_slot: std::array::from_fn(|i| i as u8),
-            finny,
+            nnue_big,
+            nnue_small,
             root_nodes: Box::new([0; 4096]),
             scratch_pool: (0..MAX_PLY + 32)
                 .map(|_| Box::new(PlyScratch::new()))
@@ -535,23 +765,15 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         }
         self.heuristics_dirty = true;
         if let Some(net) = self.eval.as_nnue() {
-            let finny = self.finny.as_mut().expect("finny initialized for NNUE");
-            finny.refresh_side(
-                &mut self.nnue_stack[0].white,
-                pos,
-                crate::board::types::Color::White,
-                net,
-            );
-            finny.refresh_side(
-                &mut self.nnue_stack[0].black,
-                pos,
-                crate::board::types::Color::Black,
-                net,
-            );
-            self.nnue_white_state[0] = 1;
-            self.nnue_black_state[0] = 1;
-            self.nnue_white_slot[0] = 0;
-            self.nnue_black_slot[0] = 0;
+            self.nnue_big
+                .as_mut()
+                .expect("nnue_big initialized for NNUE")
+                .init_root(pos, net);
+            if let Some((small_net, _)) = self.eval.as_small_nnue()
+                && let Some(small_stack) = self.nnue_small.as_mut()
+            {
+                small_stack.init_root(pos, small_net);
+            }
         }
         if self.config.use_tt && !self.is_helper {
             self.tt.new_search();
@@ -779,168 +1001,6 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
     }
 
     #[inline]
-    fn side_acc(acc: &Accumulator, perspective: Color) -> &[i16; crate::eval::nnue::HIDDEN_SIZE] {
-        match perspective {
-            Color::White => &acc.white,
-            Color::Black => &acc.black,
-        }
-    }
-
-    #[inline]
-    fn side_acc_mut(
-        acc: &mut Accumulator,
-        perspective: Color,
-    ) -> &mut [i16; crate::eval::nnue::HIDDEN_SIZE] {
-        match perspective {
-            Color::White => &mut acc.white,
-            Color::Black => &mut acc.black,
-        }
-    }
-
-    #[inline(never)]
-    fn eval_side_slow(
-        &mut self,
-        pos: &Position,
-        ply: usize,
-        perspective: Color,
-        is_stm: bool,
-        bucket: usize,
-        net: &crate::eval::nnue::NnueNetwork,
-    ) -> i64 {
-        let (states, slots) = match perspective {
-            Color::White => (&mut self.nnue_white_state, &self.nnue_white_slot),
-            Color::Black => (&mut self.nnue_black_state, &self.nnue_black_slot),
-        };
-        let mut k = ply;
-        while states[k] == 0 {
-            k -= 1;
-        }
-        if states[k] == 2 {
-            let dst_slot = usize::from(slots[ply]);
-            let finny = self.finny.as_mut().expect("finny initialized for NNUE");
-            finny.refresh_side(
-                Self::side_acc_mut(&mut self.nnue_stack[dst_slot], perspective),
-                pos,
-                perspective,
-                net,
-            );
-            states[ply] = 1;
-            return Accumulator::dot_side(
-                Self::side_acc(&self.nnue_stack[dst_slot], perspective),
-                is_stm,
-                bucket,
-                net,
-            );
-        }
-        for p in k..ply - 1 {
-            let src_slot = usize::from(slots[p]);
-            let dst_slot = usize::from(slots[p + 1]);
-            let delta = pending_delta(perspective, self.nnue_moves[p + 1]);
-            let (left, right) = self.nnue_stack.split_at_mut(dst_slot);
-            Accumulator::apply_side_delta(
-                Self::side_acc_mut(&mut right[0], perspective),
-                Self::side_acc(&left[src_slot], perspective),
-                delta,
-                net,
-            );
-            states[p + 1] = 1;
-        }
-        let src_slot = usize::from(slots[ply - 1]);
-        let dst_slot = usize::from(slots[ply]);
-        let delta = pending_delta(perspective, self.nnue_moves[ply]);
-        let (left, right) = self.nnue_stack.split_at_mut(dst_slot);
-        let dot = Accumulator::apply_side_delta_and_dot(
-            Self::side_acc_mut(&mut right[0], perspective),
-            Self::side_acc(&left[src_slot], perspective),
-            delta,
-            is_stm,
-            bucket,
-            net,
-        );
-        states[ply] = 1;
-        dot
-    }
-
-    #[inline]
-    fn eval_side<const LEAF: bool>(
-        &mut self,
-        pos: &Position,
-        ply: usize,
-        perspective: Color,
-        is_stm: bool,
-        bucket: usize,
-        net: &crate::eval::nnue::NnueNetwork,
-    ) -> i64 {
-        let (state_ply, slot_ply, state_prev, slot_prev) = match perspective {
-            Color::White => (
-                self.nnue_white_state[ply],
-                usize::from(self.nnue_white_slot[ply]),
-                if ply > 0 {
-                    self.nnue_white_state[ply - 1]
-                } else {
-                    0
-                },
-                if ply > 0 {
-                    usize::from(self.nnue_white_slot[ply - 1])
-                } else {
-                    0
-                },
-            ),
-            Color::Black => (
-                self.nnue_black_state[ply],
-                usize::from(self.nnue_black_slot[ply]),
-                if ply > 0 {
-                    self.nnue_black_state[ply - 1]
-                } else {
-                    0
-                },
-                if ply > 0 {
-                    usize::from(self.nnue_black_slot[ply - 1])
-                } else {
-                    0
-                },
-            ),
-        };
-        if state_ply == 1 {
-            return Accumulator::dot_side(
-                Self::side_acc(&self.nnue_stack[slot_ply], perspective),
-                is_stm,
-                bucket,
-                net,
-            );
-        }
-        if state_ply == 0 && state_prev == 1 {
-            let delta = pending_delta(perspective, self.nnue_moves[ply]);
-            if LEAF
-                && let Some(dot) = Accumulator::delta_and_dot_readonly(
-                    Self::side_acc(&self.nnue_stack[slot_prev], perspective),
-                    delta,
-                    is_stm,
-                    bucket,
-                    net,
-                )
-            {
-                return dot;
-            }
-            let (left, right) = self.nnue_stack.split_at_mut(slot_ply);
-            let dot = Accumulator::apply_side_delta_and_dot(
-                Self::side_acc_mut(&mut right[0], perspective),
-                Self::side_acc(&left[slot_prev], perspective),
-                delta,
-                is_stm,
-                bucket,
-                net,
-            );
-            match perspective {
-                Color::White => self.nnue_white_state[ply] = 1,
-                Color::Black => self.nnue_black_state[ply] = 1,
-            }
-            return dot;
-        }
-        self.eval_side_slow(pos, ply, perspective, is_stm, bucket, net)
-    }
-
-    #[inline]
     fn eval_pos(&mut self, pos: &Position, ply: usize) -> i32 {
         self.eval_pos_inner::<false>(pos, ply)
     }
@@ -955,12 +1015,27 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
         if let Some(net) = self.eval.as_nnue() {
             let bucket = crate::eval::nnue::output_bucket(pos.occupied().count());
             let w_is_stm = pos.side_to_move() == Color::White;
-            let white_dot = self.eval_side::<LEAF>(pos, ply, Color::White, w_is_stm, bucket, net);
-            let black_dot = self.eval_side::<LEAF>(pos, ply, Color::Black, !w_is_stm, bucket, net);
-            crate::eval::nnue::scale_eval(
-                Accumulator::finalize_dots(white_dot + black_dot, bucket, net),
-                pos,
-            )
+            if let Some((small_net, threshold)) = self.eval.as_small_nnue()
+                && let Some(small_stack) = self.nnue_small.as_mut()
+            {
+                let sraw = small_stack.eval_raw::<LEAF>(
+                    &self.nnue_moves,
+                    pos,
+                    ply,
+                    w_is_stm,
+                    bucket,
+                    small_net,
+                );
+                if sraw.abs() >= threshold {
+                    return crate::eval::nnue::scale_eval(sraw, pos);
+                }
+            }
+            let big_stack = self
+                .nnue_big
+                .as_mut()
+                .expect("nnue_big initialized for NNUE");
+            let raw = big_stack.eval_raw::<LEAF>(&self.nnue_moves, pos, ply, w_is_stm, bucket, net);
+            crate::eval::nnue::scale_eval(raw, pos)
         } else {
             self.eval.evaluate(pos)
         }
@@ -988,32 +1063,35 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
                 victim,
                 mv,
             };
-            self.nnue_white_slot[next] = next as u8;
-            self.nnue_black_slot[next] = next as u8;
-            if attacker == Piece::King {
+            let (w_state, b_state) = if attacker == Piece::King {
                 let to = mv.to();
                 if us == Color::White {
-                    self.nnue_white_state[next] = if king_bucket_and_mirror(Color::White, to)
+                    let ws = if king_bucket_and_mirror(Color::White, to)
                         != king_bucket_and_mirror(Color::White, w_king)
                     {
                         2
                     } else {
                         0
                     };
-                    self.nnue_black_state[next] = 0;
+                    (ws, 0)
                 } else {
-                    self.nnue_white_state[next] = 0;
-                    self.nnue_black_state[next] = if king_bucket_and_mirror(Color::Black, to)
+                    let bs = if king_bucket_and_mirror(Color::Black, to)
                         != king_bucket_and_mirror(Color::Black, b_king)
                     {
                         2
                     } else {
                         0
                     };
+                    (0, bs)
                 }
             } else {
-                self.nnue_white_state[next] = 0;
-                self.nnue_black_state[next] = 0;
+                (0, 0)
+            };
+            if let Some(big) = self.nnue_big.as_mut() {
+                big.push_move(next, w_state, b_state);
+            }
+            if let Some(small) = self.nnue_small.as_mut() {
+                small.push_move(next, w_state, b_state);
             }
         }
     }
@@ -1022,19 +1100,11 @@ impl<'a, E: Evaluator> Searcher<'a, E> {
     fn push_nnue_null(&mut self, ply: usize) {
         if self.eval.as_nnue().is_some() && ply + 1 < MAX_PLY {
             self.nnue_moves[ply + 1] = PendingNnueMove::NULL;
-            if self.nnue_white_state[ply] == 1 {
-                self.nnue_white_slot[ply + 1] = self.nnue_white_slot[ply];
-                self.nnue_white_state[ply + 1] = 1;
-            } else {
-                self.nnue_white_slot[ply + 1] = (ply + 1) as u8;
-                self.nnue_white_state[ply + 1] = 0;
+            if let Some(big) = self.nnue_big.as_mut() {
+                big.push_null(ply);
             }
-            if self.nnue_black_state[ply] == 1 {
-                self.nnue_black_slot[ply + 1] = self.nnue_black_slot[ply];
-                self.nnue_black_state[ply + 1] = 1;
-            } else {
-                self.nnue_black_slot[ply + 1] = (ply + 1) as u8;
-                self.nnue_black_state[ply + 1] = 0;
+            if let Some(small) = self.nnue_small.as_mut() {
+                small.push_null(ply);
             }
         }
     }
@@ -2378,5 +2448,73 @@ mod tests {
             noop_info,
         );
         assert!(res_m1.score >= MATE_BOUND);
+    }
+
+    #[test]
+    fn dual_net_lazy_stack_matches_direct_evaluator_in_search() {
+        use crate::eval::nnue::{
+            INPUT_FEATURES, NnueEvaluator, NnueNetwork, OUTPUT_BUCKETS, SMALL_HIDDEN_SIZE,
+            SmallNnueNetwork,
+        };
+
+        /// Wrapper that disables `as_nnue()` / `as_small_nnue()` so `Searcher` evaluates every
+        /// node from scratch via `NnueEvaluator::evaluate(pos)`.
+        struct DirectDualEval<'a>(&'a NnueEvaluator);
+        impl Evaluator for DirectDualEval<'_> {
+            fn evaluate(&self, pos: &Position) -> i32 {
+                self.0.evaluate(pos)
+            }
+        }
+
+        // Build a deterministic Small Net whose raw scores span both sides of threshold = 120 cp
+        // across Kiwipete subtrees (exercising Small-only cutoffs, Big fallback catch-up across
+        // multiple skipped plies, null-move aliasing, and king-bucket Finny refreshes).
+        let mut ft_weights = vec![[0i16; SMALL_HIDDEN_SIZE]; INPUT_FEATURES];
+        let ft_bias = [4i16; SMALL_HIDDEN_SIZE];
+        for (idx, row) in ft_weights.iter_mut().enumerate() {
+            let local = idx % crate::eval::nnue::BASE_FEATURES;
+            let rel_color = local / 384;
+            let piece_idx = (local % 384) / 64;
+            let sq = (local % 64) as i16;
+            let base = if rel_color == 0 {
+                [8, 22, 24, 38, 70, 4][piece_idx]
+            } else {
+                0
+            };
+            for (j, cell) in row.iter_mut().enumerate() {
+                *cell = base + ((sq + j as i16) % 5);
+            }
+        }
+        let mut out_weights = [[[0i16; SMALL_HIDDEN_SIZE]; 2]; OUTPUT_BUCKETS];
+        for ow in &mut out_weights {
+            for j in 0..SMALL_HIDDEN_SIZE {
+                ow[0][j] = 10;
+                ow[1][j] = -10;
+            }
+        }
+        let small =
+            SmallNnueNetwork::from_parts(ft_weights, ft_bias, out_weights, [0i16; OUTPUT_BUCKETS]);
+        let dual = NnueEvaluator::with_small(NnueNetwork::default(), small, 120);
+        let direct = DirectDualEval(&dual);
+
+        let fen = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1";
+        let tt_lazy = TranspositionTable::with_mb(4);
+        let tt_direct = TranspositionTable::with_mb(4);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut pos_lazy = Position::from_fen(fen).unwrap();
+        let mut pos_direct = Position::from_fen(fen).unwrap();
+
+        let mut s_lazy = Searcher::new(&dual, &tt_lazy, stop.clone(), &[]);
+        let mut s_direct = Searcher::new(&direct, &tt_direct, stop, &[]);
+        let limits = SearchLimits {
+            max_depth: Some(6),
+            ..Default::default()
+        };
+        let res_lazy = s_lazy.search(&mut pos_lazy, limits.clone(), noop_info);
+        let res_direct = s_direct.search(&mut pos_direct, limits, noop_info);
+        assert_eq!(res_lazy.best_move, res_direct.best_move);
+        assert_eq!(res_lazy.score, res_direct.score);
+        assert_eq!(res_lazy.nodes, res_direct.nodes);
+        assert_eq!(res_lazy.pv, res_direct.pv);
     }
 }
