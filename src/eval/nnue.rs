@@ -804,49 +804,45 @@ impl Accumulator {
     }
 
     /// Materializes one perspective (`dst`) from `src` by applying a `SideDelta` in a single pass.
-    #[inline]
+    #[inline(never)]
     pub fn apply_side_delta(
         dst: &mut [i16; HIDDEN_SIZE],
         src: &[i16; HIDDEN_SIZE],
         delta: SideDelta,
         net: &NnueNetwork,
     ) {
-        match delta {
-            SideDelta::Null => {
-                *dst = *src;
-            }
-            SideDelta::Sub1Add1 { sub, add } => {
-                sub1_add1(
-                    dst,
-                    src,
-                    &net.ft_weights[usize::from(sub)],
-                    &net.ft_weights[usize::from(add)],
-                );
-            }
-            SideDelta::Sub2Add1 { sub1, sub2, add } => {
-                sub2_add1(
-                    dst,
-                    src,
-                    &net.ft_weights[usize::from(sub1)],
-                    &net.ft_weights[usize::from(sub2)],
-                    &net.ft_weights[usize::from(add)],
-                );
-            }
-            SideDelta::Sub2Add2 {
-                sub1,
-                sub2,
-                add1,
-                add2,
-            } => {
-                sub2_add2(
-                    dst,
-                    src,
-                    &net.ft_weights[usize::from(sub1)],
-                    &net.ft_weights[usize::from(sub2)],
-                    &net.ft_weights[usize::from(add1)],
-                    &net.ft_weights[usize::from(add2)],
-                );
-            }
+        if let SideDelta::Sub1Add1 { sub, add } = delta {
+            sub1_add1(
+                dst,
+                src,
+                &net.ft_weights[usize::from(sub)],
+                &net.ft_weights[usize::from(add)],
+            );
+        } else if let SideDelta::Sub2Add1 { sub1, sub2, add } = delta {
+            sub2_add1(
+                dst,
+                src,
+                &net.ft_weights[usize::from(sub1)],
+                &net.ft_weights[usize::from(sub2)],
+                &net.ft_weights[usize::from(add)],
+            );
+        } else if let SideDelta::Sub2Add2 {
+            sub1,
+            sub2,
+            add1,
+            add2,
+        } = delta
+        {
+            sub2_add2(
+                dst,
+                src,
+                &net.ft_weights[usize::from(sub1)],
+                &net.ft_weights[usize::from(sub2)],
+                &net.ft_weights[usize::from(add1)],
+                &net.ft_weights[usize::from(add2)],
+            );
+        } else {
+            *dst = *src;
         }
     }
 
@@ -1023,43 +1019,42 @@ impl Accumulator {
         } else {
             &ow[HIDDEN_SIZE..]
         };
-        match delta {
-            SideDelta::Null => Some(screlu_dot_fast(src, w)),
-            SideDelta::Sub1Add1 { sub, add } => {
-                let s = &net.ft_weights[usize::from(sub)];
-                let a = &net.ft_weights[usize::from(add)];
-                let mut sum = 0i64;
-                let mut offset = 0;
-                while offset < HIDDEN_SIZE {
-                    sum += i64::from(sub1_add1_screlu_ro_256(
-                        &src[offset..offset + 256],
-                        &s[offset..offset + 256],
-                        &a[offset..offset + 256],
-                        &w[offset..offset + 256],
-                    ));
-                    offset += 256;
-                }
-                Some(sum)
+        if let SideDelta::Sub1Add1 { sub, add } = delta {
+            let s = &net.ft_weights[usize::from(sub)];
+            let a = &net.ft_weights[usize::from(add)];
+            let mut sum = 0i64;
+            let mut offset = 0;
+            while offset < HIDDEN_SIZE {
+                sum += i64::from(sub1_add1_screlu_ro_256(
+                    &src[offset..offset + 256],
+                    &s[offset..offset + 256],
+                    &a[offset..offset + 256],
+                    &w[offset..offset + 256],
+                ));
+                offset += 256;
             }
-            SideDelta::Sub2Add1 { sub1, sub2, add } => {
-                let s1 = &net.ft_weights[usize::from(sub1)];
-                let s2 = &net.ft_weights[usize::from(sub2)];
-                let a = &net.ft_weights[usize::from(add)];
-                let mut sum = 0i64;
-                let mut offset = 0;
-                while offset < HIDDEN_SIZE {
-                    sum += i64::from(sub2_add1_screlu_ro_256(
-                        &src[offset..offset + 256],
-                        &s1[offset..offset + 256],
-                        &s2[offset..offset + 256],
-                        &a[offset..offset + 256],
-                        &w[offset..offset + 256],
-                    ));
-                    offset += 256;
-                }
-                Some(sum)
+            Some(sum)
+        } else if let SideDelta::Sub2Add1 { sub1, sub2, add } = delta {
+            let s1 = &net.ft_weights[usize::from(sub1)];
+            let s2 = &net.ft_weights[usize::from(sub2)];
+            let a = &net.ft_weights[usize::from(add)];
+            let mut sum = 0i64;
+            let mut offset = 0;
+            while offset < HIDDEN_SIZE {
+                sum += i64::from(sub2_add1_screlu_ro_256(
+                    &src[offset..offset + 256],
+                    &s1[offset..offset + 256],
+                    &s2[offset..offset + 256],
+                    &a[offset..offset + 256],
+                    &w[offset..offset + 256],
+                ));
+                offset += 256;
             }
-            SideDelta::Sub2Add2 { .. } => None,
+            Some(sum)
+        } else if matches!(delta, SideDelta::Null) {
+            Some(screlu_dot_fast(src, w))
+        } else {
+            None
         }
     }
 
@@ -1115,7 +1110,7 @@ impl FinnyTable {
 
     /// Refreshes `dst` for `perspective` at `pos` via differential update against the cached
     /// `(perspective, mirror, king_bucket)` accumulator, updating the cache entry in place.
-    #[inline]
+    #[inline(never)]
     pub fn refresh_side(
         &mut self,
         dst: &mut [i16; HIDDEN_SIZE],
