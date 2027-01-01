@@ -62,7 +62,7 @@ engine:
 
   uci_options:
     Move Overhead: 100
-    Threads: 4
+    Threads: 2
     Hash: 512
     OwnBook: false
     UCI_ShowWDL: true
@@ -106,23 +106,25 @@ challenge:
   max_simultaneous_games_per_user: 3
 
 greeting:
-  hello: "Hi {opponent}! I'm {me}, powered by chess-rs v0.5.2 (pure safe Rust, HL=768 NNUE, ~3593 CCRL Blitz 1-CPU). Good luck!"
+  hello: "Hi {opponent}! I'm {me}, powered by chess-rs (pure safe Rust, HL=768 NNUE, ~3716+ CCRL Blitz 1-CPU). Good luck!"
   goodbye: "Good game!"
   hello_spectators: "Welcome! {me} runs chess-rs (pure safe Rust NNUE engine: https://github.com/harrowm/chess-rs)."
   goodbye_spectators: "Thanks for watching!"
 
 matchmaking:
   allow_matchmaking: true
-  allow_during_games: false
+  allow_during_games: true
   challenge_variant: "standard"
-  challenge_timeout: 15
+  challenge_timeout: 2
   challenge_initial_time:
     - 60
+    - 120
     - 180
   challenge_increment:
+    - 0
     - 1
     - 2
-  opponent_min_rating: 2400
+  opponent_min_rating: 2100
   opponent_rating_difference: 800
   rating_preference: "high"
   challenge_mode: "rated"
