@@ -62,7 +62,7 @@ engine:
 
   uci_options:
     Move Overhead: 50
-    Threads: 2
+    Threads: 4
     Hash: 512
     OwnBook: false
     UCI_ShowWDL: true
@@ -83,7 +83,7 @@ correspondence:
   ponder: false
 
 challenge:
-  concurrency: 2
+  concurrency: 1
   games_reserved_for_humans: 0
   sort_by: "best"
   preference: "none"
