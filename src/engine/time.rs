@@ -46,12 +46,19 @@ impl TimeManager {
         };
 
         let safe_remaining = remaining.saturating_sub(overhead_ms).max(1);
-        let moves_left = u64::from(params.movestogo.unwrap_or(28).clamp(1, 50));
+        let default_moves = if our_inc == 0 { 40 } else { 28 };
+        let moves_left = u64::from(params.movestogo.unwrap_or(default_moves).clamp(1, 50));
         let base = safe_remaining / moves_left + (our_inc * 3) / 4;
 
-        // Hard limit never exceeds 80% of safe remaining time so we never flag on a single move.
-        let max_hard = (safe_remaining * 4 / 5).max(1);
-        let mut hard = (base * 3).min(max_hard).max(1);
+        // Keep sudden-death (0-increment) clocks conservative so deep fail-lows do not empty
+        // the clock before the endgame, while preserving full horizon budgets with increment.
+        let max_hard = if our_inc == 0 {
+            (safe_remaining * 3 / 5).max(1)
+        } else {
+            (safe_remaining * 4 / 5).max(1)
+        };
+        let hard_mult = if our_inc == 0 { 2 } else { 3 };
+        let mut hard = (base * hard_mult).min(max_hard).max(1);
         let mut soft = ((base * 9) / 10).min(hard).max(1);
 
         if only_one_legal_move && params.depth.is_none() && !params.infinite {
@@ -122,6 +129,18 @@ mod tests {
         assert!(bw.soft_ms.unwrap() > bb.soft_ms.unwrap());
         assert!(bw.soft_ms.unwrap() <= bw.hard_ms.unwrap());
         assert!(bw.hard_ms.unwrap() < 60_000);
+
+        // Sudden-death (0-increment) budgets are more conservative than increment clocks.
+        let sd_clock = GoParams {
+            wtime: Some(60_000),
+            btime: Some(60_000),
+            winc: Some(0),
+            binc: Some(0),
+            ..Default::default()
+        };
+        let bsd = TimeManager::allocate(&sd_clock, Color::White, 15, false);
+        assert!(bsd.soft_ms.unwrap() < bw.soft_ms.unwrap());
+        assert!(bsd.hard_ms.unwrap() < bw.hard_ms.unwrap());
 
         // Forced single legal move caps budget sharply.
         let forced = TimeManager::allocate(&clock, Color::White, 15, true);
