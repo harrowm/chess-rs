@@ -113,12 +113,11 @@ greeting:
 
 matchmaking:
   allow_matchmaking: true
-  allow_during_games: true
+  allow_during_games: false
   challenge_variant: "standard"
-  challenge_timeout: 2
+  challenge_timeout: 8
   challenge_initial_time:
     - 60
-    - 120
     - 180
   challenge_increment:
     - 0
@@ -130,3 +129,4 @@ matchmaking:
   challenge_mode: "rated"
   challenge_filter: "coarse"
   include_challenge_block_list: false
+  challenge_decliner_file_name: "__REPO_ROOT__/tools/lichess-bot/decliners.txt"
