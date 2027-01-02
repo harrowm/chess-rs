@@ -372,24 +372,42 @@ mod tests {
         // Startpos has >3 pieces -> None.
         assert_eq!(tb.probe_wdl(&Position::startpos()), None);
 
-        // Exercise to_syzygy_pos + real Syzygy WDL/DTZ probing when test tables are present.
+        // Exercise to_syzygy_pos + real WDL/DTZ probing via self-contained synthetic KBvK tables
+        // (runs on every CI runner without needing external Syzygy downloads).
         let sp_w = EndgameTablebase::to_syzygy_pos(&kqvk_w);
         assert_eq!(sp_w.turn, SyzygyColor::White);
         let sp_b = EndgameTablebase::to_syzygy_pos(&hanging_r);
         assert_eq!(sp_b.turn, SyzygyColor::Black);
-        let test_dir = Path::new("/tmp/syzygy_test");
-        if test_dir.is_dir() {
-            assert!(tb.set_syzygy_path(test_dir));
-            assert!(tb.has_syzygy());
-            assert!(tb.syzygy_max_pieces() >= 5);
-            let kqvkr = Position::from_fen("8/8/8/4k3/4r3/8/3Q4/4K3 w - - 0 1").unwrap();
-            assert_eq!(tb.probe_syzygy_wdl(&kqvkr), Some(Wdl::Win));
-            let (mv, wdl, dtz) = tb.probe_root_dtz(&kqvkr).unwrap();
-            assert_eq!(wdl, Wdl::Win);
-            assert!(dtz > 0);
-            assert_ne!(mv.from(), mv.to());
-            assert_eq!(tb.probe_syzygy_wdl(&Position::startpos()), None);
-            assert_eq!(tb.probe_root_dtz(&Position::startpos()), None);
-        }
+
+        let syn_dir = std::env::temp_dir().join(format!("chess_rs_tb_unit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&syn_dir);
+        std::fs::create_dir_all(&syn_dir).unwrap();
+        let mut wdl_bytes = Vec::new();
+        wdl_bytes.extend_from_slice(&0x5d23_e871u32.to_le_bytes()); // WDL magic
+        wdl_bytes.push(0x01); // split = true
+        wdl_bytes.extend_from_slice(&[0x00, 0x66, 0xee, 0x33, 0x00]); // EncInfo: WK, BK, WB + pad
+        wdl_bytes.extend_from_slice(&[0x80, 2, 0x80, 2]); // constant Draw (2) for WTM & BTM
+        wdl_bytes.resize(80, 0); // len % 64 == 16
+        let mut dtz_bytes = Vec::new();
+        dtz_bytes.extend_from_slice(&0xa50c_66d7u32.to_le_bytes()); // DTZ magic
+        dtz_bytes.push(0x00);
+        dtz_bytes.extend_from_slice(&[0x00, 0x06, 0x0e, 0x03, 0x00]); // EncInfo + pad
+        dtz_bytes.extend_from_slice(&[0x80, 0x00]); // constant DTZ = 0
+        dtz_bytes.resize(80, 0); // len % 64 == 16
+        std::fs::write(syn_dir.join("KBvK.rtbw"), &wdl_bytes).unwrap();
+        std::fs::write(syn_dir.join("KBvK.rtbz"), &dtz_bytes).unwrap();
+
+        assert!(tb.set_syzygy_path(&syn_dir));
+        assert!(tb.has_syzygy());
+        assert_eq!(tb.syzygy_max_pieces(), 3);
+        let kbvk = Position::from_fen("4k3/8/8/8/8/4B3/8/4K3 w - - 0 1").unwrap();
+        assert_eq!(tb.probe_syzygy_wdl(&kbvk), Some(Wdl::Draw));
+        let (mv, wdl, dtz) = tb.probe_root_dtz(&kbvk).unwrap();
+        assert_eq!(wdl, Wdl::Draw);
+        assert_eq!(dtz, 0);
+        assert_ne!(mv.from(), mv.to());
+        assert_eq!(tb.probe_syzygy_wdl(&Position::startpos()), None);
+        assert_eq!(tb.probe_root_dtz(&Position::startpos()), None);
+        let _ = std::fs::remove_dir_all(&syn_dir);
     }
 }
