@@ -1,0 +1,22 @@
+[package]
+name = "syzygy-probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "Zero-unsafe, zero-dependency, clean-room pure Rust Syzygy 3-7 piece chess endgame tablebase prober (WDL & DTZ)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/harrowm/chess-rs"
+readme = "README.md"
+keywords = ["chess", "syzygy", "tablebase", "endgame", "uci"]
+categories = ["games", "algorithms"]
+
+[dependencies]
+
+[dev-dependencies]
+proptest = "1"
+pyrrhic-rs = "0.2.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
